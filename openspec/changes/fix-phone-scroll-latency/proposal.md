@@ -1,6 +1,6 @@
 # Scroll on the phone within a round trip, through the nearest relay
 
-Status: proposed 2026-11-16, awaiting the owner's approval.
+Status: approved by the owner on 2026-12-02 for implementation after the daily-use findings.
 
 ## Why
 
