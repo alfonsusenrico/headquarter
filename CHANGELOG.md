@@ -2,6 +2,15 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.4.3 (2026-12-03)
+
+- The Windows desktop recognizes Ctrl+Shift+1, Ctrl+Shift+2 and Ctrl+Shift+/ for sidebar focus,
+  terminal focus and the shortcuts window. You can drag or double-click the terminal header.
+- A running session keeps its hosted status when another Claude process uses the same
+  conversation. The host records the source of status changes for troubleshooting.
+- A remote desktop terminal reconnects when its stream drops. The pane shows when typing
+  cannot reach the host, and the sidebar and terminal share the recovered connection.
+
 ## 0.4.2 (2026-11-16)
 
 Update the phone app, this computer and your servers together: the fixes are on both sides.
