@@ -10,3 +10,7 @@ When the link to a remote host is lost, the terminal pane SHALL show that it is 
 #### Scenario: Typing while offline
 - **WHEN** the owner types while the link is lost
 - **THEN** the pane shows the keys were not sent
+
+#### Scenario: Only the terminal stream closes
+- **WHEN** a remote agent attachment loses its stream while the host's sidebar feed stays connected
+- **THEN** the pane retries at its current size and consumes the new attachment's replay into a fresh terminal model

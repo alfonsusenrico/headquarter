@@ -12,11 +12,11 @@ Expected Result: the status and reconnect causes are known.
 
 ## 2. Build
 
-- [ ] 2.1 D1 with unit tests of the Windows key forms.
-- [ ] 2.2 D2 with occlusion on every clickable header part and caption button.
-- [ ] 2.3 D3 with host tests (a hosted running row is never linked; a daemon copy's hook is not
+- [x] 2.1 D1 with unit tests of the Windows key forms.
+- [x] 2.2 D2 with occlusion on every clickable header part and caption button.
+- [x] 2.3 D3 with host tests (a hosted running row is never linked; a daemon copy's hook is not
   counted as the session's own).
-- [ ] 2.4 D4 with a test that the lines carry ids and states only.
+- [x] 2.4 D4 with a test that the lines carry ids and states only.
 - [ ] 2.5 D5 fix from 1.2 with tests.
 
 Expected Result: D1 to D5 built with tests.

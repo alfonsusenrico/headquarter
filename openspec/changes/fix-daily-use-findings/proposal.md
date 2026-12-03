@@ -1,6 +1,6 @@
 # Fix the owner's daily-use findings: Windows keys and drag, status, reconnect display
 
-Status: proposed 2026-12-02, awaiting the owner's approval.
+Status: approved by the owner on 2026-12-02 as the first change.
 
 ## Why
 

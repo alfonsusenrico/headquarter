@@ -910,6 +910,7 @@ fn hooks_route_to_their_own_session_and_stay_out_of_the_log() {
     assert_eq!(first.agent_session_id.as_deref(), Some(first.id.as_str()));
 
     let payload = ForwardedPayload {
+        ancestors: None,
         agent: "claude".into(),
         raw: format!(
             r#"{{"session_id":"{}","hook_event_name":"UserPromptSubmit","prompt":"SECRET-HOOK-TEXT"}}"#,
@@ -926,8 +927,42 @@ fn hooks_route_to_their_own_session_and_stay_out_of_the_log() {
 
     let log = env.log();
     assert!(log.contains("session started"));
+    let expected = format!(
+        "status session={} from=Done to=Working source=hook:UserPromptSubmit",
+        first.id
+    );
+    assert_eq!(
+        log.lines().filter(|line| line.ends_with(&expected)).count(),
+        1
+    );
     assert!(!log.contains("SECRET-HOOK-TEXT"));
     assert!(!log.contains("recording-stub"));
+}
+
+#[test]
+fn a_claude_copy_cannot_report_for_a_live_hosted_conversation() {
+    let mut env = TestEnv::new("copy");
+    env.stub("claude", RECORDING_STUB);
+    env.start_daemon();
+    let session = env.create(Agent::Claude);
+    let payload = format!(
+        r#"{{"session_id":"{}","hook_event_name":"UserPromptSubmit"}}"#,
+        session.id
+    );
+    let result = env
+        .command()
+        .env("HQ_SESSION", &session.id)
+        .args(["hook-forward", "--agent", "claude", "--socket"])
+        .arg(env.host_dir().join("hooks.sock"))
+        .arg(payload)
+        .status()
+        .unwrap();
+    assert!(result.success());
+    wait_until("foreign hook processed", || {
+        env.session(&session.id).status == Status::Working
+            || env.log().contains("hook from another conversation")
+    });
+    assert_eq!(env.session(&session.id).status, Status::Done);
 }
 
 /// Sends a hook event as the forwarder of the agent launched for `session` would, from
@@ -935,6 +970,7 @@ fn hooks_route_to_their_own_session_and_stay_out_of_the_log() {
 /// so events are spaced as an agent's are to arrive in order.
 fn send_hook(env: &TestEnv, session: &str, conversation: &str, fields: &str) {
     let payload = ForwardedPayload {
+        ancestors: None,
         agent: "claude".into(),
         raw: format!(r#"{{"session_id":"{conversation}",{fields}}}"#),
         session: Some(session.to_owned()),
@@ -996,6 +1032,7 @@ fn a_report_from_another_claude_conversation_leaves_the_session_alone() {
         (own.as_str(), "OWN-MODEL"),
     ] {
         let payload = ForwardedPayload {
+            ancestors: None,
             agent: "details".into(),
             raw: format!(r#"{{"model":"{model}","session_id":"{conversation}"}}"#),
             session: Some(own.clone()),
@@ -1135,6 +1172,7 @@ fn a_late_tool_hook_does_not_restart_a_finished_turn() {
     env.wait_status(&session.id, Status::Working);
     env.wait_status(&session.id, Status::Done);
     let payload = ForwardedPayload {
+        ancestors: None,
         agent: "claude".into(),
         raw: format!(
             r#"{{"session_id":"{}","hook_event_name":"PostToolUse","tool_name":"Bash"}}"#,
@@ -1183,6 +1221,7 @@ fn details_reach_followers_and_stay_in_memory() {
     assert_eq!(first.model, None, "nothing reported yet");
 
     let payload = ForwardedPayload {
+        ancestors: None,
         agent: "details".into(),
         raw: r#"{"model":"MODEL-MARK-77","context_used_percent":62.0,"context_left_percent":38.0,"cost_usd":0.42,"context_window":999999}"#.into(),
         session: Some(session.id.clone()),
@@ -2643,6 +2682,36 @@ fn a_background_conversation_is_brought_into_headquarter() {
     assert!(
         args.starts_with("stop bg42\n"),
         "stopped by the background id first: {args:?}"
+    );
+}
+
+#[test]
+fn an_outside_copy_is_never_linked_to_a_live_row() {
+    let mut env = TestEnv::new("live-outside-copy");
+    env.stub(
+        "claude",
+        r#"if [ "$1" = agents ]; then
+        if [ -f "$STUB_ARGS.copies" ]; then cat "$STUB_ARGS.copies"; else echo '[]'; fi
+        exit 0
+    fi
+    sleep 30"#,
+    );
+    env.start_daemon();
+    let row = env.create(Agent::Claude);
+    let listing = serde_json::json!([
+        {"pid":1,"kind":"interactive","sessionId":row.id,"cwd":"/synthetic","status":"busy"},
+        {"pid":1,"kind":"interactive","sessionId":"scan-witness","cwd":"/synthetic","status":"idle"}
+    ]);
+    std::fs::write(env.root.join("stub-args.txt.copies"), listing.to_string()).unwrap();
+    wait_until("both copies scanned", || {
+        env.all_sessions()
+            .iter()
+            .any(|entry| entry.agent_session_id.as_deref() == Some("scan-witness"))
+    });
+    assert!(env.session(&row.id).external.is_none());
+    assert!(
+        !env.log()
+            .contains(&format!("outside link session={}", row.id))
     );
 }
 
@@ -4395,11 +4464,26 @@ fn the_client_works_over_a_remote_link_and_dials_again() {
     drop(attached);
     drop(feed);
 
-    // A dropped connection is dialled again on the next call.
+    // After transport loss the sidebar and terminal can both be the first to redial.
     link.close();
-    assert!(!link.connected());
-    assert!(hq_client::usage(&host).is_ok());
+    let connections = || {
+        env.log()
+            .lines()
+            .filter(|line| line.contains("remote connected device=Studio PC "))
+            .count()
+    };
+    let before = connections();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                start.wait();
+                hq_client::usage(&host).unwrap();
+            });
+        }
+    });
     assert!(link.connected());
+    assert_eq!(connections(), before + 1);
 
     // Removed on the host: the link says the host no longer knows this computer.
     assert!(matches!(

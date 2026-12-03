@@ -38,6 +38,27 @@ impl Footprint {
 /// long stretch into one figure; the Usage window samples every 2 s.
 const FRESH: Duration = Duration::from_secs(10);
 
+/// Parent process ids only. Capture these in the hook helper while its launching shell is alive.
+#[cfg(unix)]
+pub(crate) fn own_ancestors() -> Vec<u32> {
+    let mut system = System::new();
+    let mut pid = Pid::from_u32(std::process::id());
+    let mut ancestors = Vec::new();
+    while pid.as_u32() > 1 && ancestors.len() < 64 {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let Some(parent) = system.process(pid).and_then(sysinfo::Process::parent) else {
+            break;
+        };
+        ancestors.push(parent.as_u32());
+        pid = parent;
+    }
+    ancestors
+}
+
 /// Every process `root` started, directly or not, now. Used when a background command
 /// starts, to tell its processes apart from the ones already there
 /// (add-background-work-status D6).

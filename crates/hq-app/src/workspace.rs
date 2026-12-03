@@ -3704,7 +3704,7 @@ fn link_failure(error: &anyhow::Error) -> Option<HostTrouble> {
 }
 
 /// The link's own error behind `error`: client calls carry it inside an `io::Error`.
-fn link_error(error: &anyhow::Error) -> Option<&hq_client::LinkError> {
+pub(crate) fn link_error(error: &anyhow::Error) -> Option<&hq_client::LinkError> {
     error.chain().find_map(|cause| {
         cause.downcast_ref::<hq_client::LinkError>().or_else(|| {
             cause

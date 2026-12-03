@@ -142,7 +142,7 @@ pub fn run(options: HostOptions) -> Result<(), HostError> {
         .map_err(HostError::Store)?;
 
     let host = Arc::new(Host {
-        log: Log::open(paths.log.clone()),
+        log: Arc::new(Log::open(paths.log.clone())),
         paths,
         helper_exe: options.helper_exe,
         idle_exit: options.idle_exit,
@@ -342,7 +342,7 @@ struct Host {
     clients: AtomicUsize,
     next_viewer: AtomicU64,
     stopping: AtomicBool,
-    log: Log,
+    log: Arc<Log>,
     history: Mutex<HistoryReader>,
     /// Agent titles by (agent, conversation id), for display only; never stored.
     titles: Mutex<HashMap<(Agent, String), String>>,
@@ -835,7 +835,11 @@ impl Host {
                 .get(&(row.agent, conversation.clone()))
                 .cloned()
         });
-        let external = lock(&self.outside).linked.get(&row.id).cloned();
+        let external = if live {
+            None
+        } else {
+            lock(&self.outside).linked.get(&row.id).cloned()
+        };
         let starting = self.is_starting(&row.id);
         let start_error = self.start_error(&row.id);
         let offered = match row.origin {
@@ -1617,6 +1621,7 @@ impl Host {
             .map_err(|error| failed("pty writer", &error))?;
         let now = now_ms();
         let hosted = Arc::new(Hosted::new(HostedParts {
+            log: self.log.clone(),
             id: plan.id.to_owned(),
             agent: plan.agent,
             cwd: plan.folder.to_owned(),
@@ -1688,13 +1693,13 @@ impl Host {
                     if source == Source::ProgramStatus {
                         hosted.apply_program_status(event, now);
                     } else {
-                        hosted.apply(event, now);
+                        hosted.apply(event, now, "osc");
                     }
                 }
             }
             if now.saturating_sub(last_activity_ms) >= OUTPUT_ACTIVITY_MS {
                 last_activity_ms = now;
-                hosted.apply(EventKind::OutputActivity, now);
+                hosted.apply(EventKind::OutputActivity, now, "output");
             }
             self.refresh(hosted);
             // A shell has no row to announce (add-session-shell-panel D3).
@@ -1706,7 +1711,7 @@ impl Host {
 
     fn on_exit(&self, hosted: &Arc<Hosted>, exit_code: Option<u32>) {
         let now = now_ms();
-        hosted.apply(EventKind::Ended, now);
+        hosted.apply(EventKind::Ended, now, "process");
         lock(&self.live).remove(&hosted.id);
         self.forget_details(&hosted.id);
         if let Err(error) = lock(&self.store).end(&hosted.id, now) {
@@ -1824,6 +1829,7 @@ impl Host {
             .map_err(|error| failed("pty writer", &error))?;
         let now = now_ms();
         let shell = Arc::new(Hosted::new(HostedParts {
+            log: self.log.clone(),
             id: format!("{}:shell", row.id),
             agent: row.agent,
             cwd: row.cwd.clone(),
@@ -2017,7 +2023,11 @@ impl Host {
             return;
         };
         let now = now_ms();
-        let record = match hook::normalize(agent, &payload.raw, now) {
+        let Ok(raw) = serde_json::from_str::<serde_json::Value>(&payload.raw) else {
+            self.log.line("hook payload rejected: invalid JSON");
+            return;
+        };
+        let record = match hook::normalize_value(agent, &raw, now) {
             Ok(Some(record)) => record,
             Ok(None) => return,
             Err(error) => {
@@ -2042,18 +2052,29 @@ impl Host {
             self.log.line("hook payload for no running session");
             return;
         };
+        if agent == Agent::Claude
+            && let (Some(pid), Some(ancestors)) = (hosted.pid, &payload.ancestors)
+            && !ancestors.contains(&pid)
+        {
+            if hosted.log_foreign_now(now) {
+                self.log
+                    .line(&format!("hook from another conversation id={}", hosted.id));
+            }
+            return;
+        }
         if let Some(conversation) = record.session_id.as_deref() {
             let start = (record.event == EventKind::Started)
-                .then(|| start_source(&payload.raw).unwrap_or_default());
-            if !self.own_report(&hosted, conversation, start.as_deref(), now) {
+                .then(|| raw["source"].as_str().unwrap_or_default());
+            if !self.own_report(&hosted, conversation, start, now) {
                 return;
             }
         }
-        hosted.apply_hook(record.event, now);
-        if agent == Agent::Claude
-            && let Ok(raw) = serde_json::from_str::<serde_json::Value>(&payload.raw)
-            && hosted.work_hook(&raw)
-        {
+        // normalize accepted only known hook names from this same payload.
+        let Some(name) = raw["hook_event_name"].as_str() else {
+            return;
+        };
+        hosted.apply_hook(record.event, now, &format!("hook:{name}"));
+        if agent == Agent::Claude && hosted.work_hook(&raw) {
             self.broadcast(&hosted.id);
         }
         self.refresh(&hosted);
@@ -2215,13 +2236,6 @@ fn canonical_folder(cwd: &str) -> OpResult<String> {
         return Err(missing());
     }
     Ok(path.to_string_lossy().into_owned())
-}
-
-/// What started a Claude Code session, from a `SessionStart` hook: `startup`, `resume`,
-/// `clear` or `compact`.
-fn start_source(raw: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    value.get("source")?.as_str().map(str::to_owned)
 }
 
 /// A session as the client on `device` sees it: the device in use for it is named only to

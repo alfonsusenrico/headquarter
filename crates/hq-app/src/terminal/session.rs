@@ -4,7 +4,6 @@
 
 use std::cell::Cell;
 use std::io::BufReader;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::ClipboardType;
@@ -31,6 +30,7 @@ enum Incoming {
     Output(Vec<u8>),
     InUse(Holder),
     Ended(Option<u32>),
+    Disconnected,
     Failed(String),
 }
 
@@ -39,7 +39,7 @@ pub struct TerminalSession {
     /// The host the session runs on (add-merged-host-list D4).
     pub host: HostId,
     model: TerminalModel,
-    writer: Option<Arc<Mutex<hq_client::Writer>>>,
+    writer: Option<hq_client::Writer>,
     /// Why the pane shows no live agent: it ended, or the connection failed.
     pub ended: Option<String>,
     /// How many copies the agent has made (OSC 52), and the note for the latest, so
@@ -54,7 +54,9 @@ pub struct TerminalSession {
     pub holder: Option<Holder>,
     /// The connection's way back, until it starts: at the pane's first size, so the agent
     /// never draws at a size the pane does not show (fix-reattach-redraw).
-    unstarted: Option<UnboundedSender<Incoming>>,
+    unstarted: bool,
+    incoming: UnboundedSender<Incoming>,
+    reconnecting: bool,
     _reader: Task<()>,
     _layout_wait: Task<()>,
 }
@@ -122,7 +124,9 @@ impl TerminalSession {
             last_input: Cell::new(None),
             shell,
             holder: None,
-            unstarted: Some(tx),
+            unstarted: true,
+            incoming: tx,
+            reconnecting: false,
             _reader: reader,
             _layout_wait: layout_wait,
         }
@@ -130,9 +134,13 @@ impl TerminalSession {
 
     /// Connects and attaches at `size`, once.
     fn start(&mut self, size: GridSize) {
-        let Some(tx) = self.unstarted.take() else {
-            return;
-        };
+        if std::mem::take(&mut self.unstarted) {
+            self.attach_at(size);
+        }
+    }
+
+    fn attach_at(&self, size: GridSize) {
+        let tx = self.incoming.clone();
         let session_id = self.info.id.clone();
         let host = self.host.clone();
         let shell = self.shell;
@@ -143,8 +151,15 @@ impl TerminalSession {
     fn receive(&mut self, incoming: Incoming, cx: &mut Context<Self>) {
         match incoming {
             Incoming::Connected(stream) => {
-                self.writer = Some(Arc::new(Mutex::new(stream)));
                 let size = self.model.size();
+                if self.reconnecting {
+                    self.model = TerminalModel::new(size, self.model.palette());
+                    self.holder = None;
+                    self.last_input.set(None);
+                    self.reconnecting = false;
+                }
+                self.ended = None;
+                self.writer = Some(stream);
                 self.send(&Frame::request(&Request::Resize {
                     cols: clamp(size.columns),
                     rows: clamp(size.rows),
@@ -175,7 +190,21 @@ impl TerminalSession {
                 self.ended = Some(format!("{program} exited (code {code})"));
                 self.writer = None;
             }
+            Incoming::Disconnected => {
+                self.writer = None;
+                self.holder = None;
+                if !self.reconnecting {
+                    self.reconnecting = true;
+                    self.ended = Some("Reconnecting…".to_owned());
+                }
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let _ = this.update(cx, |session, _| session.attach_at(session.model.size()));
+                })
+                .detach();
+            }
             Incoming::Failed(message) => {
+                self.reconnecting = false;
                 self.ended = Some(message);
                 self.writer = None;
             }
@@ -183,13 +212,10 @@ impl TerminalSession {
         cx.notify();
     }
 
-    fn send(&self, frame: &Frame) {
-        if let Some(writer) = &self.writer
-            && let Ok(mut stream) = writer.lock()
-        {
-            // A failed write means the host went away; the reader reports it.
-            let _ = write_frame(&mut *stream, frame);
-        }
+    fn send(&self, frame: &Frame) -> bool {
+        self.writer
+            .clone()
+            .is_some_and(|mut stream| write_frame(&mut stream, frame).is_ok())
     }
 
     /// Owner input: keys, pasted text, composed characters.
@@ -197,10 +223,21 @@ impl TerminalSession {
         if bytes.is_empty() {
             return;
         }
+        if self.reconnecting {
+            self.ended = Some("Reconnecting… Input was not sent.".to_owned());
+            cx.notify();
+            return;
+        }
+        if !self.send(&Frame::Input(bytes.to_vec())) {
+            if self.ended.is_none() {
+                self.ended = Some("Input could not be sent.".to_owned());
+            }
+            cx.notify();
+            return;
+        }
         self.model.scroll_to_bottom();
         self.model.clear_selection();
         self.last_input.set(Some(Instant::now()));
-        self.send(&Frame::Input(bytes.to_vec()));
         cx.notify();
     }
 
@@ -217,7 +254,7 @@ impl TerminalSession {
     }
 
     pub fn set_size(&mut self, size: GridSize, cx: &mut Context<Self>) {
-        if self.unstarted.is_some() && size.columns > 0 && size.rows > 0 {
+        if self.unstarted && size.columns > 0 && size.rows > 0 {
             self.model.resize(size);
             self.start(size);
             cx.notify();
@@ -237,6 +274,14 @@ impl TerminalSession {
 
     pub fn model_mut(&mut self) -> &mut TerminalModel {
         &mut self.model
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        if let Some(stream) = self.writer.take() {
+            stream.shutdown();
+        }
     }
 }
 
@@ -283,6 +328,10 @@ fn run_connection(
     rows: u16,
     tx: &UnboundedSender<Incoming>,
 ) {
+    if tx.is_closed() {
+        return;
+    }
+    let remote_agent = matches!(host, HostId::Remote(_)) && !shell;
     let fail = |message: String| {
         let _ = tx.unbounded_send(Incoming::Failed(message));
     };
@@ -297,6 +346,10 @@ fn run_connection(
     };
     let client = match attached {
         Ok(client) => client,
+        Err(error) if remote_agent && retry_attach_error(&error) => {
+            let _ = tx.unbounded_send(Incoming::Disconnected);
+            return;
+        }
         Err(error) => return fail(format!("{error:#}")),
     };
     match client.writer.try_clone() {
@@ -318,14 +371,35 @@ fn run_connection(
                 _ => continue,
             },
             Ok(Some(Frame::Input(_))) => continue,
+            Ok(None) | Err(hq_protocol::FrameError::Io(_)) if remote_agent => {
+                Incoming::Disconnected
+            }
             Ok(None) => Incoming::Failed("the Headquarter host closed the connection".to_owned()),
             Err(error) => Incoming::Failed(error.to_string()),
         };
-        let last = matches!(incoming, Incoming::Ended(_) | Incoming::Failed(_));
+        let last = matches!(
+            incoming,
+            Incoming::Ended(_) | Incoming::Failed(_) | Incoming::Disconnected
+        );
         if tx.unbounded_send(incoming).is_err() || last {
             return;
         }
     }
+}
+
+/// Only transport failures are retried. In particular, removal of the pairing and
+/// a protocol mismatch need the owner, and a host refusal can mean the session ended.
+fn retry_attach_error(error: &anyhow::Error) -> bool {
+    if let Some(error) = crate::workspace::link_error(error) {
+        return matches!(error, hq_client::LinkError::Unreachable(_));
+    }
+    error.chain().any(|cause| {
+        cause.is::<std::io::Error>()
+            || matches!(
+                cause.downcast_ref::<hq_protocol::FrameError>(),
+                Some(hq_protocol::FrameError::Io(_))
+            )
+    })
 }
 
 /// Puts text the agent copied (OSC 52), such as a mouse selection in Claude Code, where
@@ -345,6 +419,46 @@ fn store_copy(target: ClipboardType, text: String, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_retries_transport_errors_but_stops_on_a_host_refusal() {
+        assert!(retry_attach_error(
+            &hq_client::LinkError::Unreachable("offline".into()).into()
+        ));
+        assert!(retry_attach_error(
+            &hq_protocol::FrameError::Io(std::io::ErrorKind::ConnectionReset.into()).into()
+        ));
+        assert!(!retry_attach_error(&hq_client::LinkError::NotKnown.into()));
+        assert!(!retry_attach_error(
+            &hq_client::Refused {
+                code: hq_protocol::ErrorCode::NotLive,
+                message: "session ended".into(),
+            }
+            .into()
+        ));
+    }
+
+    #[gpui::test]
+    fn offline_input_is_reported_and_is_never_queued(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let session = cx.new(|cx| {
+            let info = serde_json::from_value(serde_json::json!({
+                "id":"test", "name":"test", "agent":"claude", "cwd":"/test",
+                "status":"done", "live":true, "origin":"hosted", "created_at":0, "last_activity_at":0
+            })).unwrap();
+            TerminalSession::attach(info, HostId::Remote("test".into()), crate::theme::Theme::dark().palette, cx)
+        });
+        session.update(cx, |session, cx| {
+            session.receive(Incoming::Disconnected, cx);
+            session.input(b"x", cx);
+            assert_eq!(
+                session.ended.as_deref(),
+                Some("Reconnecting… Input was not sent.")
+            );
+            assert!(session.last_input.get().is_none());
+            assert!(session.writer.is_none());
+        });
+    }
 
     #[test]
     fn agent_copies_count_only_right_after_the_owners_input() {

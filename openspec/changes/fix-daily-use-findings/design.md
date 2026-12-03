@@ -54,6 +54,22 @@ repaint at the current width; H2, the pane reattaches itself when the stream end
 "Reconnecting" instead of dropping keys silently. The chosen fix and its spec are written into
 this design before building.
 
+On 2026-12-02 the isolated desktop reached a real paired host through a relay. An inline
+stand-in emitted 500 synthetic history lines, attached at 38 columns, and repainted at the
+desktop width. Pausing only the test host for 12 s, then for 55 s, isolated transport loss.
+The long loss left the last frame visible, an error at the foot of the pane, and a reconnect
+notice in the sidebar. Restoring the host restored the screen. In the pane, a failed reader
+clears the writer and terminates, and input silently returns with no writer. A terminal
+stream lost independently of the sidebar has no recovery trigger.
+
+Chosen correction: after a remote agent stream breaks, show reconnecting and retry the
+attachment at the current dimensions. Discard offline input with visible feedback. Start a
+fresh terminal model before consuming catch-up on the new stream. A host refusal or agent
+exit ends the attempt. Leave inline replay intact: the stand-in's width experiment did
+not establish the reported Claude history corruption. No wire change.
+
+The December 3 outage experiment showed two desktop connections opening 31 ms apart after recovery. The second displaced the first. Serialize reconnection on each paired host link so the terminal and sidebar share one new connection. Only the failed connection may be discarded when opening its stream fails.
+
 ## Failure behaviour
 
 D1 to D4 change no protocol or data. D3 errs toward showing the hosted status. D4 lines are
@@ -67,5 +83,4 @@ small and only on change.
 
 ## Open questions
 
-Which machine showed the garbled pane (Windows app or Mac app): asked 2026-11-30, unanswered;
-D5's experiment covers both.
+On 2026-12-03 the owner identified the original incident as the Mac desktop showing a session hosted on the same Mac. The local Unix socket and the agent’s upstream network connection are independent. The paired-client recovery result cannot establish the cause of this incident.
