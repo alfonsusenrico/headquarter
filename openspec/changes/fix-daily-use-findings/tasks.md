@@ -17,7 +17,7 @@ Expected Result: the status and reconnect causes are known.
 - [x] 2.3 D3 with host tests (a hosted running row is never linked; a daemon copy's hook is not
   counted as the session's own).
 - [x] 2.4 D4 with a test that the lines carry ids and states only.
-- [ ] 2.5 D5 fix from 1.2 with tests.
+- [x] 2.5 Implement and test recovery for the reproduced remote stream loss. The original local Mac symptom remains open under 1.2.
 
 Expected Result: D1 to D5 built with tests.
 
