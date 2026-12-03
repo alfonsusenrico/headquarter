@@ -109,8 +109,11 @@ impl TestEnv {
     }
 
     fn start_daemon(&mut self) {
-        let child = self
-            .command()
+        self.spawn_daemon(&mut self.command());
+    }
+
+    fn spawn_daemon(&mut self, command: &mut Command) {
+        let child = command
             .arg("daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -4973,18 +4976,7 @@ fn code_again(shower: &mut Conn) -> String {
 #[test]
 fn pairing_codes_work_once_and_briefly() {
     let mut env = TestEnv::new("pairing");
-    let daemon = env
-        .command()
-        .env("HQ_REMOTE_PAIR_SECS", "2")
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    env.daemons.push(daemon);
-    let socket = env.host_dir().join("agentd.sock");
-    wait_until("host socket", || UnixStream::connect(&socket).is_ok());
+    env.start_daemon();
 
     // An unknown phone without a code learns nothing.
     let (mut shower, code) = env.remote_on_and_pair();
@@ -5010,20 +5002,6 @@ fn pairing_codes_work_once_and_briefly() {
     ));
     assert!(matches!(
         Phone::new().pair(&code, "Second"),
-        Some(Response::Error { .. })
-    ));
-
-    // Expired after its time.
-    let code = match shower.request(&Request::RemotePair {}) {
-        Response::RemotePairing { code, .. } => code,
-        other => panic!("no code: {other:?}"),
-    };
-    assert!(matches!(
-        shower.next_response(),
-        Response::RemotePairExpired { .. }
-    ));
-    assert!(matches!(
-        Phone::new().pair(&code, "Late"),
         Some(Response::Error { .. })
     ));
 
@@ -5071,6 +5049,21 @@ fn pairing_codes_work_once_and_briefly() {
         }
         other => panic!("unexpected devices answer {other:?}"),
     }
+
+    // Keep the paired device on disk so the gateway remains reachable after expiry.
+    // Only this phase needs a short lifetime. The guesses above open five connections.
+    assert!(matches!(local.request(&Request::Stop {}), Response::Done));
+    assert!(env.daemons.pop().unwrap().wait().unwrap().success());
+    env.spawn_daemon(env.command().env("HQ_REMOTE_PAIR_SECS", "2"));
+    let (mut shower, code) = env.remote_on_and_pair();
+    assert!(matches!(
+        shower.next_response(),
+        Response::RemotePairExpired { .. }
+    ));
+    assert!(matches!(
+        Phone::new().pair(&code, "Late"),
+        Some(Response::Error { .. })
+    ));
 }
 
 /// Remote control runs while a phone is paired; removing the last one stops it and closes
@@ -5111,18 +5104,7 @@ fn removing_the_last_phone_stops_remote_control() {
 #[test]
 fn an_unused_code_stops_remote_control_again() {
     let mut env = TestEnv::new("remotecode");
-    let daemon = env
-        .command()
-        .env("HQ_REMOTE_PAIR_SECS", "1")
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    env.daemons.push(daemon);
-    let socket = env.host_dir().join("agentd.sock");
-    wait_until("host socket", || UnixStream::connect(&socket).is_ok());
+    env.spawn_daemon(env.command().env("HQ_REMOTE_PAIR_SECS", "1"));
     let (mut shower, _code) = env.remote_on_and_pair();
     assert!(env.log().contains("remote enabled"));
     assert!(matches!(

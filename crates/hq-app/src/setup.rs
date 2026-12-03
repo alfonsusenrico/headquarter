@@ -405,14 +405,14 @@ impl Setup {
             agents_on,
             look: self.look(),
         };
-        let now = chrono::Local::now();
+        let now = jiff::Zoned::now();
         let known: Vec<&str> = hq_discovery::KNOWN_AGENTS
             .iter()
             .map(|agent| agent.id)
             .collect();
         let outcome = match &self.existing {
             None => {
-                let text = setup::render(&choices, &now.format("%Y-%m-%d").to_string());
+                let text = setup::render(&choices, &now.strftime("%Y-%m-%d").to_string());
                 match setup::write_new(&self.file, &text) {
                     Ok(true) => Outcome::Saved,
                     Ok(false) => Outcome::LeftAlone(self.file.clone()),
@@ -426,7 +426,7 @@ impl Setup {
                     Ok(edited) => {
                         let backup = setup::backup_path(
                             &self.file,
-                            &now.format("%Y%m%d-%H%M%S").to_string(),
+                            &now.strftime("%Y%m%d-%H%M%S").to_string(),
                         );
                         match setup::replace_with_copy(&self.file, &backup, &edited.text) {
                             Ok(()) => Outcome::Saved,
@@ -455,7 +455,7 @@ impl Setup {
     /// nothing changes.
     fn skip(&mut self, cx: &mut Context<Self>) {
         if self.existing.is_none() {
-            let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
             let text = setup::render(&Choices::default(), &date);
             if let Err(error) = setup::write_new(&self.file, &text) {
                 self.outcome = Some(Outcome::Failed(format!(

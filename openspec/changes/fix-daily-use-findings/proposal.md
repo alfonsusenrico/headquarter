@@ -64,3 +64,12 @@ None.
 reattach), `crates/hq-daemon` (`host/outside.rs`, `host/mod.rs`, `session.rs` replay),
 `crates/hq-signals` (status tracker log hook). No protocol change expected; if D5 needs one,
 it is surfaced to the owner first. Release as 0.4.x on the owner's go.
+
+## Release prerequisites approved 2026-12-03
+
+The owner requested the next installable patch and approved replacing the five direct
+chrono dependencies, updating url and curve25519-dalek to patched versions and stabilizing
+the pairing integration test. Preserve local civil dates and daylight-saving behavior,
+time displays, wire timestamps, expiry, code single use, guess limits and withdrawal.
+Verify with the existing date and pairing suites, targeted timezone regressions,
+cargo-deny and the full project check before submitting for merge.

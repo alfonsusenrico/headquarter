@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
 use gpui::{
     Anchor, AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
@@ -20,6 +19,7 @@ use gpui_component::scroll::Scrollbar;
 use hq_protocol::sidebar::{UNTITLED, age, display_title, untitled_id};
 use hq_protocol::{Origin, RemoveWay, SessionInfo, removal_ways};
 use hq_signals::event::Agent;
+use jiff::{Timestamp, Zoned, civil::Date};
 
 use super::folders::{self, FolderRow};
 use crate::hosts::HostId;
@@ -84,14 +84,14 @@ pub enum PickItem {
 }
 
 /// The heading for a day: Today, Yesterday, a weekday within the week, then dates.
-pub fn day_heading(day: NaiveDate, today: NaiveDate) -> String {
-    let days_ago = (today - day).num_days();
+pub fn day_heading(day: Date, today: Date) -> String {
+    let days_ago = (today - day).get_days();
     match days_ago {
         0 => "Today".to_owned(),
         1 => "Yesterday".to_owned(),
-        2..=6 => day.format("%A").to_string(),
-        _ if day.year() == today.year() => day.format("%-d %B").to_string(),
-        _ => day.format("%-d %B %Y").to_string(),
+        2..=6 => day.strftime("%A").to_string(),
+        _ if day.year() == today.year() => day.strftime("%-d %B").to_string(),
+        _ => day.strftime("%-d %B %Y").to_string(),
     }
 }
 
@@ -150,12 +150,12 @@ pub fn counts(sessions: &[SessionInfo]) -> HashMap<Option<Agent>, usize> {
 /// terminal first, then the rest grouped by the local day of their last activity,
 /// newest first. `order` holds each session's activity when the window opened, so the
 /// list keeps its order while it is open.
-pub fn pick_items<Tz: TimeZone>(
+pub fn pick_items(
     sessions: &[SessionInfo],
     filters: &Filters,
     order: &HashMap<String, u64>,
     home: &Path,
-    now: &DateTime<Tz>,
+    now: &Zoned,
 ) -> Vec<PickItem> {
     let when = |session: &SessionInfo| {
         order
@@ -168,18 +168,16 @@ pub fn pick_items<Tz: TimeZone>(
         .filter(|session| matches(session, filters))
         .collect();
     shown.sort_by_key(|session| (std::cmp::Reverse(when(session)), session.id.as_str()));
-    let zone = now.timezone();
-    let today = now.date_naive();
-    let now_ms = u64::try_from(now.timestamp_millis()).unwrap_or(0);
+    let zone = now.time_zone();
+    let today = now.date();
+    let now_ms = u64::try_from(now.timestamp().as_millisecond()).unwrap_or(0);
 
     let mut items = Vec::new();
-    let mut current_day: Option<NaiveDate> = None;
+    let mut current_day: Option<Date> = None;
     for session in shown {
         let millis = i64::try_from(when(session)).unwrap_or(i64::MAX);
-        let day = zone
-            .timestamp_millis_opt(millis)
-            .single()
-            .map_or(today, |at| at.date_naive());
+        let day =
+            Timestamp::from_millisecond(millis).map_or(today, |at| zone.to_datetime(at).date());
         if current_day != Some(day) {
             items.push(PickItem::Day(day_heading(day, today)));
             current_day = Some(day);
@@ -453,7 +451,7 @@ impl OpenSessions {
             &self.filters,
             &self.order,
             &self.home,
-            &Local::now(),
+            &Zoned::now(),
         )
     }
 
@@ -1201,7 +1199,6 @@ impl Render for OpenSessions {
 
 #[cfg(test)]
 mod tests {
-    use chrono::FixedOffset;
     use hq_protocol::{External, Origin};
     use hq_signals::status::Status;
 
@@ -1210,10 +1207,10 @@ mod tests {
     const HOUR: u64 = 3_600_000;
 
     /// Noon on 20 October 2026, UTC+7.
-    fn now() -> DateTime<FixedOffset> {
-        FixedOffset::east_opt(7 * 3600)
-            .unwrap()
-            .with_ymd_and_hms(2026, 10, 20, 12, 0, 0)
+    fn now() -> Zoned {
+        jiff::civil::date(2026, 10, 20)
+            .at(12, 0, 0, 0)
+            .in_tz("Asia/Jakarta")
             .unwrap()
     }
 
@@ -1222,7 +1219,7 @@ mod tests {
     }
 
     fn session(id: &str, agent: Agent, cwd: &str, hours_ago: u64) -> SessionInfo {
-        let now_ms = u64::try_from(now().timestamp_millis()).unwrap();
+        let now_ms = u64::try_from(now().timestamp().as_millisecond()).unwrap();
         SessionInfo {
             id: id.to_owned(),
             agent,
@@ -1407,7 +1404,7 @@ mod tests {
             .map(|session| (session.id.clone(), session.last_activity_at))
             .collect();
         // "last-year" becomes active while the window is open.
-        let now_ms = u64::try_from(now().timestamp_millis()).unwrap();
+        let now_ms = u64::try_from(now().timestamp().as_millisecond()).unwrap();
         sessions.last_mut().unwrap().last_activity_at = now_ms;
         let kept = pick_items(&sessions, &Filters::default(), &order, &home(), &now());
         assert_eq!(lines(&kept), lines(&items(&Filters::default())));
@@ -1464,8 +1461,8 @@ mod tests {
 
     #[test]
     fn day_headings() {
-        let today = NaiveDate::from_ymd_opt(2026, 10, 20).unwrap();
-        let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        let today = Date::new(2026, 10, 20).unwrap();
+        let day = |m, d| Date::new(2026, m, d).unwrap();
         assert_eq!(day_heading(today, today), "Today");
         assert_eq!(day_heading(day(10, 19), today), "Yesterday");
         assert_eq!(day_heading(day(10, 16), today), "Friday");

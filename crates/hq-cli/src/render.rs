@@ -131,14 +131,11 @@ pub fn agent_checks(checks: &[hq_protocol::AgentCheck]) -> String {
 
 /// `hq usage`: each agent's windows with share used, reset time and reading age, or
 /// why its usage cannot be read.
-pub fn usage_list<Tz: chrono::TimeZone>(agents: &[AgentUsage], now: &chrono::DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
+pub fn usage_list(agents: &[AgentUsage], now: &jiff::Zoned) -> String {
     if agents.is_empty() {
         return "No agents are enabled.\n".to_owned();
     }
-    let now_secs = u64::try_from(now.timestamp()).unwrap_or(0);
+    let now_secs = u64::try_from(now.timestamp().as_second()).unwrap_or(0);
     let mut out = String::new();
     for agent in agents {
         let name = agent.agent.to_string();
@@ -455,10 +452,11 @@ mod tests {
 
     #[test]
     fn usage_lists_windows_ages_and_reasons() {
-        use chrono::TimeZone;
-        let zone = chrono::FixedOffset::east_opt(7 * 3_600).unwrap();
-        let now = zone.with_ymd_and_hms(2026, 10, 20, 10, 0, 0).unwrap();
-        let now_secs = u64::try_from(now.timestamp()).unwrap();
+        let now = jiff::civil::date(2026, 10, 20)
+            .at(10, 0, 0, 0)
+            .in_tz("Asia/Jakarta")
+            .unwrap();
+        let now_secs = u64::try_from(now.timestamp().as_second()).unwrap();
         let window = |minutes, used, resets_at| hq_protocol::UsageWindow {
             minutes: Some(minutes),
             used_percent: used,

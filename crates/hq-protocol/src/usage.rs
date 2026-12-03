@@ -1,8 +1,8 @@
 //! How usage readings are shown, shared by `hq usage` and the app's usage strip so
 //! both say the same thing (`add-quota-footer` design D3).
 
-use chrono::{DateTime, TimeZone};
 use hq_signals::quota::{standing_windows, window_label};
+use jiff::{Timestamp, Zoned};
 
 use crate::{Account, AgentUsage, UsageWindow};
 
@@ -239,52 +239,44 @@ pub fn label(agents: &[AgentUsage], now_secs: u64) -> Option<String> {
 
 /// "Couldn't update since 3:12 PM" when the latest update failed or a reading is
 /// overdue; `None` while readings are current.
-pub fn update_note<Tz: TimeZone>(usage: &AgentUsage, now: &DateTime<Tz>) -> Option<String>
-where
-    Tz::Offset: std::fmt::Display,
-{
+pub fn update_note(usage: &AgentUsage, now: &Zoned) -> Option<String> {
     let read_at = usage.read_at?;
-    let now_secs = u64::try_from(now.timestamp()).unwrap_or(0);
+    let now_secs = u64::try_from(now.timestamp().as_second()).unwrap_or(0);
     let overdue = now_secs.saturating_sub(read_at) > OVERDUE_AFTER_SECS;
     if usage.problem.is_none() && !overdue {
         return None;
     }
-    let zone = now.timezone();
-    let at = zone
-        .timestamp_opt(i64::try_from(read_at).ok()?, 0)
-        .single()?;
-    let when = if at.date_naive() == now.date_naive() {
-        at.format("%-I:%M %p").to_string()
+    let at = Timestamp::from_second(i64::try_from(read_at).ok()?)
+        .ok()?
+        .to_zoned(now.time_zone().clone());
+    let when = if at.date() == now.date() {
+        at.strftime("%-I:%M %p").to_string()
     } else {
-        at.format("%a %-I:%M %p").to_string()
+        at.strftime("%a %-I:%M %p").to_string()
     };
     Some(format!("Couldn't update since {when}"))
 }
 
 /// "resets 3:40 PM" today, "resets Tue 9:00 AM" within the week, then the date.
-pub fn reset_text<Tz: TimeZone>(resets_at: u64, now: &DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let zone = now.timezone();
+pub fn reset_text(resets_at: u64, now: &Zoned) -> String {
     let Some(at) = i64::try_from(resets_at)
         .ok()
-        .and_then(|secs| zone.timestamp_opt(secs, 0).single())
+        .and_then(|secs| Timestamp::from_second(secs).ok())
+        .map(|at| at.to_zoned(now.time_zone().clone()))
     else {
         return "reset time unknown".to_owned();
     };
-    let days = (at.date_naive() - now.date_naive()).num_days();
-    let time = at.format("%-I:%M %p");
+    let days = (at.date() - now.date()).get_days();
+    let time = at.strftime("%-I:%M %p");
     match days {
         ..=0 => format!("resets {time}"),
-        1..=6 => format!("resets {} {time}", at.format("%a")),
-        _ => format!("resets {} {time}", at.format("%-d %b")),
+        1..=6 => format!("resets {} {time}", at.strftime("%a")),
+        _ => format!("resets {} {time}", at.strftime("%-d %b")),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::FixedOffset;
     use hq_signals::event::Agent;
 
     use super::*;
@@ -520,9 +512,11 @@ mod tests {
     #[test]
     fn a_note_only_when_an_update_failed_or_is_overdue() {
         // Tuesday 20 October 2026, 10:00 at UTC+7.
-        let zone = FixedOffset::east_opt(7 * 3_600).unwrap();
-        let now = zone.with_ymd_and_hms(2026, 10, 20, 10, 0, 0).unwrap();
-        let secs = u64::try_from(now.timestamp()).unwrap();
+        let now = jiff::civil::date(2026, 10, 20)
+            .at(10, 0, 0, 0)
+            .in_tz("Asia/Jakarta")
+            .unwrap();
+        let secs = u64::try_from(now.timestamp().as_second()).unwrap();
         let mut codex = usage(Agent::Codex, vec![], Some(secs - 240));
         assert_eq!(update_note(&codex, &now), None);
         codex.problem = Some("timed out".into());
@@ -564,13 +558,18 @@ mod tests {
     #[test]
     fn reset_times_in_local_twelve_hour_time() {
         // Tuesday 20 October 2026, 10:00 at UTC+7.
-        let zone = FixedOffset::east_opt(7 * 3_600).unwrap();
-        let now = zone.with_ymd_and_hms(2026, 10, 20, 10, 0, 0).unwrap();
+        let now = jiff::civil::date(2026, 10, 20)
+            .at(10, 0, 0, 0)
+            .in_tz("Asia/Jakarta")
+            .unwrap();
         let at = |d, h, m| {
             u64::try_from(
-                zone.with_ymd_and_hms(2026, 10, d, h, m, 0)
+                jiff::civil::date(2026, 10, d)
+                    .at(h, m, 0, 0)
+                    .in_tz("Asia/Jakarta")
                     .unwrap()
-                    .timestamp(),
+                    .timestamp()
+                    .as_second(),
             )
             .unwrap()
         };

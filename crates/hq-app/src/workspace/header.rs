@@ -316,13 +316,14 @@ impl Workspace {
         if let Some(window_size) = details.context_window {
             panel = panel.child(row("Context window", header::tokens(window_size)));
         }
-        let started =
-            chrono::DateTime::from_timestamp_millis(i64::try_from(session.created_at).unwrap_or(0))
-                .map(|at| {
-                    at.with_timezone(&chrono::Local)
-                        .format("%b %-d, %-I:%M %p")
-                        .to_string()
-                });
+        let started = i64::try_from(session.created_at)
+            .ok()
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+            .map(|at| {
+                at.to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%b %-d, %-I:%M %p")
+                    .to_string()
+            });
         if let Some(started) = started {
             panel = panel.child(row("Started", started));
         }

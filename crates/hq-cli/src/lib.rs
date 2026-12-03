@@ -217,7 +217,7 @@ fn run(command: Command) -> Result<ExitCode> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&agents)?);
             } else {
-                print!("{}", render::usage_list(&agents, &chrono::Local::now()));
+                print!("{}", render::usage_list(&agents, &jiff::Zoned::now()));
             }
             Ok(ExitCode::SUCCESS)
         }

@@ -2791,7 +2791,7 @@ impl Workspace {
         let chrome = self.theme.chrome;
         let agent = usage.agent;
         let rings = usage::rings(usage, now);
-        let note = usage::update_note(usage, &chrono::Local::now());
+        let note = usage::update_note(usage, &jiff::Zoned::now());
         // An old reading greys its rings, except one near its limit, which stays a pale
         // red so a high share never looks calm (refine-background-mark-and-ring D2).
         let color = |percent: Option<f64>| {
@@ -2981,7 +2981,7 @@ impl Workspace {
     fn usage_details(&self, usage: &AgentUsage) -> gpui::Div {
         let chrome = self.theme.chrome;
         let now = hq_signals::now_ms() / 1000;
-        let local_now = chrono::Local::now();
+        let local_now = jiff::Zoned::now();
         let mut part = div().flex().flex_col().gap(px(8.)).child(
             div()
                 .flex()

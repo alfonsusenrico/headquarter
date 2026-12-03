@@ -18,11 +18,11 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
-use chrono::Local;
 use hq_signals::claude_usage::parse_usage_screen;
 use hq_signals::quota::QuotaWindow;
 use hq_signals::scanner::{PROGRAM_STATUS_SUPPORT_REPLY, ProgramState, Scanner, TerminalSignal};
 use hq_signals::{adapters, external};
+use jiff::Zoned;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 /// Wide and tall enough that the whole usage block is on screen.
@@ -153,7 +153,7 @@ fn drive(
             let _ = scanner.feed(&chunk);
             send(&mut writer, &screen.feed(&chunk));
         }
-        let parsed = parse_usage_screen(&screen.lines(), &Local::now());
+        let parsed = parse_usage_screen(&screen.lines(), &Zoned::now());
         match (&parsed, shown_at) {
             (Ok(_), None) => shown_at = Some(Instant::now()),
             (Ok(_), Some(at)) if at.elapsed() >= SETTLE => return parsed,
