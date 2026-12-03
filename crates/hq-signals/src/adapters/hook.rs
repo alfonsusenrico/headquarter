@@ -26,20 +26,29 @@ impl std::fmt::Display for HookError {
 /// Returns `Ok(None)` for valid payloads that carry no status meaning.
 pub fn normalize(agent: Agent, raw: &str, now_ms: u64) -> Result<Option<EventRecord>, HookError> {
     let value: Value = serde_json::from_str(raw).map_err(|_| HookError::InvalidJson)?;
+    normalize_value(agent, &value, now_ms)
+}
+
+/// Normalizes a parsed hook so the host can use the same object for background-work details.
+pub fn normalize_value(
+    agent: Agent,
+    value: &Value,
+    now_ms: u64,
+) -> Result<Option<EventRecord>, HookError> {
     value.as_object().ok_or(HookError::InvalidJson)?;
 
-    let session_id = string_field(&value, "session_id").ok_or(HookError::MissingSessionId)?;
-    let Some(event) = hook_event(&value) else {
+    let session_id = string_field(value, "session_id").ok_or(HookError::MissingSessionId)?;
+    let Some(event) = hook_event(value) else {
         return Ok(None);
     };
     let mut record = EventRecord::new(now_ms, agent, Source::Hook, event);
     record.session_id = Some(session_id);
-    record.cwd = string_field(&value, "cwd");
+    record.cwd = string_field(value, "cwd");
     if matches!(
         event,
         EventKind::ToolActivity | EventKind::NeedsInput(NeedsReason::Permission)
     ) {
-        record.tool_name = string_field(&value, "tool_name");
+        record.tool_name = string_field(value, "tool_name");
     }
     Ok(Some(record))
 }

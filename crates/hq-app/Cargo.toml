@@ -30,7 +30,7 @@ alacritty_terminal = "=0.26.0"
 anyhow = "1"
 # Reads the one file Headquarter needs from a vendor's zipped logo pack (`marks.rs`).
 flate2 = "1"
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+jiff = "0.2"
 futures = "0.3"
 log = { version = "0.4", features = ["std"] }
 gpui = { package = "gpui-pre", version = "=0.3.9" }

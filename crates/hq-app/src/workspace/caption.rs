@@ -65,6 +65,7 @@ impl Workspace {
                 .font_family(font)
                 .text_size(px(10.))
                 .text_color(hsla(chrome.text))
+                .occlude()
                 .window_control_area(area)
                 .child(glyph)
         };

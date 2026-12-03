@@ -520,8 +520,8 @@ pub fn parse_agy_usage(answer: &Value) -> Option<Vec<QuotaWindow>> {
             let resets_at = bucket
                 .get("reset_time")
                 .and_then(Value::as_str)
-                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                .and_then(|at| u64::try_from(at.timestamp()).ok());
+                .and_then(|at| at.parse::<jiff::Timestamp>().ok())
+                .and_then(|at| u64::try_from(at.as_second()).ok());
             windows.push(QuotaWindow {
                 duration_mins: Some(minutes),
                 used_percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),

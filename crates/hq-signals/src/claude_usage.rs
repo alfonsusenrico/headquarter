@@ -17,7 +17,11 @@
 //! ...
 //! ```
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone};
+use jiff::{
+    SignedDuration, Zoned,
+    civil::{Date, Time},
+    tz::AmbiguousOffset,
+};
 
 use crate::quota::QuotaWindow;
 
@@ -28,10 +32,7 @@ const BLOCK_LINES: usize = 4;
 
 /// The windows on a `/usage` screen. Reset times are read as the local time of `now`,
 /// which is the zone Claude Code prints them in.
-pub fn parse_usage_screen<Tz: TimeZone>(
-    lines: &[String],
-    now: &DateTime<Tz>,
-) -> Result<Vec<QuotaWindow>, String> {
+pub fn parse_usage_screen(lines: &[String], now: &Zoned) -> Result<Vec<QuotaWindow>, String> {
     let mut windows = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         let Some((minutes, model)) = heading(line.trim()) else {
@@ -98,21 +99,28 @@ fn percent_used(line: &str) -> Option<f64> {
 
 /// Unix seconds for "11:30am (Asia/Jakarta)" or "Oct 24 at 3pm (Asia/Jakarta)": the
 /// next such time from `now`.
-fn reset_time<Tz: TimeZone>(text: &str, now: &DateTime<Tz>) -> Option<u64> {
+fn reset_time(text: &str, now: &Zoned) -> Option<u64> {
     let text = text.split(" (").next()?.trim();
     let (date, time) = match text.split_once(" at ") {
         Some((date, time)) => (Some(date.trim()), time.trim()),
         None => (None, text),
     };
     let time = clock(time)?;
-    let zone = now.timezone();
-    let local = |day: NaiveDate| zone.from_local_datetime(&day.and_time(time)).earliest();
-    let today = now.date_naive();
+    let local = |day: Date| {
+        let at = now
+            .time_zone()
+            .to_ambiguous_timestamp(day.to_datetime(time));
+        match at.offset() {
+            AmbiguousOffset::Gap { .. } => None,
+            _ => at.earlier().ok(),
+        }
+    };
+    let today = now.date();
     let at = match date {
         None => {
             let at = local(today)?;
-            if at < *now {
-                local(today + Duration::days(1))?
+            if at < now.timestamp() {
+                local(today.tomorrow().ok()?)?
             } else {
                 at
             }
@@ -120,21 +128,21 @@ fn reset_time<Tz: TimeZone>(text: &str, now: &DateTime<Tz>) -> Option<u64> {
         Some(date) => {
             let (month, day) = date.split_once(' ')?;
             let month = month_number(month)?;
-            let day: u32 = day.trim().parse().ok()?;
-            let at = local(NaiveDate::from_ymd_opt(today.year(), month, day)?)?;
+            let day: i8 = day.trim().parse().ok()?;
+            let at = local(Date::new(today.year(), month, day).ok()?)?;
             // "Jan 2" read in late December belongs to the next year.
-            if at < now.clone() - Duration::days(1) {
-                local(NaiveDate::from_ymd_opt(today.year() + 1, month, day)?)?
+            if now.timestamp().duration_since(at) > SignedDuration::from_hours(24) {
+                local(Date::new(today.year() + 1, month, day).ok()?)?
             } else {
                 at
             }
         }
     };
-    u64::try_from(at.timestamp()).ok()
+    u64::try_from(at.as_second()).ok()
 }
 
 /// "11:30am", "3pm", "12am".
-fn clock(text: &str) -> Option<NaiveTime> {
+fn clock(text: &str) -> Option<Time> {
     let lower = text.to_ascii_lowercase();
     let (digits, afternoon) = if let Some(rest) = lower.strip_suffix("pm") {
         (rest, true)
@@ -142,8 +150,8 @@ fn clock(text: &str) -> Option<NaiveTime> {
         (lower.strip_suffix("am")?, false)
     };
     let (hour, minute) = match digits.split_once(':') {
-        Some((hour, minute)) => (hour.parse::<u32>().ok()?, minute.parse::<u32>().ok()?),
-        None => (digits.parse::<u32>().ok()?, 0),
+        Some((hour, minute)) => (hour.parse::<i8>().ok()?, minute.parse::<i8>().ok()?),
+        None => (digits.parse::<i8>().ok()?, 0),
     };
     if !(1..=12).contains(&hour) {
         return None;
@@ -154,10 +162,10 @@ fn clock(text: &str) -> Option<NaiveTime> {
         (hour, true) => hour + 12,
         (hour, false) => hour,
     };
-    NaiveTime::from_hms_opt(hour, minute, 0)
+    Time::new(hour, minute, 0, 0).ok()
 }
 
-fn month_number(name: &str) -> Option<u32> {
+fn month_number(name: &str) -> Option<i8> {
     let months = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
@@ -165,12 +173,11 @@ fn month_number(name: &str) -> Option<u32> {
     months
         .iter()
         .position(|month| *month == name)
-        .and_then(|index| u32::try_from(index + 1).ok())
+        .and_then(|index| i8::try_from(index + 1).ok())
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::FixedOffset;
 
     use super::*;
 
@@ -198,19 +205,21 @@ Esc to cancel";
     }
 
     /// Wednesday 21 October 2026, 08:00 at UTC+7.
-    fn now() -> DateTime<FixedOffset> {
-        FixedOffset::east_opt(7 * 3_600)
-            .unwrap()
-            .with_ymd_and_hms(2026, 10, 21, 8, 0, 0)
+    fn now() -> Zoned {
+        jiff::civil::date(2026, 10, 21)
+            .at(8, 0, 0, 0)
+            .in_tz("Asia/Jakarta")
             .unwrap()
     }
 
-    fn at(day: u32, hour: u32, minute: u32) -> u64 {
-        let zone = FixedOffset::east_opt(7 * 3_600).unwrap();
+    fn at(day: i8, hour: i8, minute: i8) -> u64 {
         u64::try_from(
-            zone.with_ymd_and_hms(2026, 10, day, hour, minute, 0)
+            jiff::civil::date(2026, 10, day)
+                .at(hour, minute, 0, 0)
+                .in_tz("Asia/Jakarta")
                 .unwrap()
-                .timestamp(),
+                .timestamp()
+                .as_second(),
         )
         .unwrap()
     }
@@ -242,6 +251,16 @@ Esc to cancel";
             ],
             "the advice line's 97% is not a window"
         );
+    }
+
+    #[test]
+    fn reset_times_across_dst_skip_a_gap_and_use_the_first_repeated_time() {
+        let spring = "2026-03-08T00:00-05:00[America/New_York]".parse().unwrap();
+        assert_eq!(reset_time("2:30am", &spring), None);
+
+        let fall = "2026-11-01T00:00-04:00[America/New_York]".parse().unwrap();
+        let first = "2026-11-01T05:30:00Z".parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(reset_time("1:30am", &fall), Some(first.as_second() as u64));
     }
 
     #[test]

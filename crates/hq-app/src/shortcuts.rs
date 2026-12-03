@@ -205,12 +205,19 @@ pub const SHORTCUTS: [Entry; 13] = [
 
 /// The app shortcut for `key` with `keys` held, if it is one.
 pub fn shortcut(key: &str, keys: Keys, mac: bool) -> Option<Shortcut> {
-    if !is_command(keys, mac) {
-        return None;
-    }
+    match_shortcut(key, keys, mac, cfg!(windows))
+}
+
+fn match_shortcut(key: &str, keys: Keys, mac: bool, windows: bool) -> Option<Shortcut> {
+    let command = is_command(keys, mac);
+    // GPUI on Windows consumes Shift when translating a digit or punctuation key.
+    let translated = windows && keys.control && !keys.alt && !keys.platform;
     SHORTCUTS
         .iter()
-        .find(|entry| (entry.key == key || entry.shifted == Some(key)) && (mac || !entry.mac_only))
+        .filter(|entry| mac || !entry.mac_only)
+        .find(|entry| {
+            (command && entry.key == key) || ((command || translated) && entry.shifted == Some(key))
+        })
         .map(|entry| entry.shortcut)
 }
 
@@ -396,6 +403,31 @@ mod tests {
         shift: true,
         platform: false,
     };
+
+    #[test]
+    fn windows_translated_shortcuts_require_ctrl_and_a_shifted_alias() {
+        for (key, action) in [
+            ("!", Shortcut::FocusSidebar),
+            ("@", Shortcut::FocusTerminal),
+            ("?", Shortcut::KeyboardShortcuts),
+        ] {
+            assert_eq!(match_shortcut(key, CTRL, false, true), Some(action));
+            assert_eq!(match_shortcut(key, CTRL, false, false), None);
+            for keys in [
+                Keys::default(),
+                Keys { alt: true, ..CTRL },
+                Keys {
+                    platform: true,
+                    ..CTRL
+                },
+            ] {
+                assert_eq!(match_shortcut(key, keys, false, true), None);
+            }
+        }
+        for key in ["1", "2", "/", "t"] {
+            assert_eq!(match_shortcut(key, CTRL, false, true), None);
+        }
+    }
 
     /// Every shortcut; the match fails to compile when one is added without a row here.
     const ALL: [Shortcut; 13] = [

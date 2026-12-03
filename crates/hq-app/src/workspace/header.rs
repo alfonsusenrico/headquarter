@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, ClickEvent, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
     ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
@@ -113,6 +114,7 @@ impl Workspace {
             .child(
                 div()
                     .id("header-folder")
+                    .when(cfg!(windows), |control| control.occlude())
                     .flex_none()
                     .cursor_pointer()
                     .text_color(hsla(chrome.muted))
@@ -194,6 +196,7 @@ impl Workspace {
                 right,
                 div()
                     .id("header-left")
+                    .when(cfg!(windows), |control| control.occlude())
                     .flex_none()
                     .text_color(hsla(chrome.muted))
                     .child(left_words.clone())
@@ -206,6 +209,9 @@ impl Workspace {
         }
 
         div()
+            .when(cfg!(windows), |header| {
+                header.window_control_area(gpui::WindowControlArea::Drag)
+            })
             .h(px(HEADER_HEIGHT))
             .flex_none()
             .flex()
@@ -233,6 +239,7 @@ impl Workspace {
         let filled = meter_fill(used);
         div()
             .id("header-meter")
+            .when(cfg!(windows), |control| control.occlude())
             .flex_none()
             .flex()
             .items_center()
@@ -309,13 +316,14 @@ impl Workspace {
         if let Some(window_size) = details.context_window {
             panel = panel.child(row("Context window", header::tokens(window_size)));
         }
-        let started =
-            chrono::DateTime::from_timestamp_millis(i64::try_from(session.created_at).unwrap_or(0))
-                .map(|at| {
-                    at.with_timezone(&chrono::Local)
-                        .format("%b %-d, %-I:%M %p")
-                        .to_string()
-                });
+        let started = i64::try_from(session.created_at)
+            .ok()
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+            .map(|at| {
+                at.to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%b %-d, %-I:%M %p")
+                    .to_string()
+            });
         if let Some(started) = started {
             panel = panel.child(row("Started", started));
         }

@@ -183,6 +183,7 @@ impl Host {
                 background: session.background,
             };
             match row {
+                Some(row) if lock(&self.live).contains_key(&row.id) => continue,
                 Some(row) => {
                     linked.insert(row.id, external);
                 }
@@ -213,6 +214,29 @@ impl Host {
                 )
                 .collect::<Vec<String>>();
             let unlinked_news = unlinked_changes(&view.unlinked, &unlinked);
+            for id in &changed {
+                let before = view.linked.get(id);
+                let after = linked.get(id);
+                let identity = |entry: &External| (entry.pid, entry.background);
+                if before.map(identity) == after.map(identity) {
+                    continue;
+                }
+                for (action, entry) in [("unlink", before), ("link", after)] {
+                    if let Some(entry) = entry {
+                        let kind = if entry.background {
+                            "background"
+                        } else {
+                            "interactive"
+                        };
+                        let pid = entry
+                            .pid
+                            .map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
+                        self.log.line(&format!(
+                            "outside {action} session={id} pid={pid} kind={kind}"
+                        ));
+                    }
+                }
+            }
             view.linked = linked;
             view.unlinked = unlinked;
             view.failures = failures;

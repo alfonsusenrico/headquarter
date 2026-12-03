@@ -24,6 +24,9 @@ pub struct ForwardedPayload {
     pub raw: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Snapshot before the short-lived helper exits. Older helpers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestors: Option<Vec<u32>>,
 }
 
 /// Sends one payload line. Errors are returned for tests; hook programs ignore them.
@@ -34,6 +37,7 @@ pub fn send(socket: &Path, agent: &str, raw: &str, session: Option<&str>) -> std
         agent: agent.to_owned(),
         raw: raw.to_owned(),
         session: session.map(str::to_owned),
+        ancestors: (agent == "claude" && session.is_some()).then(crate::resources::own_ancestors),
     })?;
     line.push(b'\n');
     stream.write_all(&line)

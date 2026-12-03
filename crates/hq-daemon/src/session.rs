@@ -112,6 +112,7 @@ impl InUse {
 }
 
 pub struct Hosted {
+    log: Arc<crate::log::Log>,
     pub id: String,
     pub agent: Agent,
     pub cwd: String,
@@ -170,6 +171,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct HostedParts {
+    pub log: Arc<crate::log::Log>,
     pub id: String,
     pub agent: Agent,
     pub cwd: String,
@@ -210,6 +212,7 @@ impl StatusChange {
 impl Hosted {
     pub fn new(parts: HostedParts) -> Hosted {
         Hosted {
+            log: parts.log,
             id: parts.id,
             agent: parts.agent,
             cwd: parts.cwd,
@@ -353,19 +356,32 @@ impl Hosted {
     pub fn input(&self, bytes: &[u8], now_ms: u64) {
         self.write_to_agent(bytes);
         if !is_terminal_report(bytes) {
-            self.apply(EventKind::Seen, now_ms);
+            self.apply(EventKind::Seen, now_ms, "input");
         }
     }
 
-    pub fn apply(&self, event: EventKind, now_ms: u64) {
-        lock(&self.tracker).apply(event, now_ms);
+    pub fn apply(&self, event: EventKind, now_ms: u64, source: &str) {
+        self.update_tracker(source, |tracker| tracker.apply(event, now_ms));
+    }
+
+    fn update_tracker(&self, source: &str, update: impl FnOnce(&mut SessionTracker)) {
+        let mut tracker = lock(&self.tracker);
+        let previous = tracker.status();
+        update(&mut tracker);
+        let status = tracker.status();
+        if previous != status && !self.shell {
+            self.log.line(&format!(
+                "status session={} from={previous:?} to={status:?} source={source}",
+                self.id
+            ));
+        }
     }
 
     /// An event the agent reported with OSC 7501, which is trusted first.
     pub fn apply_program_status(&self, event: EventKind, now_ms: u64) {
         self.program_status.store(true, Ordering::SeqCst);
         self.has_spoken.store(true, Ordering::SeqCst);
-        self.apply(event, now_ms);
+        self.apply(event, now_ms, "osc");
     }
 
     /// Whether the agent has reported anything itself, through OSC 7501 or a hook: it
@@ -377,17 +393,17 @@ impl Hosted {
     /// An event from the agent's hooks. Once the agent reports its own status, tool
     /// hooks only supplement it: Claude Code can deliver a tool hook after its turn has
     /// ended, which must not mark the session working again.
-    pub fn apply_hook(&self, event: EventKind, now_ms: u64) {
+    pub fn apply_hook(&self, event: EventKind, now_ms: u64, source: &str) {
         self.has_spoken.store(true, Ordering::SeqCst);
         if event == EventKind::ToolActivity && self.program_status.load(Ordering::SeqCst) {
             return;
         }
-        self.apply(event, now_ms);
+        self.apply(event, now_ms, source);
     }
 
     /// The owner looked at the session: what finished is read, nothing is asked.
     pub fn mark_viewed(&self) {
-        lock(&self.tracker).viewed();
+        self.update_tracker("view", SessionTracker::viewed);
     }
 
     pub fn status(&self) -> Status {
@@ -439,7 +455,7 @@ impl Hosted {
     }
 
     pub fn tick(&self, now_ms: u64) {
-        lock(&self.tracker).tick(now_ms);
+        self.update_tracker("output", |tracker| tracker.tick(now_ms));
     }
 
     /// The current status when it differs from the last one reported, with that
@@ -546,7 +562,7 @@ impl Hosted {
             announce_in_use(viewers, in_use.active);
         }
         self.redraw_at(cols, rows);
-        lock(&self.tracker).viewed();
+        self.mark_viewed();
     }
 
     /// Removes a viewer. When it was in use, the most recently used viewer still attached

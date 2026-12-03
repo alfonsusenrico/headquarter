@@ -201,6 +201,8 @@ struct Inner {
     shared: Arc<ClientEndpoint>,
     address: Mutex<HostAddress>,
     live: Mutex<Option<Live>>,
+    /// The sidebar and terminal may both need the first stream after a disconnect.
+    dialing: Mutex<()>,
     welcome: Mutex<Option<Welcome>>,
 }
 
@@ -248,6 +250,7 @@ impl Link {
                 shared: Arc::clone(shared),
                 address: Mutex::new(address),
                 live: Mutex::new(None),
+                dialing: Mutex::new(()),
                 welcome: Mutex::new(None),
             }),
         }
@@ -295,7 +298,12 @@ impl Link {
             Ok((send, recv)) => Ok(stream(&handle, send, recv)),
             Err(_) => {
                 // The connection broke since it was checked: dial once more.
-                if let Some(old) = lock(&self.inner.live).take() {
+                if removed(&connection) {
+                    return Err(LinkError::NotKnown);
+                }
+                if let Some(old) = lock(&self.inner.live)
+                    .take_if(|live| live.connection.stable_id() == connection.stable_id())
+                {
                     old.connection.close(0u32.into(), b"bye");
                 }
                 let connection = self.connection()?;
@@ -314,6 +322,7 @@ impl Link {
 
     /// The live connection, or a new one after the `Hello` handshake.
     fn connection(&self) -> Result<Connection, LinkError> {
+        let _dial = lock(&self.inner.dialing);
         if let Some(live) = lock(&self.inner.live).as_ref() {
             if live.connection.close_reason().is_none() {
                 return Ok(live.connection.clone());

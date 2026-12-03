@@ -243,8 +243,8 @@ fn split_lead(entry: &str) -> Change {
 
 /// `2026-10-26T01:16:17Z` as `26 Oct 2026`.
 fn display_date(published: &str) -> Option<String> {
-    let date = chrono::NaiveDate::parse_from_str(published.get(..10)?, "%Y-%m-%d").ok()?;
-    Some(date.format("%-d %b %Y").to_string())
+    let date = published.get(..10)?.parse::<jiff::civil::Date>().ok()?;
+    Some(date.strftime("%-d %b %Y").to_string())
 }
 
 /// Where the installer put this copy, when it did: the folder holding `hq`, and what to
