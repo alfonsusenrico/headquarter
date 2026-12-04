@@ -58,6 +58,7 @@ pub(super) fn read_usage_screen(claude: &Path, folder: &Path) -> Result<Vec<Quot
         command.env_remove(marker);
     }
     command.env("TERM", "xterm-256color");
+    command.env("CLAUDE_CODE_NO_FLICKER", "0");
     command.env("PATH", hq_discovery::shell::agent_path(claude));
     let mut child = pair
         .slave
@@ -86,7 +87,13 @@ pub(super) fn read_usage_screen(claude: &Path, folder: &Path) -> Result<Vec<Quot
 }
 
 fn reap_child(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
-    let _ = child.kill();
+    // portable-pty's Child::kill() waits only 200 ms before SIGKILL, bypassing EXIT_WAIT
+    // and leaving Claude fullscreen crash strikes. Send SIGHUP first so EXIT_WAIT runs.
+    if let Some(pid) = child.process_id() {
+        let _ = external::hangup(pid);
+    } else {
+        let _ = child.clone_killer().kill();
+    }
     let deadline = Instant::now() + EXIT_WAIT;
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {

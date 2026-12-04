@@ -36,11 +36,15 @@ The system SHALL accept a phone connection only from a paired phone or one prese
 - **THEN** it connects through a relay that cannot read the traffic, and `hq remote devices` shows it seen now
 
 ### Requirement: What a phone may do
-The system SHALL let a paired phone list and follow sessions, open and type into them, resize, resume inactive sessions, add past conversations, open a session's shell, mark sessions seen, read usage and send images to a session, and SHALL refuse every other request, keeping the connection.
+The system SHALL let a paired phone list and follow sessions, open and type into them, resize, resume inactive sessions, add past conversations, open a session's shell, mark sessions seen, read usage, send images to a session, and report owner interaction (`Interact`), and SHALL refuse every other request, keeping the connection.
 
 #### Scenario: Typing
 - **WHEN** a paired phone attaches to a session and sends text
 - **THEN** the agent receives it as typed
+
+#### Scenario: Reporting interaction
+- **WHEN** a paired phone sends `Interact`
+- **THEN** the host accepts it and records that phone as the last device used
 
 #### Scenario: Refused request
 - **WHEN** a paired phone asks to start a new session, rename, close or remove one, edit a group, close a shell or stop the host
@@ -58,11 +62,15 @@ The system SHALL let the owner remove a paired phone by name or identity, closin
 - **THEN** its connection closes, it disappears from `hq remote devices`, and its next connection is refused
 
 ### Requirement: Remote control logs without content
-The system SHALL log remote control events (turned on or off, paired, connected with its path, disconnected, refused, failed pairing) without secrets, keys, typed input or terminal output.
+The system SHALL log remote control events (turned on or off, the relay chosen with its measured time, paired, connected with its path, disconnected, refused, failed pairing) without secrets, keys, typed input or terminal output.
 
 #### Scenario: A phone types
 - **WHEN** a paired phone types a prompt into a session
 - **THEN** the host log records the connection but not the text
+
+#### Scenario: The relay is chosen
+- **WHEN** the host chooses or switches its relay
+- **THEN** the host log has one line with the relay's URL, its time, and the other relays' times
 
 ### Requirement: Remote Control window
 The system SHALL offer, from the app's menu, a Remote Control window with how the computer is reached while remote control runs, a Pair a Phone button that shows the pairing code as an image QR code with its remaining time and as text, and the paired phones with whether each is connected or when it was last seen and a Remove button. It SHALL have no switch for remote control.
@@ -232,3 +240,44 @@ The system SHALL name the paired device using a session to the host's other clie
 #### Scenario: Getting the phone app from a server
 - **WHEN** the owner runs `hq remote pair` over SSH on a server
 - **THEN** "Get the phone app:" and the latest `headquarter-android.apk` address show with the code
+
+### Requirement: The host homes on the nearest relay
+When `[remote] relays` is empty, the host SHALL measure n0's relays itself and use the one that answers fastest, SHALL measure again every 10 minutes and when its relay has been unreachable for 30 seconds, and SHALL switch only to a relay that answers in under two thirds of the current one's time or when the current one does not answer.
+
+#### Scenario: A network that drops the UDP probe to one relay
+- **WHEN** the host starts on a network where n0's Singapore relay answers a TCP connect in 40 ms and the others in 190 ms or more
+- **THEN** the host's relay is Singapore, `hq remote status` names it, and it stays there across the 5-minute checks
+
+#### Scenario: No relay answers
+- **WHEN** none of n0's relays answers the host's measure
+- **THEN** the host uses n0's relays as iroh chooses and measures again at the next check
+
+#### Scenario: Own relays set
+- **WHEN** `[remote] relays` names the owner's own relay
+- **THEN** the host uses that relay and no other, and does not measure n0's
+
+### Requirement: A paired device finds a host whose relay changed
+When a paired phone or computer cannot reach its host through the relay it stored, and that relay is one of n0's, it SHALL try n0's other relays and, once connected, store the host's current relay from the welcome.
+
+#### Scenario: The host moved from Frankfurt to Singapore
+- **WHEN** a phone stored Frankfurt and the host now uses Singapore
+- **THEN** the phone connects within 15 seconds without pairing again, and its next connection dials Singapore first
+
+#### Scenario: An own relay
+- **WHEN** the stored relay is the owner's own relay and it does not reach the host
+- **THEN** the device dials only that relay and keeps reconnecting, as today
+
+### Requirement: Host tracks the last device used
+The host SHALL identify each client as local or by its paired device's unique endpoint identity and kind (`phone` or `desktop`), SHALL record the last device used on intentional owner interaction, SHALL ignore automatic background traffic and terminal query replies, and SHALL push `LastDevice` updates to subscribed clients when ownership changes.
+
+#### Scenario: Paired desktop suppresses phone
+- **WHEN** a paired phone interacted with the host, and a paired Windows desktop then clicks or types in a session
+- **THEN** the host updates the last device used to that paired desktop and sends `LastDevice { here: false }` to the phone
+
+#### Scenario: Two paired phones
+- **WHEN** Phone A interacted last and Phone B is also paired
+- **THEN** the host reports `LastDevice { here: true }` to Phone A and `LastDevice { here: false }` to Phone B
+
+#### Scenario: Background refresh leaves last device unchanged
+- **WHEN** a paired phone interacted last and the local desktop app polls `Usage` or `Resources` without owner input
+- **THEN** the host keeps the phone as the last device used

@@ -22,6 +22,8 @@ use crate::terminal::view::hsla;
 
 /// One line with room (refresh-pane-and-status D3).
 pub(super) const HEADER_HEIGHT: f32 = 38.0;
+/// Space reserved at the header's right end for the Shell (`>_`) and Shortcuts (`?`) controls.
+const HEADER_ACTIONS_PX: f32 = 76.0;
 /// How long "Copied" shows after the folder is copied.
 const COPIED_FOR: Duration = Duration::from_secs(1);
 const LEFT_NOTE: &str = "Context left in the model's window. Automatic compaction runs near the end of it unless its threshold was changed.";
@@ -88,7 +90,8 @@ impl Workspace {
         let title = hq_protocol::sidebar::display_title(session);
         let full_folder =
             hq_protocol::sidebar::home_path(&session.cwd, self.home_of(&self.host_of(&session.id)));
-        let line = HeaderLine::new(&title, &full_folder, &details).fitted(width);
+        let line = HeaderLine::new(&title, &full_folder, &details)
+            .fitted((width - HEADER_ACTIONS_PX).max(0.0));
         let separator = || div().flex_none().text_color(hsla(chrome.track)).child("·");
         let muted = |text: String| div().flex_none().text_color(hsla(chrome.muted)).child(text);
         let copied = self.copied_at.is_some_and(|at| at.elapsed() < COPIED_FOR);
@@ -207,6 +210,7 @@ impl Workspace {
         if let Some(cost) = &line.cost {
             right = push(right, muted(cost.clone()).into_any_element());
         }
+        right = right.child(self.render_header_actions(session, !first, cx));
 
         div()
             .when(cfg!(windows), |header| {
@@ -226,6 +230,87 @@ impl Workspace {
             .child(left)
             .child(right)
             .into_any_element()
+    }
+
+    /// Subtle `>_` shell toggle (for live hosted sessions) and `?` shortcuts button at the
+    /// right end of the session header across all desktop platforms (D2.2), occluded from
+    /// window drag on Windows.
+    fn render_header_actions(
+        &self,
+        session: &SessionInfo,
+        has_details: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chrome = self.theme.chrome;
+        let can_shell = session.live && session.external.is_none();
+        let shell_open = self.shell_panels.contains(&session.id);
+        let mut hover = hsla(chrome.selected);
+        hover.a = 0.65;
+        let mut active_bg = hsla(chrome.accent);
+        active_bg.a = 0.16;
+        let mut group = div().flex_none().flex().items_center().gap(px(4.));
+        if has_details {
+            group = group.child(
+                div()
+                    .flex_none()
+                    .mr(px(4.))
+                    .text_color(hsla(chrome.track))
+                    .child("│"),
+            );
+        }
+        if can_shell {
+            let tip = shell_button_tooltip(crate::shortcuts::MAC);
+            group = group.child(
+                div()
+                    .id("header-shell")
+                    .when(cfg!(windows), |control| control.occlude())
+                    .flex_none()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(11.5))
+                    .text_color(hsla(if shell_open {
+                        chrome.accent
+                    } else {
+                        chrome.muted
+                    }))
+                    .when(shell_open, |button| button.bg(active_bg))
+                    .hover(move |style| style.bg(hover).text_color(hsla(chrome.text)))
+                    .child(">_")
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_shell(window, cx);
+                    })),
+            );
+        }
+        let help_tip = shortcuts_button_tooltip(crate::shortcuts::MAC);
+        group = group.child(
+            div()
+                .id("header-shortcuts")
+                .when(cfg!(windows), |control| control.occlude())
+                .flex_none()
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(12.))
+                .text_color(hsla(chrome.muted))
+                .hover(move |style| style.bg(hover).text_color(hsla(chrome.text)))
+                .child("?")
+                .tooltip(move |window, cx| Tooltip::new(help_tip).build(window, cx))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_shortcuts(window, cx);
+                })),
+        );
+        group.into_any_element()
     }
 
     /// A 40 px bar and "62% context"; amber from 80% used. Clicking opens the details.
@@ -371,6 +456,22 @@ fn meter_fill(used: f64) -> f32 {
     (used / 100.0).clamp(0.0, 1.0) as f32 * METER_WIDTH
 }
 
+fn shell_button_tooltip(mac: bool) -> &'static str {
+    if mac {
+        "Shell panel (⌘T)"
+    } else {
+        "Shell panel (Ctrl-Shift-T)"
+    }
+}
+
+fn shortcuts_button_tooltip(mac: bool) -> &'static str {
+    if mac {
+        "Keyboard shortcuts (⌘/)"
+    } else {
+        "Keyboard shortcuts (Ctrl-Shift-/)"
+    }
+}
+
 #[cfg(test)]
 mod meter_tests {
     use super::*;
@@ -380,5 +481,16 @@ mod meter_tests {
         assert!((meter_fill(96.0) - 57.6).abs() < 0.01);
         assert_eq!(meter_fill(0.0), 0.0);
         assert_eq!(meter_fill(140.0), METER_WIDTH);
+    }
+
+    #[test]
+    fn header_action_tooltips_match_platform_shortcuts() {
+        assert_eq!(shell_button_tooltip(true), "Shell panel (⌘T)");
+        assert_eq!(shell_button_tooltip(false), "Shell panel (Ctrl-Shift-T)");
+        assert_eq!(shortcuts_button_tooltip(true), "Keyboard shortcuts (⌘/)");
+        assert_eq!(
+            shortcuts_button_tooltip(false),
+            "Keyboard shortcuts (Ctrl-Shift-/)"
+        );
     }
 }

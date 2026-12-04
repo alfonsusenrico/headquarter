@@ -50,20 +50,22 @@ impl Glyph {
     }
 }
 
-/// Where a row is listed. A session needing the owner is listed twice: pinned, and
-/// in its group or the ungrouped list.
+/// Where a row is listed. A session needing the owner or waiting to be read can be
+/// listed both in its top strip and in its group or the ungrouped list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     Pinned,
+    Replied,
     Group(i64),
     Ungrouped,
 }
 
 impl Section {
-    /// A stable piece of element ids, so a session's two rows stay apart.
+    /// A stable piece of element ids, so a session's rows stay apart.
     pub fn key(self) -> String {
         match self {
             Section::Pinned => "pinned".to_owned(),
+            Section::Replied => "replied".to_owned(),
             Section::Group(id) => format!("group{id}"),
             Section::Ungrouped => "ungrouped".to_owned(),
         }
@@ -172,11 +174,17 @@ pub enum Item {
     NeedsYouHeader {
         count: usize,
     },
+    /// Collapsible compact strip surfacing unread replies above groups (Option A).
+    RepliedHeader {
+        count: usize,
+        collapsed: bool,
+    },
     GroupHeader {
         id: i64,
         name: String,
         total: usize,
         needing: usize,
+        unread: usize,
         collapsed: bool,
         /// The colour shown, and whether the owner picked it (add-group-colors).
         color: GroupColor,
@@ -192,7 +200,7 @@ pub enum Item {
         total: usize,
     },
     Row(Row),
-    /// Sets the pinned "Needs you" section apart from the rest.
+    /// Sets the pinned top sections apart from the rest.
     Divider,
 }
 
@@ -204,17 +212,17 @@ impl Item {
             Item::NewGroup => Some(Target::NewGroup),
             Item::UngroupedHeader { .. } => Some(Target::Ungrouped),
             Item::Row(row) => match row.section {
-                Section::Pinned => None,
+                Section::Pinned | Section::Replied => None,
                 Section::Group(id) => Some(Target::Group(id)),
                 Section::Ungrouped => Some(Target::Ungrouped),
             },
-            Item::NeedsYouHeader { .. } | Item::Divider => None,
+            Item::NeedsYouHeader { .. } | Item::RepliedHeader { .. } | Item::Divider => None,
         }
     }
 }
 
 /// The sidebar's items from top to bottom. Rows of collapsed groups are left out;
-/// their sessions needing the owner still show in the "Needs you" section.
+/// their sessions needing the owner or waiting to be read still show in the top sections.
 #[cfg(test)]
 pub fn items(
     sessions: &[SessionInfo],
@@ -222,7 +230,7 @@ pub fn items(
     home: Option<&str>,
     now_ms: u64,
 ) -> Vec<Item> {
-    items_on_hosts(sessions, groups, home, &HashMap::new(), now_ms)
+    items_on_hosts(sessions, groups, home, &HashMap::new(), false, now_ms)
 }
 
 /// The sidebar for sessions of several hosts: `hosts` gives each session's host as its row
@@ -232,6 +240,7 @@ pub fn items_on_hosts(
     groups: &[GroupInfo],
     home: Option<&str>,
     hosts: &HashMap<String, RowHost>,
+    replied_collapsed: bool,
     now_ms: u64,
 ) -> Vec<Item> {
     let layout = sidebar::layout(sessions, groups, home);
@@ -265,6 +274,7 @@ pub fn items_on_hosts(
     if anything_else {
         items.push(Item::NewGroup);
     }
+    let has_pinned = !layout.needs_you.is_empty() || !layout.replied.is_empty();
     if !layout.needs_you.is_empty() {
         items.push(Item::NeedsYouHeader {
             count: layout.needs_you.len(),
@@ -275,9 +285,23 @@ pub fn items_on_hosts(
                 .iter()
                 .map(|session| row(session, Section::Pinned)),
         );
-        if anything_else {
-            items.push(Item::Divider);
+    }
+    if !layout.replied.is_empty() {
+        items.push(Item::RepliedHeader {
+            count: layout.replied.len(),
+            collapsed: replied_collapsed,
+        });
+        if !replied_collapsed {
+            items.extend(
+                layout
+                    .replied
+                    .iter()
+                    .map(|session| row(session, Section::Replied)),
+            );
         }
+    }
+    if has_pinned && anything_else {
+        items.push(Item::Divider);
     }
     for section in &layout.groups {
         let group = section.group;
@@ -286,6 +310,7 @@ pub fn items_on_hosts(
             name: group.name.clone(),
             total: section.sessions.len(),
             needing: section.needing,
+            unread: section.unread,
             collapsed: group.collapsed,
             color: group.shown_color(),
             picked: group.color.as_deref().and_then(GroupColor::from_name),
@@ -323,13 +348,14 @@ pub fn items_on_hosts(
 pub enum RailItem {
     Session(Row),
     /// A collapsed group: its initials and size; `waiting` when a session in it needs
-    /// the owner.
+    /// the owner, and `unread` counting unread replies inside it.
     Chip {
         id: i64,
         name: String,
         initials: String,
         total: usize,
         waiting: bool,
+        unread: usize,
         color: GroupColor,
     },
     /// Separates "Needs you", the groups and the ungrouped sessions.
@@ -337,7 +363,8 @@ pub enum RailItem {
 }
 
 /// The rail's items from the sidebar's: rows become marks, collapsed groups chips,
-/// and sections are set apart by lines; headings are left out.
+/// and sections are set apart by lines; headings and duplicate Replied copies are omitted
+/// because unread sessions and collapsed chips already carry accent unread dots.
 pub fn rail_items(items: &[Item]) -> Vec<RailItem> {
     let mut rail = Vec::new();
     let line = |rail: &mut Vec<RailItem>| {
@@ -347,12 +374,16 @@ pub fn rail_items(items: &[Item]) -> Vec<RailItem> {
     };
     for item in items {
         match item {
-            Item::Row(row) => rail.push(RailItem::Session(row.clone())),
+            Item::Row(row) if row.section != Section::Replied => {
+                rail.push(RailItem::Session(row.clone()))
+            }
+            Item::Row(_) => {}
             Item::GroupHeader {
                 id,
                 name,
                 total,
                 needing,
+                unread,
                 collapsed,
                 color,
                 ..
@@ -365,12 +396,13 @@ pub fn rail_items(items: &[Item]) -> Vec<RailItem> {
                         initials: initials(name),
                         total: *total,
                         waiting: *needing > 0,
+                        unread: *unread,
                         color: *color,
                     });
                 }
             }
             Item::Divider | Item::UngroupedHeader { .. } => line(&mut rail),
-            Item::NeedsYouHeader { .. } | Item::NewGroup => {}
+            Item::NeedsYouHeader { .. } | Item::RepliedHeader { .. } | Item::NewGroup => {}
         }
     }
     if matches!(rail.last(), Some(RailItem::Line)) {
@@ -490,6 +522,11 @@ pub fn needing_note(count: usize) -> String {
     }
 }
 
+/// The tooltip of a collapsed group holding unread replies.
+pub fn unread_note(count: usize) -> String {
+    format!("{count} unread")
+}
+
 /// The session kept from the last launch, while it is still in the sidebar: one closed
 /// or removed since is no longer the owner's to show.
 pub fn kept_session<'a>(sessions: &'a [SessionInfo], id: &str) -> Option<&'a SessionInfo> {
@@ -587,6 +624,21 @@ pub fn next_selection(ids: &[String], current: Option<&str>, step: isize) -> Opt
 pub fn next_needing(sessions: &[SessionInfo], current: Option<&str>) -> Option<String> {
     let order: Vec<&str> = sidebar::layout(sessions, &[], None)
         .needs_you
+        .iter()
+        .map(|session| session.id.as_str())
+        .collect();
+    let next = match current.and_then(|id| order.iter().position(|known| *known == id)) {
+        Some(index) => order.get(index + 1).or(order.first()),
+        None => order.first(),
+    };
+    next.map(|id| (*id).to_owned())
+}
+
+/// The session the "next replied" key shows: the newest unread reply, or the one after
+/// `current` in replied order, wrapping around; `None` when no session is unread.
+pub fn next_replied(sessions: &[SessionInfo], current: Option<&str>) -> Option<String> {
+    let order: Vec<&str> = sidebar::layout(sessions, &[], None)
+        .replied
         .iter()
         .map(|session| session.id.as_str())
         .collect();
@@ -835,7 +887,7 @@ mod tests {
                 away: true,
             },
         )]);
-        let items = items_on_hosts(&sessions, &[], Some("/Users/me"), &hosts, NOW);
+        let items = items_on_hosts(&sessions, &[], Some("/Users/me"), &hosts, false, NOW);
         let mine = &rows(&items, "mine")[0];
         assert_eq!((mine.host.as_deref(), mine.away), (None, false));
         assert_eq!(mine.path, "~/app");
@@ -852,12 +904,19 @@ mod tests {
             .iter()
             .map(|item| match item {
                 Item::NeedsYouHeader { count } => format!("needs {count}"),
+                Item::RepliedHeader { count, collapsed } => {
+                    format!(
+                        "replied {count}{}",
+                        if *collapsed { " (folded)" } else { "" }
+                    )
+                }
                 Item::GroupHeader {
                     name,
                     total,
                     needing,
+                    unread,
                     ..
-                } => format!("{name} {total}/{needing}"),
+                } => format!("{name} {total}/{needing}/{unread}"),
                 Item::NewGroup => "new".to_owned(),
                 Item::UngroupedHeader { total } => format!("ungrouped {total}"),
                 Item::Row(row) => format!("{}@{}", row.id, row.section.key()),
@@ -871,11 +930,13 @@ mod tests {
                 "needs 2",
                 "web-ask@pinned",
                 "api-ask@pinned",
+                "replied 1",
+                "api-done@replied",
                 "---",
-                "Backend 2/1",
+                "Backend 2/1/1",
                 "api-ask@group1",
                 "api-done@group1",
-                "Web 1/1",
+                "Web 1/1/0",
                 "web-ask@group2",
                 "ungrouped 2",
                 "web-ext@ungrouped",
@@ -918,8 +979,13 @@ mod tests {
         assert!(ended.dimmed());
         assert_eq!(ended.status_word(), None, "inactive keeps its age");
         assert_eq!(ended.path, "/u/web", "the tooltip's full folder");
-        assert_eq!(items[5].target(), Some(Target::Group(1)));
+        assert_eq!(items[7].target(), Some(Target::Group(1)));
         assert_eq!(items[2].target(), None, "pinned rows are not a drop target");
+        assert_eq!(
+            items[5].target(),
+            None,
+            "replied rows are not a drop target"
+        );
     }
 
     #[test]
@@ -955,6 +1021,7 @@ mod tests {
             name: "Web".into(),
             total: 1,
             needing: 1,
+            unread: 0,
             collapsed: true,
             color: GroupColor::Green,
             picked: None,
@@ -1063,6 +1130,7 @@ mod tests {
             name: "Web".into(),
             total: 1,
             needing: 1,
+            unread: 0,
             collapsed: true,
             color: GroupColor::Green,
             picked: None,
@@ -1080,6 +1148,7 @@ mod tests {
             name: "Web".into(),
             total: 1,
             needing: 1,
+            unread: 0,
             collapsed: false,
             color: GroupColor::Green,
             picked: None,
@@ -1205,5 +1274,51 @@ mod tests {
             .filter(|session| session.status != Status::NeedsYou)
             .collect();
         assert_eq!(next_needing(&calm, None), None);
+    }
+
+    #[test]
+    fn replied_strip_folds_and_next_replied_cycles_newest_first() {
+        let mut s1 = session("older-reply", "/u/a", Status::DoneUnread, 120_000);
+        s1.group = Some(1);
+        let mut s2 = session("newer-reply", "/u/b", Status::DoneUnread, 30_000);
+        s2.group = Some(1);
+        let grps = [group(1, "Backend", true)];
+        let sessions = [s1, s2];
+
+        let folded = items_on_hosts(&sessions, &grps, None, &HashMap::new(), true, NOW);
+        assert!(folded.contains(&Item::RepliedHeader {
+            count: 2,
+            collapsed: true,
+        }));
+        assert!(
+            !folded
+                .iter()
+                .any(|item| matches!(item, Item::Row(r) if r.section == Section::Replied)),
+            "collapsed Replied strip hides its rows"
+        );
+        // Collapsed group carries unread=2 without triggering motion wakeups.
+        assert_eq!(motion_rate(&folded), None);
+        assert!(rail_items(&folded).iter().any(|item| matches!(
+            item,
+            RailItem::Chip {
+                id: 1,
+                waiting: false,
+                unread: 2,
+                ..
+            }
+        )));
+
+        assert_eq!(
+            next_replied(&sessions, None).as_deref(),
+            Some("newer-reply")
+        );
+        assert_eq!(
+            next_replied(&sessions, Some("newer-reply")).as_deref(),
+            Some("older-reply")
+        );
+        assert_eq!(
+            next_replied(&sessions, Some("older-reply")).as_deref(),
+            Some("newer-reply")
+        );
     }
 }

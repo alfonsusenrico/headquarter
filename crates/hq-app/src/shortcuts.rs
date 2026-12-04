@@ -10,6 +10,7 @@ pub enum Shortcut {
     NewSession,
     OpenSessions,
     NextNeedingYou,
+    NextReplied,
     /// Switches the sidebar between full and the icon rail.
     ToggleRail,
     ThemeSwitcher,
@@ -97,7 +98,7 @@ const fn entry(
 }
 
 /// Every app shortcut, in the order the window lists them.
-pub const SHORTCUTS: [Entry; 13] = [
+pub const SHORTCUTS: [Entry; 14] = [
     entry(
         Shortcut::NewSession,
         "n",
@@ -118,6 +119,13 @@ pub const SHORTCUTS: [Entry; 13] = [
         Area::Sessions,
         "Next Needing You",
         "Jump to the next session that needs you.",
+    ),
+    entry(
+        Shortcut::NextReplied,
+        "k",
+        Area::Sessions,
+        "Next Replied",
+        "Jump to the next unread reply.",
     ),
     Entry {
         shifted: Some("!"),
@@ -430,12 +438,13 @@ mod tests {
     }
 
     /// Every shortcut; the match fails to compile when one is added without a row here.
-    const ALL: [Shortcut; 13] = [
+    const ALL: [Shortcut; 14] = [
         Shortcut::FocusSidebar,
         Shortcut::FocusTerminal,
         Shortcut::NewSession,
         Shortcut::OpenSessions,
         Shortcut::NextNeedingYou,
+        Shortcut::NextReplied,
         Shortcut::ToggleRail,
         Shortcut::ThemeSwitcher,
         Shortcut::Quit,
@@ -453,6 +462,7 @@ mod tests {
             | Shortcut::NewSession
             | Shortcut::OpenSessions
             | Shortcut::NextNeedingYou
+            | Shortcut::NextReplied
             | Shortcut::ToggleRail
             | Shortcut::ThemeSwitcher
             | Shortcut::Quit
@@ -601,6 +611,7 @@ mod tests {
         assert_eq!(shortcut("n", cmd, true), Some(Shortcut::NewSession));
         assert_eq!(shortcut("o", cmd, true), Some(Shortcut::OpenSessions));
         assert_eq!(shortcut("j", cmd, true), Some(Shortcut::NextNeedingYou));
+        assert_eq!(shortcut("k", cmd, true), Some(Shortcut::NextReplied));
         assert_eq!(shortcut("b", cmd, true), Some(Shortcut::ToggleRail));
         assert_eq!(shortcut("1", cmd, true), Some(Shortcut::FocusSidebar));
         assert_eq!(shortcut("g", cmd, true), Some(Shortcut::ThemeSwitcher));
@@ -619,6 +630,7 @@ mod tests {
     fn linux_leaves_plain_ctrl_to_the_agents() {
         assert_eq!(shortcut("n", CTRL, false), None);
         assert_eq!(shortcut("j", CTRL, false), None);
+        assert_eq!(shortcut("k", CTRL, false), None);
         assert_eq!(
             shortcut("b", CTRL, false),
             None,
@@ -632,6 +644,10 @@ mod tests {
         assert_eq!(
             shortcut("j", ctrl_shift, false),
             Some(Shortcut::NextNeedingYou)
+        );
+        assert_eq!(
+            shortcut("k", ctrl_shift, false),
+            Some(Shortcut::NextReplied)
         );
         assert_eq!(shortcut("b", ctrl_shift, false), Some(Shortcut::ToggleRail));
         assert_eq!(

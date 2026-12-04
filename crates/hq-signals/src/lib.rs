@@ -17,6 +17,7 @@ pub mod forward;
 pub mod helpers;
 pub mod history;
 pub mod paths;
+pub mod provider;
 pub mod quota;
 pub mod resources;
 pub mod scanner;

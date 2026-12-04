@@ -86,9 +86,13 @@ fn pair(paths: &HostPaths) -> Result<ExitCode> {
                 .render::<qrcode::render::unicode::Dense1x2>()
                 .quiet_zone(true)
                 .build();
-            let coloured =
-                std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-            println!("{}", paint_qr(&drawn, coloured));
+            let color = QrColor::detect(
+                std::io::stdout().is_terminal(),
+                std::env::var_os("NO_COLOR").is_some(),
+                std::env::var("COLORTERM").ok().as_deref(),
+                std::env::var("TERM").ok().as_deref(),
+            );
+            println!("{}", paint_qr(&drawn, color));
         }
     }
     println!(
@@ -120,15 +124,60 @@ fn pair(paths: &HostPaths) -> Result<ExitCode> {
 /// The latest stable phone app, as the Remote Control window links it.
 const PHONE_APP_LINK: &str = "https://github.com/alfonsusenrico/headquarter/releases/latest/download/headquarter-android.apk";
 
-/// The QR code dark on light whatever the terminal's theme: on a dark theme the blocks would
-/// otherwise draw light on dark, which many camera apps cannot read (fix-remote-polish D2).
-fn paint_qr(drawn: &str, coloured: bool) -> String {
-    if !coloured {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QrColor {
+    Plain,
+    Ansi16,
+    Color256,
+    TrueColor,
+}
+
+impl QrColor {
+    fn detect(is_tty: bool, no_color: bool, colorterm: Option<&str>, term: Option<&str>) -> Self {
+        if !is_tty || no_color {
+            return QrColor::Plain;
+        }
+        if colorterm.is_some_and(|value| {
+            let lower = value.to_ascii_lowercase();
+            lower.contains("truecolor") || lower.contains("24bit")
+        }) {
+            return QrColor::TrueColor;
+        }
+        if term.is_some_and(|value| {
+            let lower = value.to_ascii_lowercase();
+            lower.contains("256color")
+                || lower.contains("kitty")
+                || lower.contains("ghostty")
+                || lower.contains("wezterm")
+                || lower.contains("alacritty")
+        }) {
+            return QrColor::Color256;
+        }
+        QrColor::Ansi16
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            QrColor::Plain => "",
+            QrColor::Ansi16 => "\x1b[30;107m",
+            // RGB cube pure black (16) on pure white (231): immune to ANSI-16 theme remapping.
+            QrColor::Color256 => "\x1b[38;5;16;48;5;231m",
+            // 24-bit #000000 on #FFFFFF: full 21:1 contrast on any terminal theme.
+            QrColor::TrueColor => "\x1b[38;2;0;0;0;48;2;255;255;255m",
+        }
+    }
+}
+
+/// The QR code dark on light whatever the terminal's theme: on a dark or low-contrast
+/// theme the blocks would otherwise fail camera scanning (fix-remote-polish D2).
+fn paint_qr(drawn: &str, color: QrColor) -> String {
+    if color == QrColor::Plain {
         return drawn.to_owned();
     }
+    let prefix = color.prefix();
     drawn
         .lines()
-        .map(|line| format!("\x1b[30;107m{line}\x1b[0m"))
+        .map(|line| format!("{prefix}{line}\x1b[0m"))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -220,13 +269,53 @@ mod tests {
     fn the_qr_code_is_dark_on_light_in_a_terminal() {
         let drawn = "\u{2588}\u{2580}\n \u{2584}";
         assert_eq!(
-            paint_qr(drawn, true),
+            paint_qr(drawn, QrColor::TrueColor),
+            "\x1b[38;2;0;0;0;48;2;255;255;255m\u{2588}\u{2580}\x1b[0m\n\x1b[38;2;0;0;0;48;2;255;255;255m \u{2584}\x1b[0m"
+        );
+        assert_eq!(
+            paint_qr(drawn, QrColor::Color256),
+            "\x1b[38;5;16;48;5;231m\u{2588}\u{2580}\x1b[0m\n\x1b[38;5;16;48;5;231m \u{2584}\x1b[0m"
+        );
+        assert_eq!(
+            paint_qr(drawn, QrColor::Ansi16),
             "\x1b[30;107m\u{2588}\u{2580}\x1b[0m\n\x1b[30;107m \u{2584}\x1b[0m"
         );
         assert_eq!(
-            paint_qr(drawn, false),
+            paint_qr(drawn, QrColor::Plain),
             drawn,
             "plain when piped or NO_COLOR"
+        );
+    }
+
+    #[test]
+    fn qr_color_detection_prefers_truecolor_then_256_then_ansi16() {
+        assert_eq!(
+            QrColor::detect(false, false, Some("truecolor"), Some("xterm-256color")),
+            QrColor::Plain
+        );
+        assert_eq!(
+            QrColor::detect(true, true, Some("truecolor"), Some("xterm-256color")),
+            QrColor::Plain
+        );
+        assert_eq!(
+            QrColor::detect(true, false, Some("truecolor"), Some("xterm-256color")),
+            QrColor::TrueColor
+        );
+        assert_eq!(
+            QrColor::detect(true, false, Some("24bit"), None),
+            QrColor::TrueColor
+        );
+        assert_eq!(
+            QrColor::detect(true, false, None, Some("xterm-256color")),
+            QrColor::Color256
+        );
+        assert_eq!(
+            QrColor::detect(true, false, None, Some("xterm-ghostty")),
+            QrColor::Color256
+        );
+        assert_eq!(
+            QrColor::detect(true, false, None, Some("xterm")),
+            QrColor::Ansi16
         );
     }
 

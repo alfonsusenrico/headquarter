@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -76,6 +77,7 @@ import androidx.core.net.toUri
 import com.alfonsusenrico.headquarter.Core
 import com.alfonsusenrico.headquarter.R
 import com.alfonsusenrico.headquarter.Route
+import kotlinx.coroutines.delay
 import uniffi.hq_mobile.ComputerInfo
 import uniffi.hq_mobile.GroupRows
 import uniffi.hq_mobile.LinkStatus
@@ -104,6 +106,25 @@ fun HomeScreen(
     DisposableEffect(Unit) {
         core.io { phone.setHomeVisible(true) }
         onDispose { core.io { phone.setHomeVisible(false) } }
+    }
+
+    // Wake once right at CANT_REACH_MS while reconnecting so banner and computer row switch cleanly.
+    var offline by remember(status) {
+        mutableStateOf(
+            status is LinkStatus.Reconnecting &&
+                isOfflineWait(System.currentTimeMillis() - status.sinceMs.toLong()),
+        )
+    }
+    LaunchedEffect(status) {
+        if (status is LinkStatus.Reconnecting) {
+            val remaining = CANT_REACH_MS - (System.currentTimeMillis() - status.sinceMs.toLong())
+            if (remaining > 0L) {
+                delay(remaining + 50L)
+            }
+            offline = isOfflineWait(System.currentTimeMillis() - status.sinceMs.toLong())
+        } else {
+            offline = false
+        }
     }
 
     val open: (Row) -> Unit = { row ->
@@ -150,7 +171,13 @@ fun HomeScreen(
                     modifier = Modifier.padding(start = 20.dp),
                 )
             }
-            ComputerRow(current?.name ?: "", status, onSwitch = { sheet = true }, onSettings = { go(Route.Settings) })
+            ComputerRow(
+                current?.name ?: "",
+                status,
+                offline = offline,
+                onSwitch = { sheet = true },
+                onSettings = { go(Route.Settings) },
+            )
             newer?.let { release ->
                 Banner("Headquarter v${release.version} is available", info = true, action = "Download") {
                     openBrowser(context, release.page)
@@ -187,7 +214,7 @@ fun HomeScreen(
                 }
 
                 else -> {
-                    ConnectionBanner(core, status, version, current)
+                    ConnectionBanner(core, status, offline, version, current)
                     Sessions(home, status, folded, list, open)
                 }
             }
@@ -235,12 +262,13 @@ fun HomeScreen(
 private fun ComputerRow(
     name: String,
     status: LinkStatus,
+    offline: Boolean,
     onSwitch: () -> Unit,
     onSettings: () -> Unit,
 ) {
     val tokens = LocalTokens.current
     val shape = RoundedCornerShape(14.dp)
-    val state = linkWord(status)
+    val state = linkWord(status, offline)
     Row(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 2.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -259,7 +287,7 @@ private fun ComputerRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Dot(status == LinkStatus.Connected, breathing = status != LinkStatus.Connected)
+            Dot(status == LinkStatus.Connected, breathing = status != LinkStatus.Connected && !offline)
             Text(
                 name,
                 fontSize = 14.5.sp,
@@ -280,16 +308,34 @@ private fun ComputerRow(
     }
 }
 
-private fun linkWord(status: LinkStatus): String =
+internal fun linkWord(
+    status: LinkStatus,
+    offline: Boolean = false,
+): String =
     when (status) {
         LinkStatus.Connected -> "connected"
         LinkStatus.Connecting -> "connecting…"
-        is LinkStatus.Reconnecting -> "reconnecting…"
+        is LinkStatus.Reconnecting -> if (offline) "offline" else "reconnecting…"
         LinkStatus.NotKnown -> "no longer knows this phone"
         is LinkStatus.ComputerTooOld -> "needs an update"
         is LinkStatus.AppTooOld -> "newer than this app"
         LinkStatus.Off, LinkStatus.NoComputer -> "not connected"
     }
+
+internal fun isOfflineWait(waitedMs: Long): Boolean = waitedMs >= CANT_REACH_MS
+
+internal fun reconnectBannerText(
+    name: String,
+    offline: Boolean,
+    age: String?,
+): String {
+    val suffix = age?.let { " · $it" } ?: ""
+    return if (offline) {
+        "$name is offline$suffix"
+    } else {
+        "Reconnecting to $name…$suffix"
+    }
+}
 
 @Composable
 fun Dot(
@@ -327,6 +373,7 @@ fun Dot(
 private fun ConnectionBanner(
     core: Core,
     status: LinkStatus,
+    offline: Boolean,
     version: ULong,
     current: ComputerInfo?,
 ) {
@@ -334,17 +381,11 @@ private fun ConnectionBanner(
     if (status is LinkStatus.Reconnecting) {
         val since = remember(version) { core.phone.currentAt() }
         val now = System.currentTimeMillis()
-        val waited = now - status.sinceMs.toLong()
+        val isOffline = offline || isOfflineWait(now - status.sinceMs.toLong())
         // How long the list has not been current, as the owner chose it short (owner, 2026-11-09).
-        val age = since?.let { " · ${ageText(now - it.toLong())}" } ?: ""
+        val age = since?.let { ageText(now - it.toLong()) }
         val name = current?.name ?: "The computer"
-        val text =
-            if (waited > CANT_REACH_MS) {
-                "$name is offline$age"
-            } else {
-                "Reconnecting to $name…$age"
-            }
-        Banner(text, info = false)
+        Banner(reconnectBannerText(name, isOffline, age), info = false)
     }
     if (status == LinkStatus.Connecting) {
         Text(
@@ -768,7 +809,7 @@ fun ageText(elapsedMs: Long): String {
     }
 }
 
-private const val CANT_REACH_MS = 120_000L
+internal const val CANT_REACH_MS = 45_000L
 
 /** Home's title row, folded away while the list is scrolled (D2). */
 private val TITLE_HEIGHT = 56.dp
