@@ -2,12 +2,15 @@
 
 ## 1. Settle what iroh does
 
-- [ ] 1.1 The home relay flips on this Mac's network: `relay-probe` with n0's default map for 11
-  minutes. Evidence: `research/evidence/phone-scroll-lag/`, Singapore preferred at the full
-  reports and another relay between them.
-- [ ] 1.2 D3 mechanism: a sandbox host pinned to Singapore, the stand-in phone storing Frankfurt,
-  dialling an address that names all four n0 relays with a map of all four. Evidence: connected
-  or not, and how long; if not, the in-turn fallback is written into `design.md` D3 before 2.4.
+- [x] 1.1 The home relay flips on this Mac's network: `relay-probe` with n0's default map for 11
+  minutes. Evidence: `research/evidence/phone-scroll-lag/2026-12-04-relay-probe-11m.log` (26
+  reports, full HTTPS+QAD at 3 s / 306 s / 611 s, 23 QAD-only incremental reports; on 2026-12-04
+  QAD IPv4 to Singapore answered 26/26 at 32–99 ms so no flip occurred today, unlike 2026-11-16).
+- [x] 1.2 D3 mechanism: a sandbox host pinned to Singapore, the stand-in phone storing Frankfurt,
+  dialling an address that names all four n0 relays with a map of all four. Evidence:
+  `research/evidence/phone-scroll-lag/2026-12-04-multi-relay-dial.md` (single multi-relay dial
+  connected in 302 ms normal / 328 ms relay-only with Singapore last and received Singapore in
+  `RemoteWelcome`; stored-only control timed out at 15,016 ms; D3 stands without in-turn fallback).
 
 Expected Result: the relay flip is shown, and D3's mechanism is known.
 
@@ -48,5 +51,5 @@ strand devices.
 ## 4. Delivery
 
 - [ ] 4.1 After the owner accepts: sync and archive the change, push `fix/phone-scroll-latency`,
-  open the pull request and report its URL. The owner merges; the release (0.4.3) follows on
-  the owner's go.
+  open the pull request and report its URL. The owner merges; the next release (0.4.4 or as the
+  owner says) follows on the owner's go.

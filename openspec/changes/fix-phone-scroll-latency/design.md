@@ -67,10 +67,20 @@ all of them, so iroh can reach the host at whichever one it is homed. The welcom
 host's current relay. A stored relay that is not n0's (the owner's own) is dialled alone, as
 today. The desktop client does the same in `client.rs`.
 
-Phase 1 checks this against iroh 1.4.1: a sandbox host on Singapore, a stand-in phone storing
-Frankfurt, an address with all four relays. If one dial does not try several relays, the phone
-dials the others in turn, 5 s each, nearest first by its own TCP measure (the D2 code), and this
-design is updated before building.
+Phase 1 (2026-12-04, `research/evidence/phone-scroll-lag/2026-12-04-multi-relay-dial.md`)
+confirmed this against iroh 1.4.1 and a sandbox host on Singapore with a stand-in phone storing
+Frankfurt: one dial with `RelayMode::Default` and an `EndpointAddr` naming all four n0 relays
+(even with Singapore listed last) connected in 302 ms (328 ms with `clear_ip_transports()`,
+369 ms with Singapore first), and `RemoteWelcome` returned Singapore. The stored-only control
+timed out at 15,016 ms. Single-dial D3 therefore stands as written; the in-turn 5 s fallback
+(518 ms best case, 24,512 ms worst case) is not needed.
+
+In the 11-minute `relay-probe` stability check on 2026-12-04
+(`research/evidence/phone-scroll-lag/2026-12-04-relay-probe-11m.log`), QAD IPv4 to Singapore
+answered on all 26/26 reports (32–99 ms, avg 53 ms), so `preferred` stayed on Singapore today
+(unlike 2026-11-16 when QAD to Singapore went unanswered). The 23 incremental reports between the
+5-minute full reports still ran QAD-only probes without HTTPS, confirming D2 remains necessary
+whenever a network drops or filters UDP QAD to the nearest relay.
 
 Rejected: address lookup through n0's DNS (publishes the host's relay and addresses to a public
 service; the pairing design left it out); pairing again (what the owner had to do).
@@ -106,4 +116,8 @@ relay; if the host moved, it needs D3, as today). Rollback is the next patch rel
 
 ## Open questions
 
-None for the owner; D3's mechanism is settled in Phase 1.
+Phase 1 settled D3 (single multi-relay dial works in ~302–369 ms; no in-turn fallback needed).
+Before starting Phase 2, two audit findings on the scroll pacing path are surfaced for the owner:
+(1) `send_scroll_batch` currently uses `Request::Usage {}` as the round-trip barrier, which can
+block synchronously up to 15 s on the host when Codex/Claude account usage reads are due;
+(2) `ScrollBatch` should track batch and open-terminal generation IDs alongside the 3-deep queue.
