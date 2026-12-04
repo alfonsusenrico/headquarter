@@ -1090,6 +1090,7 @@ mod tests {
             Request::Resume {
                 session: "s".into(),
                 term: None,
+                cwd: None,
             },
             Request::Upload {
                 session: "s".into(),

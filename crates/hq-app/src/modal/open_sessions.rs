@@ -47,6 +47,9 @@ pub struct Filters {
     pub agent: Option<Agent>,
     /// Only sessions in this folder and its subfolders.
     pub folder: Option<PathBuf>,
+    /// Opt-in visibility for sessions whose original folder was moved or removed
+    /// (protocol-18-chunked-list-and-moved-folders).
+    pub show_moved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +72,11 @@ pub struct PickRow {
     /// How it can be removed from its agent: none while it runs, or for an agent
     /// Headquarter cannot remove from (remove-conversations).
     pub ways: Vec<RemoveWay>,
+    /// True when the host reported the session's folder no longer exists.
+    pub folder_missing: bool,
 }
+
+pub const MOVED_FOLDER_TAG: &str = "Moved";
 
 /// The tag on a session running in another terminal. It can still be added, to watch
 /// it here and continue it once closed there (owner, 2026-10-23).
@@ -95,10 +102,10 @@ pub fn day_heading(day: Date, today: Date) -> String {
     }
 }
 
-/// The sessions the window keeps: those the host offers (a conversation its agent still
-/// keeps, started by the owner) whose folder still exists, since neither a deleted
-/// conversation nor a removed folder can be continued (owner, 2026-10-23). One with no
-/// known folder stays.
+/// Keeps sessions the host offers, updating `folder_exists` from `folder_exists` on
+/// local hosts while trusting the host's own `folder_exists` flag on remote hosts.
+/// Sessions whose folder is missing remain in the list so the owner can reveal them with
+/// the opt-in "Show moved folders" toggle (protocol-18-chunked-list-and-moved-folders).
 fn offerable(
     sessions: Vec<SessionInfo>,
     hosts: &HashMap<String, HostId>,
@@ -107,13 +114,14 @@ fn offerable(
     sessions
         .into_iter()
         .filter(|session| session.offered)
-        .filter(|session| {
-            // Remote sessions' paths belong to the remote OS; rely on the remote host's
-            // `offered` flag rather than testing local `Path::is_dir`.
+        .map(|mut session| {
             let remote = hosts
                 .get(&session.id)
                 .is_some_and(|host| *host != HostId::Local);
-            remote || session.cwd.is_empty() || folder_exists(Path::new(&session.cwd))
+            if !remote && !session.cwd.is_empty() && session.folder_exists {
+                session.folder_exists = folder_exists(Path::new(&session.cwd));
+            }
+            session
         })
         .collect()
 }
@@ -123,8 +131,12 @@ fn listable(session: &SessionInfo) -> bool {
     !session.in_sidebar
 }
 
+fn visible_under_moved(session: &SessionInfo, show_moved: bool) -> bool {
+    show_moved || session.folder_exists || session.cwd.is_empty()
+}
+
 fn matches(session: &SessionInfo, filters: &Filters) -> bool {
-    if !listable(session) {
+    if !listable(session) || !visible_under_moved(session, filters.show_moved) {
         return false;
     }
     if filters.agent.is_some_and(|agent| agent != session.agent) {
@@ -145,9 +157,12 @@ fn matches(session: &SessionInfo, filters: &Filters) -> bool {
 }
 
 /// How many sessions each provider entry lists: `None` is "All".
-pub fn counts(sessions: &[SessionInfo]) -> HashMap<Option<Agent>, usize> {
+pub fn counts(sessions: &[SessionInfo], show_moved: bool) -> HashMap<Option<Agent>, usize> {
     let mut counts = HashMap::new();
-    for session in sessions.iter().filter(|session| listable(session)) {
+    for session in sessions
+        .iter()
+        .filter(|session| listable(session) && visible_under_moved(session, show_moved))
+    {
         *counts.entry(None).or_default() += 1;
         *counts.entry(Some(session.agent)).or_default() += 1;
     }
@@ -222,6 +237,7 @@ fn pick_items_with_homes<'a>(
             } else {
                 removal_ways(session.agent).to_vec()
             },
+            folder_missing: !session.folder_exists && !session.cwd.is_empty(),
         }));
     }
     items
@@ -711,6 +727,18 @@ impl OpenSessions {
                             .child(row.folder.clone()),
                     ),
             )
+            .children(row.folder_missing.then(|| {
+                div()
+                    .flex_none()
+                    .px(px(8.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(hsla(chrome.amber))
+                    .text_size(px(11.5))
+                    .text_color(hsla(chrome.amber))
+                    .child(MOVED_FOLDER_TAG)
+            }))
             .children(row.external.then(|| {
                 div()
                     .flex_none()
@@ -962,7 +990,7 @@ impl OpenSessions {
 
     fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let chrome = self.chrome;
-        let counts = counts(&self.sessions);
+        let counts = counts(&self.sessions, self.filters.show_moved);
         let entries = std::iter::once(None).chain(self.agents.iter().copied().map(Some));
         let mut nav = super::nav(chrome);
         for agent in entries {
@@ -1090,16 +1118,38 @@ impl OpenSessions {
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let picked = self.picked.len();
+        let moved_count = self
+            .sessions
+            .iter()
+            .filter(|session| {
+                listable(session) && !session.folder_exists && !session.cwd.is_empty()
+            })
+            .count();
         let open_label = if picked == 0 {
             "Open".to_owned()
         } else {
             format!("Open {picked}")
+        };
+        let moved_label = if self.filters.show_moved {
+            "Hide moved folders".to_owned()
+        } else {
+            format!("Show moved folders ({moved_count})")
         };
         super::footer(self.chrome)
             .child(div().flex_1().child(if picked == 0 {
                 String::new()
             } else {
                 format!("{picked} selected")
+            }))
+            .children((moved_count > 0).then(|| {
+                Button::new("open-toggle-moved")
+                    .ghost()
+                    .label(moved_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.filters.show_moved = !this.filters.show_moved;
+                        this.cursor = None;
+                        cx.notify();
+                    }))
             }))
             .children((picked > 0).then(|| {
                 Button::new("open-clear")
@@ -1275,6 +1325,7 @@ mod tests {
             phone: None,
             background: Default::default(),
             review: false,
+            folder_exists: true,
         }
     }
 
@@ -1313,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn conversations_whose_folder_is_gone_are_not_offered() {
+    fn conversations_whose_folder_is_gone_are_hidden_until_opted_in() {
         let mut unknown = session("unknown", Agent::Agy, "", 1);
         unknown.cwd.clear();
         let mut scripted = session("scripted", Agent::Claude, "/u/api", 3);
@@ -1330,14 +1381,30 @@ mod tests {
             ("gone".to_owned(), HostId::Local),
             ("remote".to_owned(), HostId::Remote("srv".to_owned())),
         ]);
-        let kept: Vec<String> = offerable(sessions, &hosts, |folder| folder == Path::new("/u/api"))
-            .into_iter()
-            .map(|session| session.id)
+        let prepared = offerable(sessions, &hosts, |folder| folder == Path::new("/u/api"));
+        let default_visible: Vec<String> = prepared
+            .iter()
+            .filter(|session| matches(session, &Filters::default()))
+            .map(|session| session.id.clone())
             .collect();
         assert_eq!(
-            kept,
+            default_visible,
             ["here", "remote", "unknown"],
-            "remote paths skip local is_dir while unoffered or missing local folders are dropped"
+            "missing local folders stay hidden by default while remote and unknown stay visible"
+        );
+        let with_moved = Filters {
+            show_moved: true,
+            ..Filters::default()
+        };
+        let opted_in: Vec<String> = prepared
+            .iter()
+            .filter(|session| matches(session, &with_moved))
+            .map(|session| session.id.clone())
+            .collect();
+        assert_eq!(
+            opted_in,
+            ["here", "gone", "remote", "unknown"],
+            "opting into Show moved folders reveals missing-folder conversations"
         );
     }
 
@@ -1493,7 +1560,7 @@ mod tests {
 
     #[test]
     fn counts_leave_out_sidebar_sessions() {
-        let counts = counts(&fixture());
+        let counts = counts(&fixture(), false);
         assert_eq!(counts[&None], 7);
         assert_eq!(counts[&Some(Agent::Codex)], 2);
         assert_eq!(counts[&Some(Agent::Claude)], 3);

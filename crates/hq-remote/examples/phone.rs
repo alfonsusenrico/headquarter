@@ -56,15 +56,36 @@ async fn main() {
     hq_remote::write_frame(&mut send, &request(&Request::List {}))
         .await
         .expect("send");
-    if let Some(Response::Sessions { sessions, .. }) = next(&mut recv).await {
-        println!("{} sessions:", sessions.len());
-        for session in sessions.iter().filter(|session| session.in_sidebar) {
-            println!(
-                "  {} ({:?})",
-                hq_protocol::sidebar::display_title(session),
-                session.status
-            );
+    let mut all_sessions = Vec::new();
+    match next(&mut recv).await {
+        Some(Response::Sessions { sessions, .. }) => all_sessions = sessions,
+        Some(Response::SessionsChunk {
+            sessions, mut done, ..
+        }) => {
+            all_sessions.extend(sessions);
+            while !done {
+                if let Some(Response::SessionsChunk {
+                    sessions: more,
+                    done: chunk_done,
+                    ..
+                }) = next(&mut recv).await
+                {
+                    all_sessions.extend(more);
+                    done = chunk_done;
+                } else {
+                    break;
+                }
+            }
         }
+        _ => {}
+    }
+    println!("{} sessions:", all_sessions.len());
+    for session in all_sessions.iter().filter(|session| session.in_sidebar) {
+        println!(
+            "  {} ({:?})",
+            hq_protocol::sidebar::display_title(session),
+            session.status
+        );
     }
     println!("Connected; Ctrl-C to leave.");
     let _ = tokio::signal::ctrl_c().await;

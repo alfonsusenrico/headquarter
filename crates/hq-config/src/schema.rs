@@ -11,6 +11,7 @@ use crate::{Problem, problem};
 const SUPPORTED: &[&str] = &[
     "agents.*.enabled",
     "agents.*.path",
+    "agents.*.extra_args",
     "discovery.login_shell",
     "notifications.needs_you",
     "notifications.replied",

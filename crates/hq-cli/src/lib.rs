@@ -97,6 +97,9 @@ enum Command {
         session: String,
         #[arg(long, short)]
         detach: bool,
+        /// Relocate a moved Codex or agy session to this folder before resuming.
+        #[arg(long)]
+        cwd: Option<String>,
     },
     /// Rename a session.
     Rename { session: String, name: String },
@@ -234,11 +237,16 @@ fn run(command: Command) -> Result<ExitCode> {
             let info = find(&mut client, &session)?;
             open(client, &info, false)
         }
-        Command::Resume { session, detach } => {
+        Command::Resume {
+            session,
+            detach,
+            cwd,
+        } => {
             let mut client = Client::connect_or_start(&paths)?;
             let response = expect_ok(client.request(&Request::Resume {
                 session,
                 term: std::env::var("TERM").ok(),
+                cwd,
             })?)?;
             let Response::Created { session } = response else {
                 bail!("unexpected answer from the host");
@@ -362,10 +370,7 @@ fn sessions(client: &mut Client) -> Result<Vec<SessionInfo>> {
 }
 
 fn sessions_and_groups(client: &mut Client) -> Result<(Vec<SessionInfo>, Vec<GroupInfo>)> {
-    match expect_ok(client.request(&Request::List {})?)? {
-        Response::Sessions { sessions, groups } => Ok((sessions, groups)),
-        _ => bail!("unexpected answer from the host"),
-    }
+    hq_client::collect_list(client)
 }
 
 /// Closing waits for the agent's exit command, then a hang-up, then a kill.

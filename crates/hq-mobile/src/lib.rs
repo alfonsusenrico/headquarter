@@ -1280,6 +1280,7 @@ impl Phone {
         self.ask(Request::Resume {
             session: id,
             term: Some("xterm-256color".into()),
+            cwd: None,
         })
         .map(|_| ())
     }
@@ -1871,6 +1872,7 @@ mod tests {
             phone: None,
             background: Default::default(),
             review: false,
+            folder_exists: true,
         }
     }
 

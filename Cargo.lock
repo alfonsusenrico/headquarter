@@ -3412,6 +3412,7 @@ dependencies = [
  "hq-protocol",
  "hq-remote",
  "hq-signals",
+ "hq-store",
  "iroh",
  "jiff",
  "qrcode",

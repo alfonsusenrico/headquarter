@@ -1244,6 +1244,16 @@ impl Workspace {
     }
 
     fn resume(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.resume_in_folder(id, None, window, cx);
+    }
+
+    fn resume_in_folder(
+        &mut self,
+        id: String,
+        relocated: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.resuming = Some(id.clone());
         self.resume_failed = None;
         let wanted = id.clone();
@@ -1252,7 +1262,9 @@ impl Workspace {
             window,
             cx,
             // The failure is kept for the pane, so it is returned rather than raised.
-            move |paths| Ok(hq_client::resume(paths, &id).map_err(refusal)),
+            move |paths| {
+                Ok(hq_client::resume_in_folder(paths, &id, relocated.as_deref()).map_err(refusal))
+            },
             move |this, result, window, cx| {
                 this.resuming = None;
                 match result {
@@ -1270,6 +1282,29 @@ impl Workspace {
                 }
             },
         );
+    }
+
+    /// Prompts for the relocated folder of a moved Codex or agy session on the local host
+    /// and resumes it there (protocol-18-chunked-list-and-moved-folders).
+    fn locate_and_resume(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Locate moved folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(picked) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |workspace, window, cx| {
+                workspace.resume_in_folder(id, Some(picked), window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Stops the session's conversation in Claude Code's background and resumes it here.
@@ -3455,25 +3490,60 @@ impl Workspace {
                     });
                 let host = self.host_of(&id);
                 let folder = hq_protocol::sidebar::home_path(&session.cwd, self.home_of(&host));
-                // With its folder gone the agent cannot start there, so the pane offers
-                // to remove the session instead (owner, 2026-10-24). Only this computer's
-                // folders can be checked here: another computer's host says why a start
-                // failed.
-                let folder_gone = host == crate::hosts::HostId::Local
-                    && !std::path::Path::new(&session.cwd).is_dir();
-                let reason = if folder_gone {
-                    Some(format!("The folder {folder} no longer exists."))
+                // With its folder gone (reported by the host, protocol 18), offer
+                // "Locate folder…" for relocatable agents (Codex/agy) on the local host
+                // and explain Claude Code's folder-path lock without touching ~/.claude.
+                let folder_gone = !session.folder_exists
+                    || (host == crate::hosts::HostId::Local
+                        && !session.cwd.is_empty()
+                        && !std::path::Path::new(&session.cwd).is_dir());
+                let can_relocate =
+                    folder_gone && matches!(session.agent, Agent::Codex | Agent::Agy);
+                let reason = if folder_gone && session.agent == Agent::Claude {
+                    Some(format!(
+                        "The folder {folder} no longer exists. Claude Code locks conversations to their original folder path; move the folder back to resume it, or remove it from the sidebar."
+                    ))
+                } else if folder_gone && host != crate::hosts::HostId::Local {
+                    Some(format!(
+                        "The folder {folder} no longer exists on that host. Relocate it with `hq resume {} --cwd <path>` on the host, or remove it from the sidebar.",
+                        session.name
+                    ))
+                } else if folder_gone {
+                    Some(format!(
+                        "The folder {folder} no longer exists. Locate the moved folder to resume, or remove this session from the sidebar."
+                    ))
                 } else {
                     reason
                 };
-                let action = if folder_gone {
-                    Button::new("pane-remove")
+                let actions = if folder_gone {
+                    let remove = Button::new("pane-remove")
                         .danger()
                         .label("Remove from Sidebar")
                         .on_click(cx.listener({
                             let id = id.clone();
                             move |this, _, _, cx| this.request_close(id.clone(), cx)
-                        }))
+                        }));
+                    if can_relocate && host == crate::hosts::HostId::Local {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("pane-locate-folder")
+                                    .primary()
+                                    .label("Locate folder…")
+                                    .on_click(cx.listener({
+                                        let id = id.clone();
+                                        move |this, _, window, cx| {
+                                            this.locate_and_resume(id.clone(), window, cx)
+                                        }
+                                    })),
+                            )
+                            .child(remove)
+                            .into_any_element()
+                    } else {
+                        remove.into_any_element()
+                    }
                 } else if in_background {
                     Button::new("pane-bring-in")
                         .primary()
@@ -3482,6 +3552,7 @@ impl Workspace {
                             let id = id.clone();
                             move |this, _, window, cx| this.bring_in(id.clone(), window, cx)
                         }))
+                        .into_any_element()
                 } else {
                     Button::new("pane-resume")
                         .primary()
@@ -3490,6 +3561,7 @@ impl Workspace {
                             let id = id.clone();
                             move |this, _, window, cx| this.resume(id.clone(), window, cx)
                         }))
+                        .into_any_element()
                 };
                 centred
                     .id("pane-inactive")
@@ -3525,7 +3597,7 @@ impl Workspace {
                             .text_color(hsla(chrome.amber))
                             .child(reason)
                     }))
-                    .child(action)
+                    .child(actions)
                     .into_any_element()
             }
         }
