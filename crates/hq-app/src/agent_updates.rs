@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use hq_discovery::search::VERSION_TIMEOUT;
 use hq_discovery::update::{UpdatePlan, plan_for_report, upstream_npm_package};
 use hq_discovery::{KNOWN_AGENTS, SearchContext, add_versions, search};
-use hq_protocol::{AgentCheck, SessionInfo};
+#[cfg(unix)]
+use hq_protocol::AgentCheck;
+use hq_protocol::SessionInfo;
 use hq_signals::event::Agent;
 use hq_signals::status::Status;
 use serde::{Deserialize, Serialize};
@@ -139,11 +141,6 @@ pub fn run_post_update_check(agent: Agent) -> Result<Option<AgentCheck>, String>
         }
         other => Err(format!("unexpected check response: {other:?}")),
     }
-}
-
-#[cfg(not(unix))]
-pub fn run_post_update_check(_agent: Agent) -> Result<Option<AgentCheck>, String> {
-    Ok(None)
 }
 
 fn cache_file_path() -> Option<PathBuf> {

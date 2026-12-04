@@ -16,6 +16,7 @@ use hq_discovery::update::UpdatePlan;
 use hq_protocol::{AgentCheck, CheckResult};
 use hq_signals::event::Agent;
 
+#[cfg(not(windows))]
 use crate::agent_updates;
 use crate::marks::Marks;
 use crate::terminal::model::{GridSize, TerminalModel};
@@ -39,11 +40,13 @@ const MARGIN: f32 = 24.0;
 const PTY_COLS: usize = 74;
 const PTY_ROWS: usize = 12;
 
+#[cfg_attr(windows, allow(dead_code))]
 pub enum AgentUpdateEvent {
     Close,
     Updated,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 enum RunState {
     Idle,
     Running,
