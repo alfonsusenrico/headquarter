@@ -77,15 +77,19 @@ The app SHALL open a running session's shell, offer Resume Session for an inacti
 - **THEN** it appears in the sidebar on the phone and on the desktop
 
 ### Requirement: Connected only while on screen
-The app SHALL connect while it is on screen, disconnect 30 seconds after it leaves the screen, and reconnect by itself when it returns or when the connection drops, keeping the last known list readable while it reconnects. Its banner SHALL say "Reconnecting to <computer>…" while it retries, and "<computer> is offline" once the computer has not answered for 2 minutes, each followed by the list's age when the phone has a list.
+The app SHALL connect while on screen and reconnect automatically, keeping the last known list readable. When backgrounded, it SHALL disconnect after 30 s unless notifications are on, permitted, and this phone is the host's last device used; then a silent foreground service SHALL keep a `visible = false` link until another device takes over. Its banner SHALL say "Reconnecting to <computer>…" while retrying, and "<computer> is offline" after 2 minutes, with the list's age.
 
 #### Scenario: Network lost
 - **WHEN** the phone loses its network while showing home
 - **THEN** the app shows Reconnecting with the last known list dimmed and its age, and resumes once the network returns
 
 #### Scenario: Background
-- **WHEN** the owner leaves the app for a minute
-- **THEN** the computer no longer lists the phone as connected, and returning reconnects it
+- **WHEN** notifications are off (or desktop was used last) and the owner leaves the app for a minute
+- **THEN** the computer no longer lists the phone as connected, no foreground service runs, and returning reconnects it
+
+#### Scenario: Background while phone is last device used
+- **WHEN** notifications are on, the phone was used last, and the owner switches apps or locks the phone
+- **THEN** the silent watching service keeps the link open with `visible = false` and posts alerts as they arrive, and stops itself as soon as desktop takes over
 
 #### Scenario: Computer turned off
 - **WHEN** the phone has tried for more than 2 minutes to reach "MacBook", whose list it last had 5 minutes ago
@@ -365,3 +369,40 @@ When the phone's link to a computer ends, the app SHALL log why (lost after a re
 #### Scenario: A lost link
 - **WHEN** the phone's link ends after a read error
 - **THEN** the phone's log has one line naming the read error, the path and the time connected, and no content
+
+### Requirement: Scroll updates without waiting on each answer
+While the owner drags a full-screen agent on the phone, the phone SHALL send scroll batches without waiting for the answer to each one: up to three unanswered batches while the agent's output since the oldest of them stays under 16 KB, and one at a time otherwise.
+
+#### Scenario: Claude Code over a relay
+- **WHEN** the owner drags a Claude Code session in fullscreen mode over n0's relay, and Claude Code answers each batch with under 16 KB of output
+- **THEN** a new batch leaves the phone while up to two earlier ones are still unanswered, and the conversation stops within one round trip of the finger
+
+#### Scenario: An agent that repaints heavily
+- **WHEN** the agent sends 16 KB or more of output after the oldest unanswered batch
+- **THEN** the next batch waits for that batch's answer, and the link stays connected
+
+#### Scenario: An answer that never comes
+- **WHEN** a batch has had no answer for 2 seconds
+- **THEN** it no longer counts as unanswered and the drag goes on
+
+### Requirement: The phone logs scroll timings
+When a drag on a full-screen agent ends, the phone SHALL log one line with the number of batches, the median and longest time to their answers, the most batches unanswered at once, and the path, and SHALL NOT log session names, typed input or terminal output.
+
+#### Scenario: A drag over the relay
+- **WHEN** the owner drags a Claude Code session for ten seconds and lets go
+- **THEN** about a second later the phone's log has one scroll line with those numbers and no content
+
+### Requirement: Phone notification permission, channels and lock-screen privacy
+The app SHALL offer notification toggles in Settings (master toggle off by default until enabled; Needs you and Replies toggles on by default), SHALL request Android 13+ notification permission only when enabling notifications, SHALL respect system Do Not Disturb, SHALL redact session titles on the lock screen when App Lock is enabled, and SHALL NOT persist notification titles or log session names.
+
+#### Scenario: Android 13+ permission refused
+- **WHEN** the owner enables notifications on Android 13 or later and refuses the system permission
+- **THEN** notifications stay off, no foreground service starts, and Settings explains how to grant permission
+
+#### Scenario: App Lock enabled on locked phone
+- **WHEN** App Lock is on, the phone is locked, and a session needs the owner
+- **THEN** the lock screen shows a generic Headquarter alert without revealing the session's title until unlocked
+
+#### Scenario: Do Not Disturb active
+- **WHEN** the phone's system Do Not Disturb is active and an agent replies
+- **THEN** the app posts through the normal alert channel without bypassing Do Not Disturb
