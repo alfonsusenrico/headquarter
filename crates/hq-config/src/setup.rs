@@ -571,7 +571,13 @@ mod tests {
     }
 
     fn read_back(text: &str) -> crate::Settings {
-        crate::parse(text, Path::new("/c/config.toml"), AGENTS, None).unwrap()
+        crate::parse(
+            text,
+            Path::new("/c/config.toml"),
+            AGENTS,
+            Some(Path::new("/home/me")),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -634,7 +640,7 @@ mod tests {
         assert!(!alacritty.contains("[env]"));
     }
 
-    const HAND_WRITTEN: &str = "# My Headquarter settings\n\n[agents.codex]\npath = \"/opt/codex\" # pinned\n\n[discovery]\nlogin_shell = false\n\n[window]\ndim_unfocused = 0.2\nopacity = 0.9\n";
+    const HAND_WRITTEN: &str = "# My Headquarter settings\n\n[agents.codex]\npath = \"~/opt/codex\" # pinned\n\n[discovery]\nlogin_shell = false\n\n[window]\ndim_unfocused = 0.2\nopacity = 0.9\n";
 
     #[test]
     fn rerun_changes_only_setups_keys() {
@@ -677,7 +683,7 @@ mod tests {
         )
         .unwrap();
         assert!(!back_on.text.contains("agy"), "{}", back_on.text);
-        assert!(back_on.text.contains("path = \"/opt/codex\" # pinned"));
+        assert!(back_on.text.contains("path = \"~/opt/codex\" # pinned"));
     }
 
     #[test]
