@@ -201,17 +201,24 @@ impl Host {
     /// immediate.
     pub(super) fn usage(self: &Arc<Self>, subscribed: bool) -> Vec<AgentUsage> {
         if subscribed {
-            let codex_due = self.agent_wanted(Agent::Codex) && {
+            // Defer background spawns until login-shell PATH settles, matching usage_loop().
+            let settled = self.login_path_settled.load(Ordering::SeqCst);
+            let codex_due = {
                 let book = lock(&self.usage);
-                !book.codex_reading
-                    && book
-                        .codex_started
-                        .is_none_or(|started| started.elapsed() >= self.usage_interval)
+                subscribed_usage_due(
+                    settled,
+                    self.agent_wanted(Agent::Codex),
+                    book.codex_reading,
+                    book.codex_started,
+                    self.usage_interval,
+                )
             };
             if codex_due {
                 self.start_codex_read();
             }
-            self.start_claude_account_read_when_due();
+            if settled {
+                self.start_claude_account_read_when_due();
+            }
             return self.usage_report();
         }
         let run_codex = self.agent_wanted(Agent::Codex) && {
@@ -791,6 +798,19 @@ fn pick_trusted(folders: Vec<PathBuf>, trusted: Option<Vec<PathBuf>>) -> Result<
         .ok_or_else(|| NO_TRUSTED_FOLDER.to_owned())
 }
 
+fn subscribed_usage_due(
+    login_path_settled: bool,
+    wanted: bool,
+    reading: bool,
+    started: Option<Instant>,
+    interval: Duration,
+) -> bool {
+    login_path_settled
+        && wanted
+        && !reading
+        && started.is_none_or(|started| started.elapsed() >= interval)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,5 +907,23 @@ mod tests {
         let line = claude(vec![week(59.0, SATURDAY)], 100);
         let screen = claude(vec![week(57.0, SATURDAY - 40)], 200);
         assert_eq!(shown_week(line, screen), 57.0, "Refresh reads 57%");
+    }
+
+    #[test]
+    fn subscribed_usage_waits_for_login_path_to_settle() {
+        let interval = Duration::from_secs(60);
+        assert!(
+            !subscribed_usage_due(false, true, false, None, interval),
+            "must not spawn agent before login-shell PATH settles"
+        );
+        assert!(subscribed_usage_due(true, true, false, None, interval));
+        assert!(!subscribed_usage_due(true, true, true, None, interval));
+        assert!(!subscribed_usage_due(
+            true,
+            true,
+            false,
+            Some(Instant::now()),
+            interval
+        ));
     }
 }
