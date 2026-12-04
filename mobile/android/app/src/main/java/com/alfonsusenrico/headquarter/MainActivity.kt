@@ -1,5 +1,6 @@
 package com.alfonsusenrico.headquarter
 
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
@@ -11,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,6 +31,7 @@ import com.alfonsusenrico.headquarter.ui.PairScreen
 import com.alfonsusenrico.headquarter.ui.SessionScreen
 import com.alfonsusenrico.headquarter.ui.SettingsScreen
 import uniffi.hq_mobile.LinkStatus
+import uniffi.hq_mobile.RowStatus
 
 /** Where the owner is in the app. */
 sealed interface Route {
@@ -58,7 +61,25 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val core = (application as HeadquarterApp).core
+        captureNotificationTarget(core, intent)
         setContent { App(core, ::unlock) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val core = (application as HeadquarterApp).core
+        captureNotificationTarget(core, intent)
+    }
+
+    private fun captureNotificationTarget(
+        core: Core,
+        intent: Intent?,
+    ) {
+        if (intent == null) return
+        val computerId = intent.getStringExtra(AlertNotifier.EXTRA_COMPUTER_ID)
+        val sessionId = intent.getStringExtra(AlertNotifier.EXTRA_SESSION_ID)
+        core.setPendingTarget(computerId, sessionId)
     }
 
     /** Asks for a fingerprint, face or the phone's PIN (add-android-app D9). */
@@ -99,6 +120,32 @@ private fun App(
     var stack by remember { mutableStateOf(listOf<Route>(Route.Home)) }
     val version by core.version.collectAsStateWithLifecycle()
     val locked by core.locked.collectAsStateWithLifecycle()
+    val pendingTarget by core.pendingTarget.collectAsStateWithLifecycle()
+
+    LaunchedEffect(locked, pendingTarget) {
+        if (locked || pendingTarget == null) return@LaunchedEffect
+        val target = core.consumePendingTarget() ?: return@LaunchedEffect
+        val selected =
+            core.phone
+                .computers()
+                .firstOrNull { it.selected }
+                ?.id
+        if (selected != target.computerId) {
+            core.io { runCatching { core.phone.select(target.computerId) } }
+        }
+        val home = core.phone.home()
+        val row =
+            (home.alerts + home.groups.flatMap { it.rows } + home.ungrouped)
+                .firstOrNull { it.id == target.sessionId }
+        val destination =
+            if (row?.status == RowStatus.INACTIVE) {
+                Route.Inactive(target.sessionId)
+            } else {
+                Route.Session(target.sessionId)
+            }
+        stack = listOf(Route.Home, destination)
+    }
+
     HeadquarterTheme(theme) {
         Box(Modifier.fillMaxSize().background(LocalTokens.current.page)) {
             if (locked) {

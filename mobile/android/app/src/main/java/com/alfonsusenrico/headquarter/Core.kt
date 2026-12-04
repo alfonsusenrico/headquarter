@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.CoroutineScope
@@ -17,11 +18,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uniffi.hq_mobile.Phone
+import uniffi.hq_mobile.PhoneAlert
 import uniffi.hq_mobile.newPhoneKey
 import java.io.File
 
+/** Target session carried by a tapped notification (add-phone-notifications D4). */
+data class NotificationTarget(
+    val computerId: String,
+    val sessionId: String,
+)
+
 /**
  * The app's link to the Rust core: the [Phone], when it is connected (add-android-app D6),
+ * background alert watching when this phone was used last (add-phone-notifications D3),
  * the app lock (D9) and the update check (D10). Screens read [version] and take new
  * snapshots from [phone] when it moves.
  */
@@ -47,9 +56,18 @@ class Core(
     private val newerFlow = MutableStateFlow(savedNewer())
     val newer: StateFlow<NewerRelease?> = newerFlow
 
+    private val pendingTargetFlow = MutableStateFlow<NotificationTarget?>(null)
+    val pendingTarget: StateFlow<NotificationTarget?> = pendingTargetFlow
+
     private var watcher: Job? = null
     private var leftAt = 0L
+    private var backgroundWatching = false
     private val disconnectLater = Runnable { phone.disconnect() }
+
+    init {
+        AlertNotifier.ensureChannels(context)
+        syncNotificationSettings()
+    }
 
     private fun openPhone(): Phone {
         val folder = context.filesDir
@@ -67,9 +85,37 @@ class Core(
     /** Whether the phone has a screen lock, which the app lock needs (D9). */
     fun lockAvailable(): Boolean = context.getSystemService(KeyguardManager::class.java).isDeviceSecure
 
+    fun syncNotificationSettings() {
+        val enabled = settings.notificationsEnabled && AlertNotifier.hasPermission(context)
+        phone.setNotifications(
+            needsYou = enabled && settings.notifyNeedsYou,
+            replied = enabled && settings.notifyReplied,
+        )
+        if (!enabled && backgroundWatching) {
+            stopBackgroundWatching(disconnect = false)
+        }
+    }
+
+    fun setPendingTarget(
+        computerId: String?,
+        sessionId: String?,
+    ) {
+        if (computerId.isNullOrBlank() || sessionId.isNullOrBlank()) return
+        pendingTargetFlow.value = NotificationTarget(computerId, sessionId)
+    }
+
+    fun consumePendingTarget(): NotificationTarget? {
+        val target = pendingTargetFlow.value
+        pendingTargetFlow.value = null
+        return target
+    }
+
     fun unlocked() {
         lockedFlow.value = false
+        phone.setBackgrounded(false)
         phone.connect()
+        phone.interact()
+        watch()
         checkForUpdate()
     }
 
@@ -77,14 +123,35 @@ class Core(
         settings.appLock = enabled
     }
 
+    /** Stops background watching immediately (e.g. from the status notification Pause action). */
+    fun pauseBackgroundWatching() {
+        handler.post { stopBackgroundWatching(disconnect = true) }
+    }
+
+    private fun stopBackgroundWatching(disconnect: Boolean) {
+        if (backgroundWatching) {
+            backgroundWatching = false
+            AlertService.stop(context)
+        }
+        if (disconnect) {
+            watcher?.cancel()
+            phone.setBackgrounded(false)
+            phone.disconnect()
+        }
+    }
+
     override fun onStart(owner: LifecycleOwner) {
         handler.removeCallbacks(disconnectLater)
+        stopBackgroundWatching(disconnect = false)
         val away = SystemClock.elapsedRealtime() - leftAt
         if (leftAt != 0L && away > LOCK_AFTER_MS && settings.appLock && lockAvailable()) {
             lockedFlow.value = true
         }
+        syncNotificationSettings()
         if (!lockedFlow.value) {
+            phone.setBackgrounded(false)
             phone.connect()
+            phone.interact()
             checkForUpdate()
         }
         watch()
@@ -92,25 +159,44 @@ class Core(
 
     override fun onStop(owner: LifecycleOwner) {
         leftAt = SystemClock.elapsedRealtime()
+        syncNotificationSettings()
+        val keepWatching =
+            AlertNotifier.shouldWatchInBackground(
+                notificationsEnabled = settings.notificationsEnabled,
+                hasPermission = AlertNotifier.hasPermission(context),
+                isLastDevice = phone.isLastDevice(),
+                isLocked = lockedFlow.value,
+                hasComputer = phone.selectedComputerName() != null,
+            )
+        if (keepWatching) {
+            backgroundWatching = true
+            phone.setBackgrounded(true)
+            if (AlertService.start(context)) {
+                watch()
+                return
+            }
+            backgroundWatching = false
+            phone.setBackgrounded(false)
+        }
         // A quick switch to another app keeps the session (D6).
         handler.postDelayed(disconnectLater, DISCONNECT_AFTER_MS)
         watcher?.cancel()
     }
 
     /**
-     * Follows the core's change counter while the app is on screen: it waits in the core until
-     * something changes, then takes at most one change a frame. Polling every frame cost an idle
-     * home 15% of a core on the owner's phone, through JNA.
+     * Follows the core's change counter while the app is on screen or background-watching: it
+     * waits in the core until something changes, then drains connection logs and alerts.
      */
     private fun watch() {
-        watcher?.cancel()
+        if (watcher?.isActive == true) return
         watcher =
             scope.launch(Dispatchers.IO) {
                 var seen = versionFlow.value
                 while (isActive) {
                     val now = phone.waitChange(seen, WAIT_MS)
                     // How links were made and ended, connection events only (fix-phone-scroll-link D1).
-                    phone.takeLinkLog().forEach { android.util.Log.i("Headquarter", it) }
+                    phone.takeLinkLog().forEach { Log.i("Headquarter", it) }
+                    handleAlerts(phone.takeAlerts())
                     if (now != seen) {
                         seen = now
                         versionFlow.value = now
@@ -118,6 +204,30 @@ class Core(
                     }
                 }
             }
+    }
+
+    private fun handleAlerts(alerts: List<PhoneAlert>) {
+        if (alerts.isEmpty()) return
+        val redact = settings.appLock && lockAvailable()
+        for (alert in alerts) {
+            when (alert) {
+                is PhoneAlert.Notify -> {
+                    AlertNotifier.postAlert(context, alert, redactOnLockScreen = redact)
+                }
+
+                is PhoneAlert.Clear -> {
+                    AlertNotifier.cancelAlert(context, alert.computerId, alert.sessionId)
+                }
+
+                is PhoneAlert.StandDown -> {
+                    AlertNotifier.cancelForComputer(context, alert.computerId)
+                    if (backgroundWatching) {
+                        Log.i("Headquarter", "alert service stopped: desktop active")
+                        handler.post { stopBackgroundWatching(disconnect = true) }
+                    }
+                }
+            }
+        }
     }
 
     private fun checkForUpdate() {
@@ -134,7 +244,7 @@ class Core(
                 try {
                     UpdateCheck.latest(installed)
                 } catch (error: java.io.IOException) {
-                    android.util.Log.i("Headquarter", "update check failed: ${error.javaClass.simpleName}")
+                    Log.i("Headquarter", "update check failed: ${error.javaClass.simpleName}")
                     return@launch
                 } catch (error: org.json.JSONException) {
                     android.util.Log.i("Headquarter", "update check failed: ${error.javaClass.simpleName}")

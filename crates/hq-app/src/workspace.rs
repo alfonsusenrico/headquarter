@@ -119,6 +119,8 @@ enum ListEvent {
     Home(String),
     /// The feed gave up on its host, or (versions differ) waits for an update (D1).
     Failed(HostTrouble),
+    /// Whether this desktop is the host's last device used (add-phone-notifications D1).
+    LastDevice(bool),
 }
 
 /// The session window shown over the workspace; opening one replaces the other.
@@ -898,6 +900,9 @@ impl Workspace {
             ListEvent::Home(home) => {
                 self.hosts.homes.insert(host, home);
             }
+            ListEvent::LastDevice(here) => {
+                self.hosts.interaction.set_last_device(host, here);
+            }
         }
         self.tell_start_failures(cx);
         if let Some(Modal::Open { view: window, .. }) = &self.modal {
@@ -971,10 +976,13 @@ impl Workspace {
             return;
         }
         // The shown session's agent started meanwhile (with the host, or from `hq`):
-        // show it, unless this window is starting it and will open it itself.
+        // An inactive session shown in details just started (from another client, or with
+        // the host): switch to its terminal only while this desktop is the last device
+        // used so an unattended window never steals a session the phone just resumed.
         if started
             && self.resuming.as_deref() != Some(id.as_str())
             && matches!(&self.pane, Pane::Details(shown) if *shown == id)
+            && self.hosts.interaction.is_last_device(&self.host_of(&id))
         {
             self.open(&id, window, cx);
             return;
@@ -1063,11 +1071,17 @@ impl Workspace {
         }
     }
 
-    /// "Done, not read yet" clears once the owner can see the session.
+    /// "Done, not read yet" clears once the owner can see the session, unless another
+    /// device (such as the phone) is currently the host's last device used
+    /// (add-phone-notifications D1).
     fn mark_seen_if_watched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Pane::Terminal { id, .. } = &self.pane else {
             return;
         };
+        let host = self.host_of(id);
+        if !self.hosts.interaction.is_last_device(&host) {
+            return;
+        }
         let watched = self.watching(id, window, cx);
         let unread = self
             .session(id)
@@ -1075,12 +1089,38 @@ impl Workspace {
         if watched && unread {
             let id = id.clone();
             self.host_call(
-                self.host_of(&id),
+                host,
                 window,
                 cx,
                 move |paths| hq_client::mark_seen(paths, &id),
                 |_, (), _, _| {},
             );
+        }
+    }
+
+    /// Tells active hosts that the owner deliberately interacted with this desktop window
+    /// (click, scroll, or key press), throttled while desktop is already active and
+    /// immediate after another device took over (add-phone-notifications D1).
+    fn report_interaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        let shown_host = self.shown_id().map(|id| self.host_of(id));
+        let was_away = shown_host
+            .as_ref()
+            .is_some_and(|host| !self.hosts.interaction.is_last_device(host));
+        let host_ids: Vec<crate::hosts::HostId> = self.hosts.controls.keys().cloned().collect();
+        let due = self
+            .hosts
+            .interaction
+            .hosts_to_notify(&host_ids, Instant::now());
+        for host in due {
+            if let Some(control) = self.hosts.controls.get_mut(&host) {
+                let _ = control.interact();
+            }
+        }
+        if was_away {
+            self.mark_seen_if_watched(window, cx);
         }
     }
 
@@ -3601,6 +3641,15 @@ impl Render for Workspace {
             .relative()
             .flex()
             .text_size(px(14.))
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                this.report_interaction(window, cx);
+            }))
+            .capture_key_down(cx.listener(|this, _, window, cx| {
+                this.report_interaction(window, cx);
+            }))
+            .on_scroll_wheel(cx.listener(|this, _, window, cx| {
+                this.report_interaction(window, cx);
+            }))
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|this, _: &menus::Quit, window, cx| {
                 this.request_quit(window, cx);
@@ -3814,6 +3863,7 @@ fn follow_host(host: &hq_client::Host, tx: &UnboundedSender<ListEvent>) -> Follo
             Ok(Some(Change::Details { session, details })) => {
                 ListEvent::Details { session, details }
             }
+            Ok(Some(Change::LastDevice(here))) => ListEvent::LastDevice(here),
             Ok(None) => {
                 return Followed::Ended("the Headquarter host closed the connection".to_owned());
             }

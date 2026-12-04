@@ -4,11 +4,13 @@
 //! them off its main thread. The app reads `version()` each frame and takes a new
 //! snapshot when it moves. Nothing calls back into Kotlin.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use hq_protocol::notifications::{self, NotifySettings, PendingReplies};
 use hq_protocol::{AgentUsage, Frame, GroupInfo, Holder, Request, Response, SessionInfo};
 use hq_remote::PairingCode;
 use hq_signals::status::Status;
@@ -93,6 +95,26 @@ pub struct ComputerInfo {
     pub paired_at: u64,
     pub last_seen_at: Option<u64>,
     pub selected: bool,
+}
+
+/// A notification event for the Android app to display, clear, or stand down on
+/// (add-phone-notifications D2-D4). Held in memory only; never persisted or logged.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum PhoneAlert {
+    Notify {
+        computer_id: String,
+        computer_name: String,
+        session_id: String,
+        title: String,
+        body: String,
+    },
+    Clear {
+        computer_id: String,
+        session_id: String,
+    },
+    StandDown {
+        computer_id: String,
+    },
 }
 
 /// What a response from the host was.
@@ -192,16 +214,34 @@ struct State {
     sending: Option<Sending>,
     /// Connection events and link timings for the app's log, oldest first, until the app takes
     /// them (fix-phone-scroll-link D1, fix-phone-scroll-latency D4).
-    link_log: std::collections::VecDeque<String>,
+    link_log: VecDeque<String>,
     /// Scroll timing summary for the active drag (D4).
     drag_stats: DragStats,
     /// Generation of the active drag flush timer so only one 1 s sleep runs at a time.
     drag_timer_gen: u64,
     drag_timer: Option<tokio::task::AbortHandle>,
+    /// Whether this phone is the connected host's last device used (add-phone-notifications D1).
+    last_device_here: bool,
+    /// Whether the Android app is in the background (uses `visible = false` and 60 s backoff).
+    backgrounded: bool,
+    /// Deferred `Request::Interact` to flush once a dialling link finishes connecting.
+    want_interact: bool,
+    /// Which alert kinds are enabled (mirrors Android Settings).
+    notify_settings: NotifySettings,
+    /// Replies waiting for their 10 s quiet window before notifying.
+    pending_replies: PendingReplies,
+    /// Sessions currently notified on the phone, cleared when resolved or read.
+    notified_sessions: HashSet<String>,
+    /// Latest `start_error.at` already told per computer id (in memory only).
+    start_failures_told: HashMap<String, u64>,
+    /// Pending alert actions for Android, oldest first, until `take_alerts()` drains them.
+    alerts: VecDeque<PhoneAlert>,
 }
 
 /// The connection events kept while the app is away; older ones are dropped.
 const LINK_LOG_KEPT: usize = 32;
+/// Maximum queued alerts kept in memory if Android stops draining them.
+const ALERTS_KEPT: usize = 64;
 
 /// How far an image being sent has got, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
@@ -291,15 +331,139 @@ impl Shared {
         self.changed();
     }
 
-    pub(crate) fn listed(&self, link_id: u64, sessions: Vec<SessionInfo>, groups: Vec<GroupInfo>) {
+    pub(crate) fn is_backgrounded(&self) -> bool {
+        self.lock().backgrounded
+    }
+
+    pub(crate) fn wants_interact(&self) -> bool {
+        self.lock().want_interact
+    }
+
+    pub(crate) fn next_reply_deadline(&self) -> Option<Instant> {
+        self.lock().pending_replies.next_deadline()
+    }
+
+    fn push_alert(state: &mut State, alert: PhoneAlert) {
+        if state.alerts.len() == ALERTS_KEPT {
+            state.alerts.pop_front();
+        }
+        state.alerts.push_back(alert);
+    }
+
+    fn computer_name(state: &State, computer_id: &str) -> String {
+        state
+            .computers
+            .list
+            .iter()
+            .find(|computer| computer.id == computer_id)
+            .map(|computer| computer.name.clone())
+            .unwrap_or_else(|| "Computer".to_owned())
+    }
+
+    fn is_watched(state: &State, session_id: &str) -> bool {
+        state.watching
+            && !state.backgrounded
+            && state
+                .open
+                .as_ref()
+                .is_some_and(|open| open.session == session_id)
+    }
+
+    pub(crate) fn listed(
+        &self,
+        link_id: u64,
+        computer_id: &str,
+        sessions: Vec<SessionInfo>,
+        groups: Vec<GroupInfo>,
+    ) {
         let mut state = self.lock();
         if state.link_id != link_id {
             return;
         }
+        // Initial listing after connect/reconnect never fires retroactive alerts, but it
+        // clears stale notifications for sessions resolved while disconnected.
+        let still_alertable: HashSet<&str> = sessions
+            .iter()
+            .filter(|session| {
+                session.in_sidebar
+                    && session.external.is_none()
+                    && matches!(session.status, Status::NeedsYou | Status::DoneUnread)
+            })
+            .map(|session| session.id.as_str())
+            .collect();
+        let cleared: Vec<String> = state
+            .notified_sessions
+            .iter()
+            .filter(|id| !still_alertable.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for session_id in cleared {
+            state.notified_sessions.remove(&session_id);
+            Self::push_alert(
+                &mut state,
+                PhoneAlert::Clear {
+                    computer_id: computer_id.to_owned(),
+                    session_id,
+                },
+            );
+        }
+        // Seed start-failure watermark on first listing for this computer so connecting
+        // never replays older errors.
+        let latest_failure = sessions
+            .iter()
+            .filter(|session| session.in_sidebar)
+            .filter_map(|session| session.start_error.as_ref().map(|error| error.at))
+            .max()
+            .unwrap_or(0);
+        state
+            .start_failures_told
+            .entry(computer_id.to_owned())
+            .or_insert(latest_failure);
+        state.pending_replies.clear();
         state.mirror.sessions = sessions;
         state.mirror.groups = groups;
         drop(state);
         self.changed();
+    }
+
+    /// Announces any settled replies whose 10 s quiet window has elapsed.
+    pub(crate) fn flush_due_alerts(&self, now: Instant) {
+        let mut state = self.lock();
+        let due = state.pending_replies.due(now);
+        if due.is_empty() || !state.last_device_here {
+            return;
+        }
+        let Some(computer_id) = state.computers.selected.clone() else {
+            return;
+        };
+        let computer_name = Self::computer_name(&state, &computer_id);
+        let host_tag = (state.computers.list.len() > 1).then_some(computer_name.as_str());
+        let mut emitted = false;
+        for id in due {
+            let watched = Self::is_watched(&state, &id);
+            let Some(session) = state.mirror.session(&id) else {
+                continue;
+            };
+            if let Some(notice) = notifications::replied(session, watched, state.notify_settings) {
+                let notice = notice.on_host(host_tag);
+                state.notified_sessions.insert(id.clone());
+                Self::push_alert(
+                    &mut state,
+                    PhoneAlert::Notify {
+                        computer_id: computer_id.clone(),
+                        computer_name: computer_name.clone(),
+                        session_id: notice.tag,
+                        title: notice.title,
+                        body: notice.body,
+                    },
+                );
+                emitted = true;
+            }
+        }
+        drop(state);
+        if emitted {
+            self.changed();
+        }
     }
 
     pub(crate) fn usage(&self, link_id: u64, agents: Vec<AgentUsage>) {
@@ -411,22 +575,117 @@ impl Shared {
 
     /// Takes in a response from the host. Changes update the mirror. Anything else is the
     /// answer to the oldest request.
-    pub(crate) fn take_in(&self, link_id: u64, response: Response) -> Taken {
+    pub(crate) fn take_in(&self, link_id: u64, computer_id: &str, response: Response) -> Taken {
+        self.take_in_at(link_id, computer_id, response, Instant::now())
+    }
+
+    pub(crate) fn take_in_at(
+        &self,
+        link_id: u64,
+        computer_id: &str,
+        response: Response,
+        now: Instant,
+    ) -> Taken {
         let mut state = self.lock();
         if state.link_id != link_id {
             return Taken::Change;
         }
         match response {
             Response::SessionChanged { session } => {
-                // A reply that arrives while the owner watches it is read right away, as
-                // on the desktop.
-                let read = state.watching
+                let previous = state.mirror.session(&session.id).cloned();
+                let watched = Self::is_watched(&state, &session.id);
+                // A reply that arrives while the owner watches it in the foreground is
+                // read right away, as on the desktop.
+                let read = watched
                     && session.status == Status::DoneUnread
                     && state
                         .open
                         .as_ref()
                         .is_some_and(|open| open.session == session.id && !open.shell);
                 let id = session.id.clone();
+
+                // Dismiss any active notification once the session is read, working,
+                // ended, watched, or removed from the sidebar.
+                let still_alertable = session.in_sidebar
+                    && session.external.is_none()
+                    && !watched
+                    && matches!(session.status, Status::NeedsYou | Status::DoneUnread);
+                if !still_alertable && state.notified_sessions.remove(&id) {
+                    Self::push_alert(
+                        &mut state,
+                        PhoneAlert::Clear {
+                            computer_id: computer_id.to_owned(),
+                            session_id: id.clone(),
+                        },
+                    );
+                }
+
+                if state.last_device_here {
+                    let computer_name = Self::computer_name(&state, computer_id);
+                    let host_tag =
+                        (state.computers.list.len() > 1).then_some(computer_name.as_str());
+                    if let Some(notice) = notifications::notice(
+                        previous.as_ref(),
+                        &session,
+                        watched,
+                        state.notify_settings,
+                    ) {
+                        let notice = notice.on_host(host_tag);
+                        state.notified_sessions.insert(id.clone());
+                        Self::push_alert(
+                            &mut state,
+                            PhoneAlert::Notify {
+                                computer_id: computer_id.to_owned(),
+                                computer_name: computer_name.clone(),
+                                session_id: notice.tag,
+                                title: notice.title,
+                                body: notice.body,
+                            },
+                        );
+                    }
+                    let settings = state.notify_settings;
+                    state
+                        .pending_replies
+                        .track(previous.as_ref(), &session, settings, now);
+                    if let Some(error) = &session.start_error
+                        && session.in_sidebar
+                    {
+                        let told = state
+                            .start_failures_told
+                            .get(computer_id)
+                            .copied()
+                            .unwrap_or(0);
+                        if error.at > told {
+                            state
+                                .start_failures_told
+                                .insert(computer_id.to_owned(), error.at);
+                            let enabled =
+                                state.notify_settings.needs_you || state.notify_settings.replied;
+                            if enabled {
+                                for notice in notifications::start_failures(
+                                    std::slice::from_ref(&session),
+                                    told,
+                                ) {
+                                    let notice = notice.on_host(host_tag);
+                                    state.notified_sessions.insert(id.clone());
+                                    Self::push_alert(
+                                        &mut state,
+                                        PhoneAlert::Notify {
+                                            computer_id: computer_id.to_owned(),
+                                            computer_name: computer_name.clone(),
+                                            session_id: notice.tag,
+                                            title: notice.title,
+                                            body: notice.body,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    state.pending_replies.clear();
+                }
+
                 state.mirror.session_changed(session);
                 drop(state);
                 self.changed();
@@ -434,6 +693,34 @@ impl Shared {
                     true => Taken::Read(id),
                     false => Taken::Change,
                 }
+            }
+            Response::LastDevice { here } => {
+                let was_here = state.last_device_here;
+                state.last_device_here = here;
+                if here || state.link == LinkStatus::Connected {
+                    state.want_interact = false;
+                }
+                if !here {
+                    state.pending_replies.clear();
+                    state.notified_sessions.clear();
+                    if was_here || state.backgrounded {
+                        Self::push_alert(
+                            &mut state,
+                            PhoneAlert::StandDown {
+                                computer_id: computer_id.to_owned(),
+                            },
+                        );
+                        if state.link_log.len() == LINK_LOG_KEPT {
+                            state.link_log.pop_front();
+                        }
+                        state
+                            .link_log
+                            .push_back("last device moved elsewhere".to_owned());
+                    }
+                }
+                drop(state);
+                self.changed();
+                Taken::Change
             }
             Response::GroupsChanged { groups } => {
                 state.mirror.groups = groups;
@@ -565,6 +852,17 @@ impl Phone {
             state.ended = false;
             state.holder = None;
             state.watching = true;
+            if state.notified_sessions.remove(&open.session)
+                && let Some(computer_id) = state.computers.selected.clone()
+            {
+                Shared::push_alert(
+                    &mut state,
+                    PhoneAlert::Clear {
+                        computer_id,
+                        session_id: open.session.clone(),
+                    },
+                );
+            }
         }
         if let Err(error) = self.ask(request) {
             let mut state = self.shared.lock();
@@ -629,10 +927,21 @@ impl Phone {
                     holder: None,
                     watching: false,
                     sending: None,
-                    link_log: std::collections::VecDeque::new(),
+                    link_log: VecDeque::new(),
                     drag_stats: DragStats::default(),
                     drag_timer_gen: 0,
                     drag_timer: None,
+                    last_device_here: false,
+                    backgrounded: false,
+                    want_interact: false,
+                    notify_settings: NotifySettings {
+                        needs_you: false,
+                        replied: false,
+                    },
+                    pending_replies: PendingReplies::default(),
+                    notified_sessions: HashSet::new(),
+                    start_failures_told: HashMap::new(),
+                    alerts: VecDeque::new(),
                 }),
             }),
             key: SecretKey::from_bytes(&bytes),
@@ -649,6 +958,63 @@ impl Phone {
     /// (fix-phone-scroll-link D1).
     pub fn take_link_log(&self) -> Vec<String> {
         self.shared.lock().link_log.drain(..).collect()
+    }
+
+    /// Pending notification actions since the last call, oldest first
+    /// (add-phone-notifications D2). Never persisted or written to logs.
+    pub fn take_alerts(&self) -> Vec<PhoneAlert> {
+        self.shared.flush_due_alerts(Instant::now());
+        self.shared.lock().alerts.drain(..).collect()
+    }
+
+    /// Whether this phone is currently the selected computer's last device used.
+    pub fn is_last_device(&self) -> bool {
+        self.shared.lock().last_device_here
+    }
+
+    /// Display name of the currently selected computer, if any.
+    pub fn selected_computer_name(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .computers
+            .selected()
+            .map(|computer| computer.name.clone())
+    }
+
+    /// Updates which notification kinds should be evaluated (add-phone-notifications D4).
+    pub fn set_notifications(&self, needs_you: bool, replied: bool) {
+        let mut state = self.shared.lock();
+        state.notify_settings = NotifySettings { needs_you, replied };
+        if !replied {
+            state.pending_replies.clear();
+        }
+    }
+
+    /// Switches between foreground and background-watching mode (add-phone-notifications D3):
+    /// background mode tells the host `visible = false` and caps reconnect backoff at 60 s.
+    pub fn set_backgrounded(&self, backgrounded: bool) {
+        {
+            let mut state = self.shared.lock();
+            state.backgrounded = backgrounded;
+            if backgrounded {
+                state.want_interact = false;
+            }
+        }
+        self.set_home_visible(!backgrounded);
+    }
+
+    /// Tells the selected computer that the owner deliberately interacted with Headquarter on
+    /// this phone (add-phone-notifications D1). Kept pending until confirmed or backgrounded so a
+    /// stale socket that dies right after foregrounding still flushes `Interact` on reconnect.
+    pub fn interact(&self) {
+        let connected = {
+            let mut state = self.shared.lock();
+            state.want_interact = true;
+            state.link == LinkStatus::Connected
+        };
+        if connected && let Ok(tx) = self.link_tx() {
+            let _ = tx.send(Command::Tell(Request::Interact {}));
+        }
     }
 
     /// Blocks until the version moves past `seen`, or for `timeout_ms`, and returns it. The
@@ -775,6 +1141,9 @@ impl Phone {
             }
             state.mirror = mirror::Mirror::default();
             state.current_at = None;
+            state.last_device_here = false;
+            state.pending_replies.clear();
+            state.notified_sessions.clear();
             state.computers.clone()
         };
         snapshot.save(&self.shared.folder).map_err(failed)?;
@@ -1141,6 +1510,7 @@ impl Phone {
     /// The owner came back to the open terminal: it takes the phone's size again.
     pub fn focus(&self) {
         self.tell(Command::Tell(Request::Focus {}));
+        self.interact();
     }
 
     /// Home is on screen or not: the host reads usage only while a client shows it.
@@ -1425,7 +1795,7 @@ mod tests {
 
         // Nothing open: nothing to cover.
         assert!(matches!(
-            phone.shared.take_in(0, in_use(Holder::Computer)),
+            phone.shared.take_in(0, "host", in_use(Holder::Computer)),
             Taken::Change
         ));
         assert_eq!(phone.in_use_elsewhere(), None);
@@ -1439,21 +1809,22 @@ mod tests {
         assert_eq!(phone.in_use_elsewhere(), None, "before the host says");
         // A notice is never taken for the answer to a request.
         assert!(matches!(
-            phone.shared.take_in(0, in_use(Holder::Computer)),
+            phone.shared.take_in(0, "host", in_use(Holder::Computer)),
             Taken::Change
         ));
         assert_eq!(phone.in_use_elsewhere().as_deref(), Some("MacBook"));
         phone.shared.take_in(
             0,
+            "host",
             in_use(Holder::Phone {
                 name: "Pixel 8".into(),
             }),
         );
         assert_eq!(phone.in_use_elsewhere().as_deref(), Some("Pixel 8"));
-        phone.shared.take_in(0, in_use(Holder::Here));
+        phone.shared.take_in(0, "host", in_use(Holder::Here));
         assert_eq!(phone.in_use_elsewhere(), None);
 
-        phone.shared.take_in(0, in_use(Holder::Computer));
+        phone.shared.take_in(0, "host", in_use(Holder::Computer));
         phone.close_terminal();
         assert_eq!(phone.in_use_elsewhere(), None, "closing forgets it");
         std::fs::remove_dir_all(folder).unwrap();
@@ -1473,5 +1844,228 @@ mod tests {
             stats.format_line().as_deref(),
             Some("scroll batches=3 answer_ms median=95 max=120 deepest=3 path=relayed")
         );
+    }
+
+    fn test_session(id: &str, status: Status) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            agent: hq_signals::event::Agent::Claude,
+            cwd: "/home/me/secret-folder".into(),
+            name: "Fix login".into(),
+            agent_session_id: None,
+            status,
+            needs_reason: None,
+            created_at: 0,
+            last_activity_at: 0,
+            ended_at: None,
+            live: true,
+            origin: hq_protocol::Origin::Hosted,
+            title: Some("Sensitive session title".into()),
+            external: None,
+            in_sidebar: true,
+            group: None,
+            owner_named: true,
+            starting: false,
+            start_error: None,
+            offered: true,
+            phone: None,
+            background: Default::default(),
+            review: false,
+        }
+    }
+
+    #[test]
+    fn phone_alerts_follow_last_device_settle_clear_and_keep_titles_out_of_logs() {
+        let folder = std::env::temp_dir().join(format!("hq-mobile-alerts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let phone = Phone::new(new_phone_key(), folder.to_string_lossy().into_owned()).unwrap();
+        let mut computers = Computers::default();
+        computers.upsert(Computer {
+            id: "host-a".into(),
+            name: "MacBook".into(),
+            relay: None,
+            addrs: Vec::new(),
+            paired_at: 1,
+            last_seen_at: None,
+        });
+        phone.shared.lock().computers = computers;
+        phone.set_notifications(true, true);
+
+        // Initial listing never notifies retroactively.
+        phone.shared.listed(
+            0,
+            "host-a",
+            vec![test_session("s1", Status::Working)],
+            Vec::new(),
+        );
+        assert!(phone.take_alerts().is_empty());
+
+        // While another device is last used, transitions stay quiet.
+        let mut asking = test_session("s1", Status::NeedsYou);
+        asking.needs_reason = Some(hq_signals::event::NeedsReason::Permission);
+        phone.shared.take_in(
+            0,
+            "host-a",
+            Response::SessionChanged {
+                session: asking.clone(),
+            },
+        );
+        assert!(phone.take_alerts().is_empty());
+
+        // Phone becomes last device -> NeedsYou fires immediately.
+        phone
+            .shared
+            .take_in(0, "host-a", Response::LastDevice { here: true });
+        assert!(phone.is_last_device());
+        phone.shared.take_in(
+            0,
+            "host-a",
+            Response::SessionChanged {
+                session: test_session("s1", Status::Working),
+            },
+        );
+        phone
+            .shared
+            .take_in(0, "host-a", Response::SessionChanged { session: asking });
+        assert_eq!(
+            phone.take_alerts(),
+            vec![PhoneAlert::Notify {
+                computer_id: "host-a".into(),
+                computer_name: "MacBook".into(),
+                session_id: "s1".into(),
+                title: "Fix login".into(),
+                body: "Claude needs your permission".into(),
+            }]
+        );
+
+        // Session answered/working elsewhere -> emits Clear.
+        phone.shared.take_in(
+            0,
+            "host-a",
+            Response::SessionChanged {
+                session: test_session("s1", Status::Working),
+            },
+        );
+        assert_eq!(
+            phone.take_alerts(),
+            vec![PhoneAlert::Clear {
+                computer_id: "host-a".into(),
+                session_id: "s1".into(),
+            }]
+        );
+
+        // DoneUnread settles after 10 s quiet.
+        let start = Instant::now();
+        phone.shared.take_in_at(
+            0,
+            "host-a",
+            Response::SessionChanged {
+                session: test_session("s1", Status::DoneUnread),
+            },
+            start,
+        );
+        phone
+            .shared
+            .flush_due_alerts(start + Duration::from_secs(9));
+        assert!(phone.take_alerts().is_empty());
+        phone
+            .shared
+            .flush_due_alerts(start + Duration::from_secs(10));
+        assert_eq!(
+            phone.take_alerts(),
+            vec![PhoneAlert::Notify {
+                computer_id: "host-a".into(),
+                computer_name: "MacBook".into(),
+                session_id: "s1".into(),
+                title: "Fix login".into(),
+                body: "Claude replied".into(),
+            }]
+        );
+
+        // Watching in the foreground suppresses alerts for that open session.
+        {
+            let mut state = phone.shared.lock();
+            state.open = Some(Open {
+                session: "s1".into(),
+                shell: false,
+                cols: 54,
+                rows: 40,
+            });
+            state.watching = true;
+            state.backgrounded = false;
+        }
+        let mut ask2 = test_session("s1", Status::NeedsYou);
+        ask2.needs_reason = Some(hq_signals::event::NeedsReason::Question);
+        phone
+            .shared
+            .take_in(0, "host-a", Response::SessionChanged { session: ask2 });
+        // Only the Clear from watching the previously notified session, no new Notify.
+        assert_eq!(
+            phone.take_alerts(),
+            vec![PhoneAlert::Clear {
+                computer_id: "host-a".into(),
+                session_id: "s1".into(),
+            }]
+        );
+
+        // Desktop takes over -> LastDevice(false) emits StandDown and keeps titles out of logs.
+        phone
+            .shared
+            .take_in(0, "host-a", Response::LastDevice { here: false });
+        assert!(!phone.is_last_device());
+        assert_eq!(
+            phone.take_alerts(),
+            vec![PhoneAlert::StandDown {
+                computer_id: "host-a".into(),
+            }]
+        );
+        let logs = phone.take_link_log().join("\n");
+        assert!(!logs.contains("Fix login"), "no session title in logs");
+        assert!(!logs.contains("Sensitive"), "no agent title in logs");
+        assert!(!logs.contains("secret-folder"), "no folder in logs");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn interact_survives_stale_socket_and_never_steals_in_background() {
+        let folder =
+            std::env::temp_dir().join(format!("hq-mobile-stale-interact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let phone = Phone::new(new_phone_key(), folder.to_string_lossy().into_owned()).unwrap();
+        {
+            let mut state = phone.shared.lock();
+            state.link = LinkStatus::Connected;
+        }
+        // Calling interact() while a stale socket still looks Connected keeps want_interact true
+        // so the immediate foreground reconnect still claims last-device.
+        phone.interact();
+        assert!(phone.shared.lock().want_interact);
+
+        // Initial LastDevice(false) during reconnect setup (before LinkStatus::Connected) must not
+        // clear want_interact before link setup flushes Request::Interact.
+        phone.shared.lock().link = LinkStatus::Reconnecting {
+            since_ms: 1,
+            attempts: 1,
+        };
+        phone
+            .shared
+            .take_in(0, "host-a", Response::LastDevice { here: false });
+        assert!(phone.shared.lock().want_interact);
+
+        // Host confirmation clears want_interact.
+        phone
+            .shared
+            .take_in(0, "host-a", Response::LastDevice { here: true });
+        assert!(!phone.shared.lock().want_interact);
+
+        // Backgrounding clears any unconfirmed interact so a later background reconnect never
+        // steals last-device back from desktop.
+        phone.interact();
+        assert!(phone.shared.lock().want_interact);
+        phone.set_backgrounded(true);
+        assert!(!phone.shared.lock().want_interact);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

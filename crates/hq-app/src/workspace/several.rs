@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
@@ -20,6 +21,7 @@ use crate::trouble::HostTrouble;
 enum ControlOp {
     Follow(Option<String>),
     Visible(bool),
+    Interact,
 }
 
 /// Non-blocking wrapper around `FeedControl` so visibility and follow updates never stall
@@ -36,6 +38,7 @@ impl HostControl {
                 let outcome = match op {
                     ControlOp::Follow(session) => control.follow(session.as_deref()),
                     ControlOp::Visible(visible) => control.set_visible(visible),
+                    ControlOp::Interact => control.interact(),
                 };
                 if outcome.is_err() {
                     break;
@@ -53,6 +56,10 @@ impl HostControl {
 
     pub(super) fn set_visible(&self, visible: bool) -> bool {
         self.tx.try_send(ControlOp::Visible(visible)).is_ok()
+    }
+
+    pub(super) fn interact(&self) -> bool {
+        self.tx.try_send(ControlOp::Interact).is_ok()
     }
 }
 
@@ -85,6 +92,58 @@ pub(super) struct Hosts {
     /// The host the owner chose for the usage footer, kept in `app-state.json`
     /// (fix-usage-host D3).
     pub usage_choice: Option<HostId>,
+    /// Tracks each host's last-device state and throttles `Request::Interact`
+    /// (add-phone-notifications D1).
+    pub interaction: InteractionGate,
+}
+
+/// Minimum interval between repeated `Request::Interact` messages while this desktop is
+/// already the host's last device used (add-phone-notifications D1).
+pub(super) const INTERACT_THROTTLE: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(super) struct InteractionGate {
+    last_here: HashMap<HostId, bool>,
+    last_sent: HashMap<HostId, Instant>,
+}
+
+impl InteractionGate {
+    pub(super) fn set_last_device(&mut self, host: HostId, here: bool) {
+        self.last_here.insert(host, here);
+    }
+
+    pub(super) fn is_last_device(&self, host: &HostId) -> bool {
+        self.last_here.get(host).copied().unwrap_or(true)
+    }
+
+    pub(super) fn forget(&mut self, host: &HostId) {
+        self.last_here.remove(host);
+        self.last_sent.remove(host);
+    }
+
+    /// Hosts that should receive `Request::Interact` now: always sends immediately when a
+    /// host currently reports another device in use, and otherwise throttles per host.
+    pub(super) fn hosts_to_notify<'a>(
+        &mut self,
+        hosts: impl IntoIterator<Item = &'a HostId>,
+        now: Instant,
+    ) -> Vec<HostId> {
+        let mut notify = Vec::new();
+        for host in hosts {
+            let here = self.is_last_device(host);
+            let due = !here
+                || self
+                    .last_sent
+                    .get(host)
+                    .is_none_or(|sent| now.saturating_duration_since(*sent) >= INTERACT_THROTTLE);
+            if due {
+                self.last_sent.insert(host.clone(), now);
+                self.last_here.insert(host.clone(), true);
+                notify.push(host.clone());
+            }
+        }
+        notify
+    }
 }
 
 impl Hosts {
@@ -213,6 +272,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.hosts.controls.remove(host);
+        self.hosts.interaction.forget(host);
         self.hosts.usage.remove(host);
         self.hosts.homes.remove(host);
         self.hosts.away.remove(host);
@@ -514,5 +574,35 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("Laptop no longer knows"), "{lines:?}");
         assert!(lines[1].starts_with("server needs an update"), "{lines:?}");
+    }
+
+    #[test]
+    fn interaction_gate_throttles_when_active_and_fires_immediately_after_takeover() {
+        let start = Instant::now();
+        let mut gate = InteractionGate::default();
+        let hosts = [HostId::Local, remote("server")];
+        assert!(gate.is_last_device(&HostId::Local));
+
+        // First interaction notifies every connected host.
+        assert_eq!(gate.hosts_to_notify(&hosts, start), hosts);
+        // Further input within 5 s is throttled while desktop is still last device.
+        assert!(
+            gate.hosts_to_notify(&hosts, start + Duration::from_secs(2))
+                .is_empty()
+        );
+        // Once the phone takes over on `Local`, the next desktop click bypasses the
+        // throttle immediately for `Local` while keeping `server` throttled.
+        gate.set_last_device(HostId::Local, false);
+        assert!(!gate.is_last_device(&HostId::Local));
+        assert_eq!(
+            gate.hosts_to_notify(&hosts, start + Duration::from_secs(3)),
+            [HostId::Local]
+        );
+        assert!(gate.is_last_device(&HostId::Local));
+        // After the throttle window elapses, both are eligible again.
+        assert_eq!(
+            gate.hosts_to_notify(&hosts, start + Duration::from_secs(9)),
+            hosts
+        );
     }
 }

@@ -11,7 +11,8 @@ the behaviour.
   (`crates/hq-store/migrations/`).
 - `crates/hq-protocol`: client and host frames and messages, group labels, `paste.rs`
   (pasted text and typed paths, shared by the app and the phone), `image.rs` (what the host
-  takes as an image), and
+  takes as an image), `notifications.rs` (shared notification decision rules for desktop and
+  phone), and
   `sidebar.rs`: the sidebar's order, the owner's groups and folder labels, shared by
   `hq ls` and the app;
   `usage.rs`: how usage readings are shown, shared by `hq usage` and the app.
@@ -47,7 +48,9 @@ the behaviour.
   the app waits for changes with `wait_change()`, and nothing calls back into Kotlin (add-android-app).
 - `mobile/android/`: the Android app (Kotlin, Jetpack Compose, minSdk 29, application id
   `com.alfonsusenrico.headquarter`). `Core.kt` holds the core and the lifecycle (connected
-  only while on screen), `PhoneKey.kt` keeps the phone's key under the Android Keystore,
+  only while on screen, or under `AlertService.kt` when notifications are enabled and this
+  phone was used last), `AlertNotifier.kt` posts and cancels session alerts, `PhoneKey.kt` keeps
+  the phone's key under the Android Keystore,
   `ui/` holds the screens and `ui/Theme.kt` the desktop's tokens. The core's libraries and
   binding are generated (`scripts/android-core`) and not committed.
 - `crates/hq-client`: the host connection shared by the CLI and the app; it starts the
