@@ -1,0 +1,48 @@
+# The workspace built, linted and tested on Linux for every pull request (D5.2):
+# nothing on the owner's Mac builds for Linux until a release tag runs dist.
+# Formatting stays in ./scripts/check. It also runs on each push to main so
+# pull requests can restore a warm Rust cache.
+name: linux
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Linux build dependencies (dist-workspace.toml)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libx11-xcb-dev \
+            libvulkan-dev \
+            libfontconfig-dev \
+            libfreetype-dev
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain
+      # Saved from main only: pull requests restore it, and their own copies would only
+      # crowd the repository's 10 GB of caches.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy (release features)
+        run: cargo clippy --locked -p hq-app --no-default-features -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
