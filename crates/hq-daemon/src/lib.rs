@@ -6,5 +6,6 @@ mod log;
 mod modes;
 pub mod paths;
 mod session;
+mod snapshot;
 
 pub use host::{HostError, HostOptions, run};

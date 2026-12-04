@@ -1,7 +1,6 @@
 //! One hosted agent session: its PTY, catch-up buffer, attached viewers, and status.
 //! Terminal bytes live only in memory here and are never written to disk or the log.
 
-use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -18,14 +17,13 @@ use hq_signals::work::{BackgroundWork, WorkTracker};
 use portable_pty::{ChildKiller, MasterPty, PtySize};
 
 use crate::modes::Modes;
+use crate::snapshot::TerminalBuffer;
 
-/// Output kept for clients that attach later.
-pub const CATCH_UP_BYTES: usize = 1024 * 1024;
 const CATCH_UP_CHUNK: usize = 64 * 1024;
 /// The longest a redraw keeps the agent's terminal one row short (fix-reattach-redraw).
 const REDRAW_WAIT: Duration = Duration::from_millis(500);
-/// Erase the screen: how agents start the full repaint a size change asks for.
-const ERASE_SCREEN: &[u8] = b"\x1b[2J";
+/// Screen/display erases: how full-screen and inline TUIs start a repaint on resize.
+const REPAINT_MARKERS: [&[u8]; 3] = [b"\x1b[2J", b"\x1b[J", b"\x1b[0J"];
 
 /// A redraw in progress (fix-reattach-redraw): the size to restore once the agent has
 /// repainted at one row fewer. Any later size change replaces it (`generation`).
@@ -155,10 +153,9 @@ pub struct Hosted {
     continuation_checked_ms: Mutex<Option<u64>>,
 }
 
-/// The latest output for clients that attach later, and the terminal modes in effect
-/// where it starts.
+/// In-memory terminal grid and active modes for late attachers (`fix-inline-catchup-replay`).
 struct CatchUp {
-    bytes: VecDeque<u8>,
+    term: TerminalBuffer,
     modes: Modes,
 }
 
@@ -223,7 +220,7 @@ impl Hosted {
             master: Mutex::new(parts.master),
             killer: Mutex::new(parts.killer),
             buffer: Mutex::new(CatchUp {
-                bytes: VecDeque::new(),
+                term: TerminalBuffer::new(),
                 modes: Modes::new(),
             }),
             viewers: Mutex::new(Vec::new()),
@@ -482,21 +479,13 @@ impl Hosted {
         })
     }
 
-    /// Records agent output for late attachers and sends it to current viewers.
-    /// Lock order is buffer, then viewers, here and in `attach`, so a viewer sees each
-    /// byte exactly once.
+    /// Records agent output in the host's in-memory terminal state for late attachers and
+    /// forwards raw bytes to current viewers. Lock order is buffer, then viewers, here and
+    /// in `attach`, so a viewer sees each byte exactly once.
     pub fn output(&self, bytes: &[u8]) {
         let mut buffer = lock(&self.buffer);
-        let CatchUp { bytes: kept, modes } = &mut *buffer;
-        kept.extend(bytes);
-        let excess = kept.len().saturating_sub(CATCH_UP_BYTES);
-        if excess > 0 {
-            let (front, back) = kept.as_slices();
-            let from_front = excess.min(front.len());
-            modes.observe(&front[..from_front]);
-            modes.observe(&back[..excess - from_front]);
-            kept.drain(..excess);
-        }
+        buffer.modes.observe(bytes);
+        buffer.term.feed(bytes);
         for viewer in lock(&self.viewers).iter() {
             let _ = viewer
                 .tx
@@ -506,53 +495,34 @@ impl Hosted {
         self.note_repaint(bytes);
     }
 
-    /// While a redraw waits, the agent erasing its screen is its repaint at the smaller size.
+    /// While a redraw waits, the agent erasing its screen or display marks its repaint.
     fn note_repaint(&self, bytes: &[u8]) {
         let mut redraw = lock(&self.redraw);
         if redraw.restore.is_some()
             && !redraw.repainted
-            && bytes
-                .windows(ERASE_SCREEN.len())
-                .any(|window| window == ERASE_SCREEN)
+            && REPAINT_MARKERS
+                .iter()
+                .any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
         {
             redraw.repainted = true;
             self.repainted.notify_all();
         }
     }
 
-    /// Adds a viewer, which is then in use: sends the catch-up buffer (only the modes for a
-    /// full-screen agent), then has the agent redraw at the viewer's size.
+    /// Adds a viewer, which is then in use: sends a clean VT snapshot of the host's terminal
+    /// (only the modes for a full-screen agent), then has the agent redraw at the viewer's size.
     pub fn attach(self: &Arc<Self>, viewer: Viewer) {
         let (cols, rows) = (viewer.cols, viewer.rows);
         let id = viewer.id;
         {
             // Hold the buffer lock while registering so no output falls between the
-            // catch-up copy and live forwarding.
+            // catch-up snapshot and live forwarding.
             let buffer = lock(&self.buffer);
-            let preamble = buffer.modes.preamble();
-            let (front, back) = buffer.bytes.as_slices();
-            let mut now = Modes::new();
-            for part in [preamble.as_slice(), front, back] {
-                now.observe(part);
-            }
-            if now.alternate_screen() {
-                // A full-screen agent repaints for this viewer just below. Its old frames are
-                // drawn for other sizes and over a slow link only hold that repaint up
-                // (fix-phone-scroll-link D6), so the viewer gets the modes in effect now.
+            let snapshot = buffer.term.snapshot(&buffer.modes);
+            for chunk in snapshot.chunks(CATCH_UP_CHUNK) {
                 let _ = viewer
                     .tx
-                    .send(Outgoing::Frame(Frame::Output(now.preamble())));
-            } else {
-                if !preamble.is_empty() {
-                    let _ = viewer.tx.send(Outgoing::Frame(Frame::Output(preamble)));
-                }
-                for part in [front, back] {
-                    for chunk in part.chunks(CATCH_UP_CHUNK) {
-                        let _ = viewer
-                            .tx
-                            .send(Outgoing::Frame(Frame::Output(chunk.to_vec())));
-                    }
-                }
+                    .send(Outgoing::Frame(Frame::Output(chunk.to_vec())));
             }
             let viewers = &mut *lock(&self.viewers);
             viewers.push(viewer);
@@ -616,10 +586,13 @@ impl Hosted {
 
     /// Sizes the agent's terminal now, replacing any redraw in progress.
     fn set_size(&self, cols: u16, rows: u16) {
-        let mut redraw = lock(&self.redraw);
-        redraw.generation += 1;
-        redraw.restore = None;
-        let _ = lock(&self.master).resize(size(cols, rows));
+        {
+            let mut redraw = lock(&self.redraw);
+            redraw.generation += 1;
+            redraw.restore = None;
+            let _ = lock(&self.master).resize(size(cols, rows));
+        }
+        lock(&self.buffer).term.resize(cols, rows);
     }
 
     /// Makes the agent repaint at `cols` x `rows`, even when that is the size it has: one row
@@ -627,37 +600,46 @@ impl Hosted {
     /// after `REDRAW_WAIT`. Both steps at once can reach a busy agent as no change at all,
     /// and it then never repaints (fix-reattach-redraw).
     fn redraw_at(self: &Arc<Self>, cols: u16, rows: u16) {
+        let short_rows = rows.saturating_sub(1).max(1);
         let generation = {
             let mut redraw = lock(&self.redraw);
             redraw.generation += 1;
             redraw.restore = Some((cols, rows));
             redraw.repainted = false;
-            let _ = lock(&self.master).resize(size(cols, rows.saturating_sub(1).max(1)));
+            let _ = lock(&self.master).resize(size(cols, short_rows));
             redraw.generation
         };
+        lock(&self.buffer).term.resize(cols, short_rows);
         let hosted = Arc::clone(self);
         std::thread::spawn(move || hosted.finish_redraw(generation));
     }
 
     fn finish_redraw(&self, generation: u64) {
         let deadline = Instant::now() + REDRAW_WAIT;
-        let mut redraw = lock(&self.redraw);
-        while redraw.generation == generation && !redraw.repainted {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
+        let restored = {
+            let mut redraw = lock(&self.redraw);
+            while redraw.generation == generation && !redraw.repainted {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                redraw = self
+                    .repainted
+                    .wait_timeout(redraw, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
             }
-            redraw = self
-                .repainted
-                .wait_timeout(redraw, left)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
-        }
-        if redraw.generation != generation {
-            return;
-        }
-        if let Some((cols, rows)) = redraw.restore.take() {
-            let _ = lock(&self.master).resize(size(cols, rows));
+            if redraw.generation != generation {
+                return;
+            }
+            let restored = redraw.restore.take();
+            if let Some((cols, rows)) = restored {
+                let _ = lock(&self.master).resize(size(cols, rows));
+            }
+            restored
+        };
+        if let Some((cols, rows)) = restored {
+            lock(&self.buffer).term.resize(cols, rows);
         }
     }
 
