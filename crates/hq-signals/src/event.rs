@@ -16,21 +16,36 @@ pub enum Agent {
 impl Agent {
     pub const ALL: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Agy];
 
-    pub fn id(self) -> &'static str {
-        match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-            Agent::Agy => "agy",
-        }
+    /// Authoritative descriptor for this provider from the central registry.
+    pub const fn spec(self) -> &'static crate::provider::ProviderSpec {
+        crate::provider::spec_for(self)
+    }
+
+    pub const fn capabilities(self) -> crate::provider::ProviderCapabilities {
+        self.spec().capabilities
+    }
+
+    pub const fn id(self) -> &'static str {
+        self.spec().id
+    }
+
+    /// Full UI display name (e.g. `"Claude Code"`, `"Antigravity CLI"`).
+    pub const fn display_name(self) -> &'static str {
+        self.spec().display_name
+    }
+
+    /// Short human name for notifications and compact labels (e.g. `"Claude"`, `"Antigravity"`).
+    pub const fn short_name(self) -> &'static str {
+        self.spec().short_name
     }
 
     /// Executable name looked up on `PATH`.
-    pub fn binary(self) -> &'static str {
-        self.id()
+    pub const fn binary(self) -> &'static str {
+        self.spec().binary
     }
 
     pub fn from_id(id: &str) -> Option<Agent> {
-        Agent::ALL.into_iter().find(|agent| agent.id() == id)
+        crate::provider::by_id(id).map(|spec| spec.agent)
     }
 }
 
