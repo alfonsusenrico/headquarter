@@ -159,3 +159,8 @@ Rejected alternatives:
 3. **App Lock while backgrounded**: Notifications continue arriving with redacted lock-screen text (`VISIBILITY_PRIVATE` + generic `"A session needs your attention"` public view) when App Lock is on.
 4. **Desktop notifications while phone is last device**: Desktop keeps its existing focus-only suppression unchanged.
 5. **`agy` `review` notifications**: Both desktop and phone suppress `"replied"` notifications while a session shows `Beside::Review`, matching `openspec/specs/agent-status/spec.md:172`.
+
+## Real-device OEM battery finding (TECNO CN7c, Android 16 / HiOS, 2026-12-04)
+
+- Live mobile-data verification (`research/evidence/phone-notifications/2026-12-04-tecno-cn7c.md`) confirmed sub-second `NeedsYou` (844 ms), `Clear` (131 ms), `agy` review suppression, 10 s settled `replied` (10.3 s), desktop `StandDown` (125 ms), tap-to-open intent routing, and zero leaked titles.
+- On TECNO HiOS 16, AOSP **App info → Battery → Allow background usage → Unrestricted** updates `deviceidle` only; Transsion's separate `Usf_Hiber` freezer still freezes background apps after 4–5 s and destroys sockets via `Netd` unless the app is also set to Unrestricted in HiOS's **Battery & Power Saving → Power Consumption Ranking (Last 24H) → Headquarter → Power Consumption Behavior Control** (`Usf_Hiber/userImpl` `mode=1`, which is `exported=false` so Headquarter links directly to App info). The owner's official `com.alfonsusenrico.headquarter` (`uid=10196`) already carries `mode=1`; locked-screen verification runs on the signed APK upon release.

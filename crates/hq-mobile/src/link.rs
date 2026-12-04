@@ -485,6 +485,14 @@ async fn serve_connection(
         recv: Some(recv),
         pending: VecDeque::new(),
     };
+    // Claim last-device before subscribing when foregrounded so Subscribe's initial LastDevice
+    // already reports here = true instead of pulsing a spurious StandDown.
+    if !shared.is_backgrounded()
+        && shared.wants_interact()
+        && let Err(error) = session.write(&Frame::request(&Request::Interact {})).await
+    {
+        return lost(false, format!("interact: {error}"));
+    }
     // Subscribe before listing, as the desktop does: a change between the two is then
     // not missed.
     for request in [
@@ -511,11 +519,6 @@ async fn serve_connection(
             .is_none()
     {
         return lost(false, "no answer setting background visibility");
-    }
-    if shared.take_want_interact()
-        && let Err(error) = session.write(&Frame::request(&Request::Interact {})).await
-    {
-        return lost(false, format!("interact: {error}"));
     }
     shared.connected(link_id, connection.clone());
     let connected_at = std::time::Instant::now();

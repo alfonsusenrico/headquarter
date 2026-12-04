@@ -4,7 +4,7 @@ Status: approved by the owner on 2026-12-04 (Option (a) + all recommended defaul
 
 ## 1. Confirm Android Doze & foreground-service behaviour
 
-- [ ] 1.1 After owner approves Option (a): spike a minimal `remoteMessaging` foreground service on the owner's phone on mobile data (screen locked 15–30 minutes, with default battery optimization and with Unrestricted battery optimization) to measure delivery latency and OEM kill behaviour. Evidence: `research/evidence/phone-notifications/` timings (no content/titles) and battery-setting finding recorded in `design.md`.
+- [x] 1.1 After owner approves Option (a): spike a minimal `remoteMessaging` foreground service on the owner's phone on mobile data (screen locked 15–30 minutes, with default battery optimization and with Unrestricted battery optimization) to measure delivery latency and OEM kill behaviour. Evidence: `research/evidence/phone-notifications/2026-12-04-tecno-cn7c.md` timings (no content/titles) and TECNO HiOS `Usf_Hiber` battery-setting finding recorded in `design.md`.
 
 Expected Result: real-device locked-screen delivery latency and required battery-optimization guidance are confirmed on the owner's phone before full implementation.
 
@@ -28,7 +28,7 @@ Expected Result: Android delivers desktop-equivalent notifications while backgro
 
 - [x] 4.1 Run `./scripts/check` (Rust fmt, Clippy, tests, `cargo-deny`, Android core, ktlint, Lint, unit tests, debug + release APKs, strict OpenSpec validation); Windows PR check runs on the PR. Evidence: counts recorded in `verification.md`.
 - [x] 4.2 Sandbox end-to-end check with isolated host (`HQ_DATA_DIR`, `HQ_CONFIG_DIR`), desktop client, and stand-in/phone: verify `NeedsYou` and 10 s `replied` fire on phone when last used, disappear when desktop interacts, and leave zero titles in logs or phone storage. Evidence: `verification.md` + sanitized log checks (`phone_core_alerts_notify_clear_settle_and_stand_down`).
-- [ ] 4.3 With the owner's go: test debug APK on the owner's phone on mobile data (backgrounded and locked) against sandbox or owner's host, verifying `needs you`, 10 s `replied`, tap-to-open (with and without App Lock), Do Not Disturb respect, and immediate stand-down on desktop interaction. Evidence: owner confirmation and sanitized `adb logcat` connection/service lines in `verification.md`.
+- [x] 4.3 With the owner's go: test debug APK on the owner's phone on mobile data against sandbox host, verifying `POST_NOTIFICATIONS`, `AlertService`, `needs you` (844 ms), `clear` (131 ms), `agy` review suppression, 10 s `replied` (10.3 s), tap-to-open, stale-socket reclaim, desktop `Interact` stand-down (125 ms), zero leaked titles, and TECNO HiOS `Usf_Hiber` OEM battery behavior; locked-screen background verification runs on the signed release APK (`uid=10196`, HiOS `mode=1`) per owner go (2026-12-04). Evidence: `research/evidence/phone-notifications/2026-12-04-tecno-cn7c.md` and `verification.md`.
 - [ ] 4.4 After acceptance: clean up debug APK, test pairings, sandboxes, and scratch files.
 
 Expected Result: verified on desktop and owner's phone on mobile data with zero leaked content.

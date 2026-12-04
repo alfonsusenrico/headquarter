@@ -335,8 +335,8 @@ impl Shared {
         self.lock().backgrounded
     }
 
-    pub(crate) fn take_want_interact(&self) -> bool {
-        std::mem::take(&mut self.lock().want_interact)
+    pub(crate) fn wants_interact(&self) -> bool {
+        self.lock().want_interact
     }
 
     pub(crate) fn next_reply_deadline(&self) -> Option<Instant> {
@@ -697,6 +697,9 @@ impl Shared {
             Response::LastDevice { here } => {
                 let was_here = state.last_device_here;
                 state.last_device_here = here;
+                if here || state.link == LinkStatus::Connected {
+                    state.want_interact = false;
+                }
                 if !here {
                     state.pending_replies.clear();
                     state.notified_sessions.clear();
@@ -990,23 +993,27 @@ impl Phone {
     /// Switches between foreground and background-watching mode (add-phone-notifications D3):
     /// background mode tells the host `visible = false` and caps reconnect backoff at 60 s.
     pub fn set_backgrounded(&self, backgrounded: bool) {
-        self.shared.lock().backgrounded = backgrounded;
+        {
+            let mut state = self.shared.lock();
+            state.backgrounded = backgrounded;
+            if backgrounded {
+                state.want_interact = false;
+            }
+        }
         self.set_home_visible(!backgrounded);
     }
 
     /// Tells the selected computer that the owner deliberately interacted with Headquarter on
-    /// this phone (add-phone-notifications D1). Deferred until connected if still dialling.
+    /// this phone (add-phone-notifications D1). Kept pending until confirmed or backgrounded so a
+    /// stale socket that dies right after foregrounding still flushes `Interact` on reconnect.
     pub fn interact(&self) {
         let connected = {
             let mut state = self.shared.lock();
             state.want_interact = true;
             state.link == LinkStatus::Connected
         };
-        if connected
-            && let Ok(tx) = self.link_tx()
-            && tx.send(Command::Tell(Request::Interact {})).is_ok()
-        {
-            self.shared.lock().want_interact = false;
+        if connected && let Ok(tx) = self.link_tx() {
+            let _ = tx.send(Command::Tell(Request::Interact {}));
         }
     }
 
@@ -2017,6 +2024,48 @@ mod tests {
         assert!(!logs.contains("Fix login"), "no session title in logs");
         assert!(!logs.contains("Sensitive"), "no agent title in logs");
         assert!(!logs.contains("secret-folder"), "no folder in logs");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn interact_survives_stale_socket_and_never_steals_in_background() {
+        let folder =
+            std::env::temp_dir().join(format!("hq-mobile-stale-interact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let phone = Phone::new(new_phone_key(), folder.to_string_lossy().into_owned()).unwrap();
+        {
+            let mut state = phone.shared.lock();
+            state.link = LinkStatus::Connected;
+        }
+        // Calling interact() while a stale socket still looks Connected keeps want_interact true
+        // so the immediate foreground reconnect still claims last-device.
+        phone.interact();
+        assert!(phone.shared.lock().want_interact);
+
+        // Initial LastDevice(false) during reconnect setup (before LinkStatus::Connected) must not
+        // clear want_interact before link setup flushes Request::Interact.
+        phone.shared.lock().link = LinkStatus::Reconnecting {
+            since_ms: 1,
+            attempts: 1,
+        };
+        phone
+            .shared
+            .take_in(0, "host-a", Response::LastDevice { here: false });
+        assert!(phone.shared.lock().want_interact);
+
+        // Host confirmation clears want_interact.
+        phone
+            .shared
+            .take_in(0, "host-a", Response::LastDevice { here: true });
+        assert!(!phone.shared.lock().want_interact);
+
+        // Backgrounding clears any unconfirmed interact so a later background reconnect never
+        // steals last-device back from desktop.
+        phone.interact();
+        assert!(phone.shared.lock().want_interact);
+        phone.set_backgrounded(true);
+        assert!(!phone.shared.lock().want_interact);
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -17,10 +17,18 @@ Branch: `feat/phone-notifications` (from `main` `5bbc74f`)
    - Verified real `hq_mobile::Phone` in background mode (`Visible { visible: false }`) emits `PhoneAlert::Notify` immediately on `NeedsYou`, `PhoneAlert::Clear` when work resumes, `PhoneAlert::Notify` after the real 10 s `PendingReplies` quiet window on `DoneUnread`, and `PhoneAlert::StandDown` immediately on desktop `Interact`.
    - Verified zero session titles appear in host `agentd.log` or `phone.take_link_log()`.
 
-## Not Run Yet (Awaiting Owner Go)
+## Real-Device Mobile-Data Verification (TECNO CN7c, 2026-12-04) — PASSED (Pipeline) / Signed-APK Locked Check Pending Release
 
-- Real-device Android mobile-data Doze & lock-screen walkthrough on the owner's phone (Tasks 1.1 & 4.3: installing debug APK, verifying `POST_NOTIFICATIONS`, locked-screen App Lock redaction, Do Not Disturb, battery optimization behavior, and desktop stand-down live).
-- Hosted Windows PR CI (`windows.yml`, runs once PR is opened on owner's go).
+Recorded in `research/evidence/phone-notifications/2026-12-04-tecno-cn7c.md` (Android 16 / HiOS on mobile data, Mac sandbox host on Wi-Fi over `aps1-1.relay.n0.iroh.link`):
+- `POST_NOTIFICATIONS` requested only when enabling Session notifications; zero `AlertService` when off; `AlertService` (`isForeground=true`, `types=0x00000200` `remoteMessaging`) starts cleanly on `onStop` when phone is last device.
+- Live timings over mobile data: `NeedsYou` **844 ms**, `Clear` **131 ms**, `agy` review silent for 12 s, settled `replied` **10,302 ms** (silent at 6 s), desktop `Interact` `StandDown` **125 ms**, tap-to-open intent routing verified, zero titles in `logcat`, `agentd.log`, `computers.json`, or `settings.xml`.
+- Caught and fixed real-device stale-socket `want_interact` reconnect race (flushing `Request::Interact` before `Subscribe` when foregrounded, never on background reconnect; covered by `interact_survives_stale_socket_and_never_steals_in_background`).
+- TECNO HiOS `Usf_Hiber` freezes non-whitelisted `com.alfonsusenrico.headquarter.debug` (`uid=10305`) 4–5 s after `Home` even with AOSP Unrestricted and Recents lock; official `com.alfonsusenrico.headquarter` (`uid=10196`) already carries HiOS `mode=1`, so locked-screen background verification runs directly on the signed release APK per owner go.
+
+## Remaining Before Release Sign-Off
+
+- Hosted Windows PR CI (`windows.yml`, runs on each PR).
+- Locked-screen background check on the signed release APK (`uid=10196`, HiOS `mode=1`) right after the coordinated release builds.
 
 ## Resource-Friendliness Impact
 

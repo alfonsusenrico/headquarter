@@ -38,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.alfonsusenrico.headquarter.AlertNotifier
 import com.alfonsusenrico.headquarter.BuildConfig
 import com.alfonsusenrico.headquarter.Core
@@ -368,12 +368,9 @@ private fun openNotificationSettings(context: Context) {
 }
 
 private fun openBatterySettings(context: Context) {
-    val intent = Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-    try {
-        context.startActivity(intent)
-    } catch (_: ActivityNotFoundException) {
-        openAppDetails(context)
-    }
+    // App info jumps straight to Headquarter's Battery / Unrestricted setting on Android 12–16
+    // and OEM skins instead of making the owner search a full device-wide list.
+    openAppDetails(context)
 }
 
 private fun openAppDetails(context: Context) {
