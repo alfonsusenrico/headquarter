@@ -29,9 +29,11 @@ use hq_signals::details::SessionDetails;
 use hq_signals::event::Agent;
 use hq_signals::status::Status;
 
+use crate::agent_updates;
 use crate::app_state::SidebarState;
 use crate::marks::{self, Marks};
 use crate::menus;
+use crate::modal::agent_update::{AgentUpdateEvent, AgentUpdateModal};
 use crate::modal::new_session::{HostFolders, NewEvent, NewSession, Provider};
 use crate::modal::open_sessions::{OpenEvent, OpenSessions};
 use crate::modal::shortcuts::{ShortcutsEvent, ShortcutsWindow};
@@ -148,6 +150,11 @@ enum Modal {
     /// The theme creator's side panel; it draws its own full-window layer.
     Creator {
         view: Entity<ThemeCreator>,
+        _events: Subscription,
+    },
+    /// Local coding-agent CLI updater modal (`add-agent-updater`).
+    AgentUpdate {
+        view: Entity<AgentUpdateModal>,
         _events: Subscription,
     },
 }
@@ -312,6 +319,8 @@ pub struct Workspace {
     check_updates: bool,
     /// New releases and the update in progress (add-in-app-update).
     updates: update::Updates,
+    /// Detected local agent CLI install methods and daily upstream version checks.
+    agent_updates: agent_updates::AgentUpdateSnapshot,
     /// Whether the window is currently visible; timers and animations pause while hidden.
     window_visible: bool,
     reload: Option<Task<()>>,
@@ -456,6 +465,7 @@ impl Workspace {
             notifications: hq_config::Notifications::default(),
             check_updates: true,
             updates: update::Updates::new(),
+            agent_updates: agent_updates::AgentUpdateSnapshot::default(),
             watcher,
             window_visible: true,
             reload: None,
@@ -492,6 +502,9 @@ impl Workspace {
         });
         workspace.listen_for_notification_clicks(window, cx);
         workspace.follow_every_host(window, cx);
+        if crate::hosts::has_local_host() {
+            workspace.refresh_agent_updates(false, cx);
+        }
         // Outside an app bundle macOS shows none of the app's notifications (D5).
         if cfg!(target_os = "macos") && cx.app_path().is_err() {
             workspace.bundle_note =
@@ -815,6 +828,10 @@ impl Workspace {
             Some(Modal::Shortcuts { view: window, .. }) => {
                 window.update(cx, |window, cx| window.set_chrome(chrome, cx));
             }
+            Some(Modal::AgentUpdate { view: window, .. }) => {
+                let palette = self.theme.palette.clone();
+                window.update(cx, |window, cx| window.set_theme(chrome, palette, cx));
+            }
             Some(Modal::Creator { .. }) | None => {}
         }
         cx.notify();
@@ -881,7 +898,13 @@ impl Workspace {
             Some(Modal::New { view: window, .. }) => {
                 window.update(cx, |window, cx| window.set_marks(shared, cx));
             }
-            Some(Modal::Theme { .. } | Modal::Shortcuts { .. } | Modal::Creator { .. }) | None => {}
+            Some(
+                Modal::Theme { .. }
+                | Modal::Shortcuts { .. }
+                | Modal::Creator { .. }
+                | Modal::AgentUpdate { .. },
+            )
+            | None => {}
         }
         self.marks = marks;
         cx.notify();
@@ -1906,7 +1929,7 @@ impl Workspace {
                 self.theme_preview = None;
                 self.apply_settings(window, cx);
             }
-            Some(Modal::Open { .. } | Modal::New { .. }) | None => {}
+            Some(Modal::Open { .. } | Modal::New { .. } | Modal::AgentUpdate { .. }) | None => {}
         }
         let chrome = self.theme.chrome;
         let keys = cx.new(|cx| ShortcutsWindow::new(chrome, window, cx));
@@ -1919,6 +1942,83 @@ impl Workspace {
         );
         self.modal = Some(Modal::Shortcuts {
             view: keys,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Refreshes local agent CLI update plans in the background (`add-agent-updater`).
+    fn refresh_agent_updates(&mut self, force: bool, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { agent_updates::discover_plans(force) });
+        cx.spawn(async move |this, cx| {
+            let snapshot = task.await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.agent_updates = snapshot;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the Agent CLI updater modal for `agent` (`add-agent-updater`).
+    fn open_agent_updater(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage_open = None;
+        self.usage_all = false;
+        let local_host = self
+            .usage_host()
+            .is_none_or(|host| host == crate::hosts::HostId::Local)
+            && crate::hosts::has_local_host();
+        let (live_sessions, working_sessions) =
+            agent_updates::active_session_counts(&self.sessions, agent);
+        let plan = self.agent_updates.plan(agent).cloned().unwrap_or_else(|| {
+            hq_discovery::update::UpdatePlan {
+                agent_id: agent.id().to_owned(),
+                agent_name: agent.to_string(),
+                installed_version: None,
+                latest_version: None,
+                update_available: false,
+                binary_path: None,
+                resolved_path: None,
+                method: hq_discovery::update::InstallMethod::PinnedOrCustom,
+                command: Vec::new(),
+                display_command: String::new(),
+                needs_sudo: false,
+                can_run: false,
+                warnings: vec![
+                    "Checking local installation details… Re-open in a moment if discovery is still running."
+                        .to_owned(),
+                ],
+            }
+        });
+        let chrome = self.theme.chrome;
+        let palette = self.theme.palette.clone();
+        let marks = self.marks.clone();
+        let modal = cx.new(|cx| {
+            AgentUpdateModal::new(
+                agent,
+                plan,
+                local_host,
+                live_sessions,
+                working_sessions,
+                marks,
+                chrome,
+                palette,
+                window,
+                cx,
+            )
+        });
+        let events = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &AgentUpdateEvent, window, cx| match event {
+                AgentUpdateEvent::Close => this.close_modal(window, cx),
+                AgentUpdateEvent::Updated => this.refresh_agent_updates(true, cx),
+            },
+        );
+        self.modal = Some(Modal::AgentUpdate {
+            view: modal,
             _events: events,
         });
         cx.notify();
@@ -3052,9 +3152,14 @@ impl Workspace {
                 usage.problem.as_deref().unwrap_or("usage not available")
             ),
         };
+        let has_update = self
+            .usage_host()
+            .is_none_or(|host| host == crate::hosts::HostId::Local)
+            && self.agent_updates.has_update(agent);
         let mark_size = if rings.inner.is_some() { 11. } else { 16. };
         let mut ring = div()
             .id(SharedString::from(format!("usage-{agent}")))
+            .relative()
             .rounded(px(8.))
             .cursor_pointer()
             .child(glyph::usage_ring(
@@ -3067,6 +3172,17 @@ impl Workspace {
                     .has(agent)
                     .then(|| self.marks.element(agent, mark_size, chrome.muted)),
             ))
+            .when(has_update, |ring| {
+                ring.child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .right(px(2.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(hsla(chrome.accent)),
+                )
+            })
             .tooltip(move |window, cx| Tooltip::new(description.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_usage(agent, cx)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -3139,7 +3255,7 @@ impl Workspace {
             if index > 0 {
                 panel = panel.child(div().h(px(1.)).bg(hsla(chrome.sidebar_line)));
             }
-            panel = panel.child(self.usage_details(usage));
+            panel = panel.child(self.usage_details(usage, cx));
         }
         Some(
             panel.child(
@@ -3203,10 +3319,20 @@ impl Workspace {
     }
 
     /// One agent's part of the usage details.
-    fn usage_details(&self, usage: &AgentUsage) -> gpui::Div {
+    fn usage_details(&self, usage: &AgentUsage, cx: &mut Context<Self>) -> gpui::Div {
         let chrome = self.theme.chrome;
         let now = hq_signals::now_ms() / 1000;
         let local_now = jiff::Zoned::now();
+        let agent = usage.agent;
+        let plan = self.agent_updates.plan(agent);
+        let update_label = match plan.filter(|plan| plan.update_available) {
+            Some(plan) => match plan.latest_version.as_deref() {
+                Some(ver) => format!("Update to {ver}…"),
+                None => "Update available…".to_owned(),
+            },
+            None => "Update CLI…".to_owned(),
+        };
+        let highlight_update = plan.is_some_and(|plan| plan.update_available);
         let mut part = div().flex().flex_col().gap(px(8.)).child(
             div()
                 .flex()
@@ -3328,7 +3454,19 @@ impl Workspace {
                     .child(format!("Not available: {problem}")),
             );
         }
-        part
+        let mut update_button =
+            Button::new(SharedString::from(format!("usage-update-{}", agent.id())))
+                .xsmall()
+                .label(update_label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_agent_updater(agent, window, cx);
+                }));
+        update_button = if highlight_update {
+            update_button.primary()
+        } else {
+            update_button.ghost()
+        };
+        part.child(div().flex().justify_end().child(update_button))
     }
 
     /// The sidebar's top control: a command field that opens "Add sessions", where
@@ -3741,6 +3879,7 @@ impl Render for Workspace {
                 Modal::New { view: new, .. } => new.clone().into_any_element(),
                 Modal::Theme { view: switcher, .. } => switcher.clone().into_any_element(),
                 Modal::Shortcuts { view: keys, .. } => keys.clone().into_any_element(),
+                Modal::AgentUpdate { view: updater, .. } => updater.clone().into_any_element(),
                 // The creator keeps the app in view: no dimming, its own layer.
                 Modal::Creator { .. } => return None,
             };

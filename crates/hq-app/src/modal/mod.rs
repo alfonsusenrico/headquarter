@@ -1,6 +1,7 @@
 //! The two session windows, Open sessions (⌘O) and New session (⌘N), in one frame
 //! (`openspec/changes/redesign-session-modal/design.md`, D1 and D2).
 
+pub mod agent_update;
 pub mod folder_sessions;
 pub mod folders;
 pub mod new_session;
