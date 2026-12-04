@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "updated": "2026-12-04",
+  "watch_keywords": [
+    "osc 7501",
+    "7501",
+    "hook",
+    "statusline",
+    "status",
+    "session",
+    "resume",
+    "usage",
+    "quota",
+    "fullscreen",
+    "no_flicker",
+    "rollout",
+    "subagent",
+    "breaking",
+    "deprecated"
+  ],
+  "providers": {
+    "claude": {
+      "name": "Claude Code",
+      "binary": "claude",
+      "npm_package": "@anthropic-ai/claude-code",
+      "github_repo": "anthropics/claude-code",
+      "observed_version": "2.1.317",
+      "required_help_flags": [
+        "--settings",
+        "--setting-sources",
+        "--session-id",
+        "--resume"
+      ],
+      "osc7501_states": [
+        "working",
+        "idle",
+        "blocked",
+        "done"
+      ],
+      "hooks": [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PermissionRequest",
+        "Notification",
+        "Stop",
+        "SubagentStart",
+        "SubagentStop"
+      ],
+      "usage_source": "hidden /usage screen + status line + auth status",
+      "history_source": "~/.claude/projects/<encoded-cwd>/<session-id>.jsonl"
+    },
+    "codex": {
+      "name": "Codex CLI",
+      "binary": "codex",
+      "npm_package": "@openai/codex",
+      "github_repo": "openai/codex",
+      "observed_version": "0.166.0",
+      "required_help_flags": [
+        "-c",
+        "resume"
+      ],
+      "osc7501_states": [
+        "working",
+        "idle",
+        "blocked"
+      ],
+      "hooks": [],
+      "usage_source": "codex app-server account/read + rateLimits",
+      "history_source": "~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl"
+    },
+    "agy": {
+      "name": "Antigravity CLI",
+      "binary": "agy",
+      "npm_package": null,
+      "github_repo": null,
+      "observed_version": "1.5.0",
+      "required_help_flags": [
+        "--resume"
+      ],
+      "osc7501_states": [
+        "working",
+        "idle",
+        "blocked",
+        "done"
+      ],
+      "hooks": [],
+      "usage_source": "agy /usage command",
+      "history_source": "~/.gemini/antigravity-cli/conversations/*.db"
+    }
+  }
+}
