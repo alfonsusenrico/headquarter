@@ -390,6 +390,20 @@ struct AgentProcess {
 
 /// Kills a process the host started that ignored being hung up. Only ever called with
 /// the pid of an agent the host runs itself.
+pub fn hangup(pid: u32) -> bool {
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    system
+        .process(pid)
+        .and_then(|process| process.kill_with(sysinfo::Signal::Hangup))
+        .unwrap_or(false)
+}
+
 pub fn force_kill(pid: u32) -> bool {
     let pid = sysinfo::Pid::from_u32(pid);
     let mut system = System::new();
