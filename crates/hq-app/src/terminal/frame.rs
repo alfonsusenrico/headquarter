@@ -273,6 +273,27 @@ pub fn background_runs(frame: &Frame) -> Vec<BackgroundRun> {
     runs
 }
 
+/// Extracts only the visible cursor position in O(1), avoiding a full frame build and
+/// contrast sweep when the platform asks for the IME candidate rectangle.
+pub fn cursor(model: &TerminalModel) -> Option<Cursor> {
+    let term = model.term();
+    let size = model.size();
+    let content = term.renderable_content();
+    let cursor = content.cursor;
+    let visible = cursor.shape != CursorShape::Hidden
+        && content.mode.contains(TermMode::SHOW_CURSOR)
+        && content.display_offset == 0;
+    if !visible {
+        return None;
+    }
+    let row = usize::try_from(cursor.point.line.0).ok()?;
+    (row < size.rows && cursor.point.column.0 < size.columns).then_some(Cursor {
+        row,
+        column: cursor.point.column.0,
+        shape: cursor.shape,
+    })
+}
+
 /// Text runs for one row: equal styles merge, wide characters stand alone, spacers and
 /// trailing blanks are skipped.
 pub fn text_runs(row: usize, cells: &[StyledCell]) -> Vec<TextRun> {
@@ -288,18 +309,19 @@ pub fn text_runs(row: usize, cells: &[StyledCell]) -> Vec<TextRun> {
         if cell.spacer {
             continue;
         }
-        let mut text = String::new();
-        text.push(cell.ch);
-        text.extend(&cell.zerowidth);
         let joins = !cell.wide
             && runs.last().is_some_and(|run| {
                 !run.wide && run.style == cell.style && run.column + run.cells == column
             });
         if joins {
             let run = runs.last_mut().expect("checked above");
-            run.text.push_str(&text);
+            run.text.push(cell.ch);
+            run.text.extend(&cell.zerowidth);
             run.cells += 1;
         } else {
+            let mut text = String::with_capacity(if cell.wide { 4 } else { 16 });
+            text.push(cell.ch);
+            text.extend(&cell.zerowidth);
             runs.push(TextRun {
                 row,
                 column,
@@ -543,5 +565,21 @@ mod tests {
             frame.rows[0][8].style.color.rgb, themed.foreground,
             "outside it, unchanged"
         );
+    }
+
+    #[test]
+    fn cursor_only_matches_full_build() {
+        let mut model = TerminalModel::new(
+            GridSize {
+                columns: 20,
+                rows: 4,
+            },
+            Theme::light().palette,
+        );
+        model.feed(b"hello\r\nworld");
+        assert_eq!(cursor(&model), build(&model, None, 1.0).cursor);
+        model.feed(b"\x1b[?25l");
+        assert_eq!(cursor(&model), None);
+        assert_eq!(cursor(&model), build(&model, None, 1.0).cursor);
     }
 }

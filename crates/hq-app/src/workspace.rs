@@ -68,8 +68,11 @@ use groups::{DraggedSession, GroupRename};
 
 /// How far a group's rows sit in from its header, where the group's colour line runs.
 const GROUP_LINE_INDENT: f32 = 12.0;
-/// Ages ("3m") are redrawn this often.
-const CLOCK: Duration = Duration::from_secs(30);
+/// Minimum and maximum sleep for the sidebar relative-age clock.
+const CLOCK_MIN: Duration = Duration::from_secs(1);
+const CLOCK_MAX: Duration = Duration::from_secs(3_600);
+/// Cap for the clock while usage details (which show minute-level update ages) are open.
+const CLOCK_USAGE_MAX: Duration = Duration::from_secs(60);
 const ROW_HEIGHT: f32 = 40.0;
 /// The gap between the parts of a row or group header.
 const ROW_GAP: f32 = 8.0;
@@ -307,8 +310,11 @@ pub struct Workspace {
     check_updates: bool,
     /// New releases and the update in progress (add-in-app-update).
     updates: update::Updates,
-    _reload: Task<()>,
-    _clock: Task<()>,
+    /// Whether the window is currently visible; timers and animations pause while hidden.
+    window_visible: bool,
+    reload: Option<Task<()>>,
+    clock: Option<Task<()>>,
+    clock_deadline: Option<Instant>,
     /// The agent whose usage details are open.
     usage_open: Option<Agent>,
     /// The Remote Control window, while open (add-remote-gateway D12).
@@ -357,38 +363,20 @@ impl Workspace {
             cx.notify();
         })
         .detach();
-        // The host scans for outside sessions less often while nobody can see them.
-        cx.observe_window_visibility(window, |this, visibility, _, _| {
+        // The host scans for outside sessions less often while nobody can see them, and
+        // the window pauses its own periodic timers and sidebar motion while hidden.
+        cx.observe_window_visibility(window, |this, visibility, window, cx| {
+            let visible = visibility.is_visible();
             for control in this.hosts.controls.values() {
-                control.set_visible(visibility.is_visible());
+                control.set_visible(visible);
             }
+            this.set_window_visible(visible, window, cx);
         })
         .detach();
         cx.observe_window_bounds(window, |this, window, cx| {
             this.schedule_window_save(window, cx);
         })
         .detach();
-        let reload = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(settings::RELOAD_INTERVAL)
-                    .await;
-                let reloaded = this.update_in(cx, |workspace, window, cx| {
-                    workspace.reload_settings(window, cx);
-                });
-                if reloaded.is_err() {
-                    break;
-                }
-            }
-        });
-        let clock = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(CLOCK).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        });
         let workspace_entity = cx.entity();
         let sidebar_view = cx.new(|cx| sidebar_view::SidebarView::new(&workspace_entity, cx));
         let mut workspace = Workspace {
@@ -466,8 +454,10 @@ impl Workspace {
             check_updates: true,
             updates: update::Updates::new(),
             watcher,
-            _reload: reload,
-            _clock: clock,
+            window_visible: true,
+            reload: None,
+            clock: None,
+            clock_deadline: None,
             usage_open: None,
             remote_window: None,
             host_menu_open: false,
@@ -505,6 +495,8 @@ impl Workspace {
                 Some("Notifications show only in the installed Headquarter.app.".to_owned());
         }
         workspace.apply_settings(window, cx);
+        workspace.start_reload_timer(window, cx);
+        workspace.schedule_clock(cx);
         window.focus(&workspace.sidebar_focus, cx);
         // Without a host here, the first launch starts at Connect to a Host
         // (add-windows-client D2).
@@ -652,19 +644,98 @@ impl Workspace {
 
     // ---- settings ----------------------------------------------------------------
 
+    /// Pauses periodic UI timers and sidebar motion while the window is hidden, and
+    /// catches up immediately when it becomes visible again.
+    fn set_window_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_visible == visible {
+            return;
+        }
+        self.window_visible = visible;
+        if visible {
+            self.reload_settings(window, cx);
+            self.start_reload_timer(window, cx);
+            self.schedule_clock(cx);
+            cx.notify();
+        } else {
+            self.motion = None;
+            self.reload = None;
+            self.clock = None;
+            self.clock_deadline = None;
+        }
+    }
+
+    fn start_reload_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.window_visible || self.reload.is_some() {
+            return;
+        }
+        self.reload = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(settings::RELOAD_INTERVAL)
+                    .await;
+                let reloaded = this.update_in(cx, |workspace, window, cx| {
+                    workspace.reload_settings(window, cx);
+                });
+                if reloaded.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Schedules one redraw for the next relative-age bucket rollover instead of waking
+    /// on a fixed interval while all displayed ages are unchanged.
+    fn schedule_clock(&mut self, cx: &mut Context<Self>) {
+        if !self.window_visible {
+            self.clock = None;
+            self.clock_deadline = None;
+            return;
+        }
+        let wait = next_age_rollover(
+            &self.sessions,
+            hq_signals::now_ms(),
+            self.usage_open.is_some() || self.resources.is_some(),
+        );
+        let target = Instant::now() + wait;
+        if self.clock.is_some()
+            && self
+                .clock_deadline
+                .is_some_and(|deadline| deadline <= target + Duration::from_secs(1))
+        {
+            return;
+        }
+        self.clock_deadline = Some(target);
+        self.clock = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.clock = None;
+                workspace.clock_deadline = None;
+                if workspace.window_visible {
+                    cx.notify();
+                    workspace.schedule_clock(cx);
+                }
+            });
+        }));
+    }
+
     /// Picks up edits to the settings file, unless the owner turned live reload off.
     fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.appearance.live_reload {
             return;
         }
-        self.notifications = settings::notifications(&mut self.watcher, Some(self.notifications));
-        self.check_updates = settings::check_updates(&mut self.watcher, Some(self.check_updates));
-        let (appearance, note) = settings::read(&mut self.watcher, Some(&self.appearance));
-        if appearance == self.appearance && note == self.settings_note {
+        let reloaded = settings::read_all(
+            &mut self.watcher,
+            self.notifications,
+            self.check_updates,
+            &self.appearance,
+        );
+        self.notifications = reloaded.notifications;
+        self.check_updates = reloaded.check_updates;
+        if reloaded.appearance == self.appearance && reloaded.note == self.settings_note {
             return;
         }
-        self.appearance = appearance;
-        self.settings_note = note;
+        self.appearance = reloaded.appearance;
+        self.settings_note = reloaded.note;
         self.apply_settings(window, cx);
     }
 
@@ -1321,6 +1392,7 @@ impl Workspace {
         };
         let items = self.items(cx);
         self.keep_motion(model::motion_rate(&items), window, cx);
+        self.schedule_clock(cx);
         let empty = items.is_empty();
         let rendered = if rail {
             self.render_rail(&items, cx)
@@ -1472,7 +1544,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(rate) = rate.filter(|_| !settings::reduce_motion()) else {
+        let Some(rate) = rate.filter(|_| self.window_visible && !settings::reduce_motion()) else {
             self.motion = None;
             return;
         };
@@ -3917,6 +3989,32 @@ fn refusal(error: anyhow::Error) -> (String, bool) {
     (format!("{error:#}"), background)
 }
 
+/// Exact delay until the next sidebar relative-age string (`0m`->`1m`, `59m`->`1h`,
+/// `23h`->`1d`, `6d`->`1w`) will change.
+fn next_age_rollover(sessions: &[SessionInfo], now_ms: u64, usage_visible: bool) -> Duration {
+    let cap = if usage_visible {
+        CLOCK_USAGE_MAX
+    } else {
+        CLOCK_MAX
+    };
+    let mut soonest = cap;
+    for session in sessions.iter().filter(|session| session.in_sidebar) {
+        let elapsed_ms = now_ms.saturating_sub(session.last_activity_at);
+        let bucket_ms: u64 = match elapsed_ms / 1_000 {
+            0..3_600 => 60_000,
+            3_600..86_400 => 3_600_000,
+            86_400..1_209_600 => 86_400_000,
+            _ => 604_800_000,
+        };
+        let remaining_ms = bucket_ms - (elapsed_ms % bucket_ms);
+        let remaining = Duration::from_millis(remaining_ms).max(CLOCK_MIN);
+        if remaining < soonest {
+            soonest = remaining;
+        }
+    }
+    soonest.max(CLOCK_MIN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3944,5 +4042,58 @@ mod tests {
         assert_eq!(removed, Some(HostTrouble::pair_again()));
         let dropped = from_a_call(LinkError::Unreachable("timed out".into()));
         assert_eq!(link_failure(&dropped), None, "reconnects instead");
+    }
+
+    fn sidebar_session(last_activity_at: u64, in_sidebar: bool) -> SessionInfo {
+        SessionInfo {
+            id: "s".into(),
+            agent: Agent::Claude,
+            cwd: "/tmp".into(),
+            name: "s".into(),
+            agent_session_id: None,
+            status: Status::Done,
+            needs_reason: None,
+            created_at: 0,
+            last_activity_at,
+            ended_at: None,
+            live: true,
+            origin: hq_protocol::Origin::Hosted,
+            title: None,
+            external: None,
+            in_sidebar,
+            group: None,
+            owner_named: false,
+            starting: false,
+            start_error: None,
+            offered: true,
+            phone: None,
+            background: hq_signals::work::BackgroundWork::default(),
+            review: false,
+        }
+    }
+
+    #[test]
+    fn next_age_rollover_tracks_exact_bucket_boundaries() {
+        let now = 100_000_000;
+        // 45 seconds old -> flips from 0m to 1m in 15 seconds.
+        let recent = vec![sidebar_session(now - 45_000, true)];
+        assert_eq!(
+            next_age_rollover(&recent, now, false),
+            Duration::from_secs(15)
+        );
+        // 3h 20m old -> flips from 3h to 4h in 40 minutes, not 30 seconds.
+        let hours = vec![sidebar_session(now - (3 * 3_600 + 20 * 60) * 1_000, true)];
+        assert_eq!(
+            next_age_rollover(&hours, now, false),
+            Duration::from_secs(40 * 60)
+        );
+        // Usage details open caps at 60 s so usage update timestamps stay fresh.
+        assert_eq!(
+            next_age_rollover(&hours, now, true),
+            Duration::from_secs(60)
+        );
+        // Non-sidebar sessions do not wake the sidebar clock.
+        let hidden = vec![sidebar_session(now - 5_000, false)];
+        assert_eq!(next_age_rollover(&hidden, now, false), CLOCK_MAX);
     }
 }

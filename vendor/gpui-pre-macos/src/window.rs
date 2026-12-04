@@ -84,9 +84,9 @@ use std::{
 const WINDOW_STATE_IVAR: &str = "windowState";
 
 /// How long a window goes without frame demand before its display link stops
-/// (Headquarter patch). Kept running this long so typing and output that come in
-/// bursts never wait for the link to restart.
-const IDLE_DISPLAY_LINK_STOP: Duration = Duration::from_secs(1);
+/// (Headquarter patch). 80 ms spans 4-9 frames so typing and output bursts never
+/// stall waiting for a restart, while avoiding a full second of idle wakeups.
+const IDLE_DISPLAY_LINK_STOP: Duration = Duration::from_millis(80);
 
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
