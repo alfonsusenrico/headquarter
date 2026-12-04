@@ -52,6 +52,47 @@ pub fn check_updates(watcher: &mut SettingsWatcher, last_good: Option<bool>) -> 
     }
 }
 
+/// One pass over the settings watcher so live reload does not stat or re-check fonts
+/// three times per tick (perf-gpui-wakeups-and-terminal-frame).
+pub struct Reloaded {
+    pub notifications: Notifications,
+    pub check_updates: bool,
+    pub appearance: Appearance,
+    pub note: Option<String>,
+}
+
+/// Reads notifications, update check, appearance and warnings in a single watcher call,
+/// skipping font face lookups while the font settings are unchanged.
+pub fn read_all(
+    watcher: &mut SettingsWatcher,
+    last_notifications: Notifications,
+    last_check_updates: bool,
+    last_appearance: &Appearance,
+) -> Reloaded {
+    match watcher.current() {
+        Ok(settings) => {
+            if settings.appearance.font != last_appearance.font
+                && let Some(note) = font_note(&settings.appearance, &has_face)
+            {
+                log::warn!("{note}");
+            }
+            let notes: Vec<String> = settings.warnings.iter().map(ToString::to_string).collect();
+            Reloaded {
+                notifications: settings.notifications,
+                check_updates: settings.check_updates,
+                appearance: settings.appearance,
+                note: settings_note(&notes),
+            }
+        }
+        Err(error) => Reloaded {
+            notifications: last_notifications,
+            check_updates: last_check_updates,
+            appearance: last_appearance.clone(),
+            note: Some(error_note(&error)),
+        },
+    }
+}
+
 /// The settings to use, and what to tell the owner about the file. An invalid file
 /// leaves the last good settings in force, as Alacritty does.
 pub fn read(
