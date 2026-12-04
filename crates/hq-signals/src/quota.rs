@@ -536,10 +536,14 @@ pub fn parse_agy_usage(answer: &Value) -> Option<Vec<QuotaWindow>> {
 /// "Gemini Models" → "Gemini", "Claude and GPT models" → "Claude and GPT".
 fn pool_name(name: &str) -> String {
     let trimmed = name.trim();
-    let lower = trimmed.to_lowercase();
-    match lower.strip_suffix(" models") {
-        Some(rest) => trimmed[..rest.len()].to_owned(),
-        None => trimmed.to_owned(),
+    const SUFFIX: &str = " models";
+    if trimmed.len() >= SUFFIX.len()
+        && trimmed.is_char_boundary(trimmed.len() - SUFFIX.len())
+        && trimmed[trimmed.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+    {
+        trimmed[..trimmed.len() - SUFFIX.len()].to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -922,5 +926,12 @@ mod tests {
         );
         let next_week = week(2.0, SATURDAY + WEEK_MINS * 60);
         assert_eq!(higher_of_same_period(&next_week, &screen), next_week);
+    }
+
+    #[test]
+    fn pool_name_handles_non_ascii_safely() {
+        assert_eq!(pool_name("Gemini Models"), "Gemini");
+        assert_eq!(pool_name("İstanbul Models"), "İstanbul");
+        assert_eq!(pool_name("İstanbul"), "İstanbul");
     }
 }

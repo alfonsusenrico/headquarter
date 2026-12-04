@@ -497,12 +497,11 @@ impl Hosted {
             modes.observe(&back[..excess - from_front]);
             kept.drain(..excess);
         }
-        lock(&self.viewers).retain(|viewer| {
-            viewer
+        for viewer in lock(&self.viewers).iter() {
+            let _ = viewer
                 .tx
-                .send(Outgoing::Frame(Frame::Output(bytes.to_vec())))
-                .is_ok()
-        });
+                .send(Outgoing::Frame(Frame::Output(bytes.to_vec())));
+        }
         drop(buffer);
         self.note_repaint(bytes);
     }
@@ -570,12 +569,10 @@ impl Hosted {
     pub fn detach(self: &Arc<Self>, viewer_id: u64) {
         let next = {
             let mut viewers = lock(&self.viewers);
-            let before = viewers.len();
             viewers.retain(|viewer| viewer.id != viewer_id);
-            let removed = viewers.len() < before;
             let mut in_use = lock(&self.in_use);
             in_use.order.retain(|known| *known != viewer_id);
-            if !removed || in_use.active.is_some_and(|active| active != viewer_id) {
+            if in_use.active != Some(viewer_id) {
                 None
             } else {
                 let next = in_use

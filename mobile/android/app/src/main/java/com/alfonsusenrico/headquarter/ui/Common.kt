@@ -373,5 +373,6 @@ fun agentName(agent: String): String =
     when (agent) {
         "claude" -> "Claude"
         "codex" -> "Codex"
-        else -> "Antigravity"
+        "agy" -> "Antigravity"
+        else -> agent
     }

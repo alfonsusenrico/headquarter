@@ -130,6 +130,7 @@ pub struct TerminalModel {
     copies: Arc<Mutex<Vec<AgentCopy>>>,
     palette: Arc<Mutex<Palette>>,
     size: GridSize,
+    default_cursor: Option<CursorShape>,
 }
 
 impl TerminalModel {
@@ -149,6 +150,7 @@ impl TerminalModel {
             copies,
             palette,
             size,
+            default_cursor: None,
         }
     }
 
@@ -186,7 +188,12 @@ impl TerminalModel {
 
     /// The cursor shape used until the agent sets one; `None` is the block.
     pub fn set_default_cursor(&mut self, shape: Option<CursorShape>) {
+        self.default_cursor = shape;
         self.term.set_options(config(shape));
+    }
+
+    pub fn default_cursor(&self) -> Option<CursorShape> {
+        self.default_cursor
     }
 
     pub fn set_palette(&mut self, palette: Palette) {

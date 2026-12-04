@@ -596,7 +596,8 @@ impl Workspace {
     /// Update Now, or Restart Now when only the restart is due: asks first while
     /// sessions are busy (D5).
     fn begin_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !update::busy(&self.sessions).is_empty() {
+        let local = self.local_sessions();
+        if !update::busy(&local).is_empty() {
             self.updates.phase = Phase::Asking;
         } else {
             self.updates.restart_now = true;
@@ -891,7 +892,8 @@ impl Workspace {
                 };
             }
             (Phase::Asking, _) => {
-                let busy: Vec<String> = update::busy(&self.sessions)
+                let local = self.local_sessions();
+                let busy: Vec<String> = update::busy(&local)
                     .iter()
                     .map(|session| hq_protocol::sidebar::display_title(session))
                     .collect();

@@ -101,12 +101,20 @@ pub fn day_heading(day: Date, today: Date) -> String {
 /// known folder stays.
 fn offerable(
     sessions: Vec<SessionInfo>,
+    hosts: &HashMap<String, HostId>,
     folder_exists: impl Fn(&Path) -> bool,
 ) -> Vec<SessionInfo> {
     sessions
         .into_iter()
         .filter(|session| session.offered)
-        .filter(|session| session.cwd.is_empty() || folder_exists(Path::new(&session.cwd)))
+        .filter(|session| {
+            // Remote sessions' paths belong to the remote OS; rely on the remote host's
+            // `offered` flag rather than testing local `Path::is_dir`.
+            let remote = hosts
+                .get(&session.id)
+                .is_some_and(|host| *host != HostId::Local);
+            remote || session.cwd.is_empty() || folder_exists(Path::new(&session.cwd))
+        })
         .collect()
 }
 
@@ -150,11 +158,22 @@ pub fn counts(sessions: &[SessionInfo]) -> HashMap<Option<Agent>, usize> {
 /// terminal first, then the rest grouped by the local day of their last activity,
 /// newest first. `order` holds each session's activity when the window opened, so the
 /// list keeps its order while it is open.
+#[cfg(test)]
 pub fn pick_items(
     sessions: &[SessionInfo],
     filters: &Filters,
     order: &HashMap<String, u64>,
     home: &Path,
+    now: &Zoned,
+) -> Vec<PickItem> {
+    pick_items_with_homes(sessions, filters, order, |_| home, now)
+}
+
+fn pick_items_with_homes<'a>(
+    sessions: &[SessionInfo],
+    filters: &Filters,
+    order: &HashMap<String, u64>,
+    home_for: impl Fn(&str) -> &'a Path,
     now: &Zoned,
 ) -> Vec<PickItem> {
     let when = |session: &SessionInfo| {
@@ -190,7 +209,7 @@ pub fn pick_items(
                 None => display_title(session),
             },
             untitled_id: untitled_id(session).map(str::to_owned),
-            folder: folders::shown(Path::new(&session.cwd), home),
+            folder: folders::shown(Path::new(&session.cwd), home_for(&session.id)),
             age: age(now_ms.saturating_sub(session.last_activity_at)),
             external: session.external.is_some(),
             in_background: session
@@ -234,8 +253,11 @@ pub enum OpenEvent {
 
 pub struct OpenSessions {
     sessions: Vec<SessionInfo>,
-    /// Each session's host, so a removal goes there (add-merged-host-list D4).
+    /// Each session's host, so a removal goes there and remote paths skip local `is_dir`
+    /// (add-merged-host-list D4).
     hosts: HashMap<String, HostId>,
+    /// Each host's home folder, for shortening remote paths as `~`.
+    homes: HashMap<HostId, PathBuf>,
     filters: Filters,
     order: HashMap<String, u64>,
     picked: HashSet<String>,
@@ -279,6 +301,8 @@ impl OpenSessions {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         sessions: Vec<SessionInfo>,
+        hosts: HashMap<String, HostId>,
+        homes: HashMap<HostId, PathBuf>,
         agents: Vec<Agent>,
         home: PathBuf,
         chrome: Chrome,
@@ -299,14 +323,15 @@ impl OpenSessions {
             },
         );
         window.focus(&search.focus_handle(cx), cx);
-        let sessions = offerable(sessions, Path::is_dir);
+        let sessions = offerable(sessions, &hosts, Path::is_dir);
         let order = sessions
             .iter()
             .map(|session| (session.id.clone(), session.last_activity_at))
             .collect();
         OpenSessions {
             sessions,
-            hosts: HashMap::new(),
+            hosts,
+            homes,
             filters: Filters::default(),
             order,
             picked: HashSet::new(),
@@ -346,9 +371,10 @@ impl OpenSessions {
         cx.notify();
     }
 
-    /// Each listed session's host.
-    pub fn set_hosts(&mut self, hosts: HashMap<String, HostId>) {
+    /// Each listed session's host and each host's home folder.
+    pub fn set_hosts(&mut self, hosts: HashMap<String, HostId>, homes: HashMap<HostId, PathBuf>) {
         self.hosts = hosts;
+        self.homes = homes;
     }
 
     pub fn update_sessions(&mut self, sessions: Vec<SessionInfo>, cx: &mut Context<Self>) {
@@ -356,7 +382,7 @@ impl OpenSessions {
             .pending
             .as_ref()
             .map(|pending| pending.session.id.clone());
-        self.sessions = offerable(sessions, Path::is_dir)
+        self.sessions = offerable(sessions, &self.hosts, Path::is_dir)
             .into_iter()
             .filter(|session| {
                 Some(&session.id) != pending.as_ref() && !self.sent.contains(&session.id)
@@ -446,11 +472,16 @@ impl OpenSessions {
     }
 
     fn items(&self) -> Vec<PickItem> {
-        pick_items(
+        pick_items_with_homes(
             &self.sessions,
             &self.filters,
             &self.order,
-            &self.home,
+            |id| {
+                self.hosts
+                    .get(id)
+                    .and_then(|host| self.homes.get(host))
+                    .map_or(self.home.as_path(), PathBuf::as_path)
+            },
             &Zoned::now(),
         )
     }
@@ -1290,14 +1321,24 @@ mod tests {
         let sessions = vec![
             session("here", Agent::Claude, "/u/api", 1),
             session("gone", Agent::Agy, "/tmp/eval-run/repo", 2),
+            session("remote", Agent::Claude, "/home/server/repo", 2),
             unknown,
             scripted,
         ];
-        let kept: Vec<String> = offerable(sessions, |folder| folder == Path::new("/u/api"))
+        let hosts = HashMap::from([
+            ("here".to_owned(), HostId::Local),
+            ("gone".to_owned(), HostId::Local),
+            ("remote".to_owned(), HostId::Remote("srv".to_owned())),
+        ]);
+        let kept: Vec<String> = offerable(sessions, &hosts, |folder| folder == Path::new("/u/api"))
             .into_iter()
             .map(|session| session.id)
             .collect();
-        assert_eq!(kept, ["here", "unknown"], "nor one the host does not offer");
+        assert_eq!(
+            kept,
+            ["here", "remote", "unknown"],
+            "remote paths skip local is_dir while unoffered or missing local folders are dropped"
+        );
     }
 
     fn fixture() -> Vec<SessionInfo> {

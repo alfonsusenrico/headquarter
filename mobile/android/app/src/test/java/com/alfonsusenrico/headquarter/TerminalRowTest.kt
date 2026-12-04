@@ -2,10 +2,13 @@ package com.alfonsusenrico.headquarter
 
 import androidx.compose.ui.text.font.FontWeight
 import com.alfonsusenrico.headquarter.ui.DarkTokens
+import com.alfonsusenrico.headquarter.ui.LightTokens
+import com.alfonsusenrico.headquarter.ui.contrast
 import com.alfonsusenrico.headquarter.ui.rowText
 import com.alfonsusenrico.headquarter.ui.spanStyle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.hq_mobile.Paint
 import uniffi.hq_mobile.Span
@@ -17,7 +20,8 @@ class TerminalRowTest {
         cells: Int = text.length,
         fg: Paint = Paint.Foreground,
         bold: Boolean = false,
-    ) = Span(col.toUShort(), cells.toUShort(), text, fg, Paint.Background, bold, false, false, false)
+        dim: Boolean = false,
+    ) = Span(col.toUShort(), cells.toUShort(), text, fg, Paint.Background, bold, false, false, dim)
 
     private fun style(span: Span) = spanStyle(span, DarkTokens)
 
@@ -34,6 +38,27 @@ class TerminalRowTest {
         assertEquals(DarkTokens.ansi[4], styles[1].item.color)
         assertEquals(FontWeight.Bold, styles[1].item.fontWeight)
         assertEquals(14, styles[2].start)
+    }
+
+    @Test
+    fun supplementaryCharactersKeepColumnAlignment() {
+        // U+1D400 (mathematical bold A) is 2 UTF-16 code units but 1 code point / 1 cell.
+        val mathA = "\uD835\uDC00"
+        val row = listOf(span(0, mathA, cells = 1), span(3, "ok"))
+        val text = rowText(row, ::style)!!
+        assertEquals("$mathA  ok", text.text)
+    }
+
+    @Test
+    fun rgbAndDimTextMeetContrastOnLightAndDarkThemes() {
+        val lightAmber = spanStyle(span(0, "warn", fg = Paint.Rgb(0xFFC107u)), LightTokens)
+        assertTrue(contrast(lightAmber.color, LightTokens.terminalBackground) >= 4.5)
+
+        val darkMuted = spanStyle(span(0, "sub", fg = Paint.Rgb(0x2A2F3Au)), DarkTokens)
+        assertTrue(contrast(darkMuted.color, DarkTokens.terminalBackground) >= 4.5)
+
+        val dimLight = spanStyle(span(0, "dim", dim = true), LightTokens)
+        assertTrue(contrast(dimLight.color, LightTokens.terminalBackground) >= 4.5)
     }
 
     @Test

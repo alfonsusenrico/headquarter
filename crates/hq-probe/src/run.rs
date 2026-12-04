@@ -114,6 +114,9 @@ pub fn run(options: RunOptions) -> Result<ExitCode> {
     let mut command = CommandBuilder::new(&spec.program);
     command.args(&spec.args);
     command.cwd(&cwd);
+    for marker in adapters::PARENT_SESSION_MARKERS {
+        command.env_remove(marker);
+    }
     let mut child = pair
         .slave
         .spawn_command(command)

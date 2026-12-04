@@ -163,17 +163,22 @@ fun SessionScreen(
     val sendImage = { load: () -> ByteArray ->
         imageProblem = null
         core.io {
-            try {
-                phone.sendImage(load())
-                core.scope.launch { typed.clearText() }
-            } catch (error: ImageProblem) {
-                imageProblem = error.message
-            } catch (error: MobileException) {
-                imageProblem = error.ownerText()
-            } catch (_: IOException) {
-                imageProblem = "The image couldn't be opened"
-            } catch (_: SecurityException) {
-                imageProblem = "The image couldn't be opened"
+            val failed =
+                try {
+                    phone.sendImage(load())
+                    core.scope.launch { typed.clearText() }
+                    null
+                } catch (error: ImageProblem) {
+                    error.message
+                } catch (error: MobileException) {
+                    error.ownerText()
+                } catch (_: IOException) {
+                    "The image couldn't be opened"
+                } catch (_: SecurityException) {
+                    "The image couldn't be opened"
+                }
+            if (failed != null) {
+                core.scope.launch { imageProblem = failed }
             }
         }
     }
@@ -185,7 +190,7 @@ fun SessionScreen(
     DisposableEffect(id, shell) {
         onDispose {
             opened = false
-            core.io { phone.closeTerminal() }
+            core.terminal { phone.closeTerminal() }
         }
     }
     // Another device took the session: the phone gives way and goes home, saying where it
@@ -209,17 +214,23 @@ fun SessionScreen(
         cols: Int,
         rows: Int,
     ) {
-        core.io {
+        core.terminal {
             try {
                 if (shell) {
                     phone.openShell(id, cols.toUShort(), rows.toUShort())
                 } else {
                     phone.openSession(id, cols.toUShort(), rows.toUShort())
                 }
-                opened = true
-                problem = null
+                core.scope.launch {
+                    opened = true
+                    problem = null
+                }
             } catch (error: MobileException) {
-                problem = error.ownerText()
+                val message = error.ownerText()
+                core.scope.launch {
+                    opened = false
+                    problem = message
+                }
             }
         }
     }
@@ -263,7 +274,7 @@ fun SessionScreen(
                 },
                 onGrid = { cols, rows ->
                     grid = cols to rows
-                    if (opened) core.io { phone.resize(cols.toUShort(), rows.toUShort()) }
+                    if (opened) core.terminal { phone.resize(cols.toUShort(), rows.toUShort()) }
                 },
                 onScroll = { lines, row, col -> core.io { phone.scroll(lines, row.toUShort(), col.toUShort()) } },
                 onTap = { row, col ->
@@ -647,8 +658,11 @@ fun InactiveScreen(
                         core.phone.resume(id)
                         core.scope.launch { onResumed() }
                     } catch (error: MobileException) {
-                        problem = error.ownerText()
-                        busy = false
+                        val message = error.ownerText()
+                        core.scope.launch {
+                            problem = message
+                            busy = false
+                        }
                     }
                 }
             })

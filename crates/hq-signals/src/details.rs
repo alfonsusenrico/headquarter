@@ -137,6 +137,8 @@ pub struct CodexRollout {
     path: PathBuf,
     offset: u64,
     partial: Vec<u8>,
+    /// True while skipping an oversized line (> `MAX_READ` without a newline).
+    discarding: bool,
     details: SessionDetails,
 }
 
@@ -146,6 +148,7 @@ impl CodexRollout {
             path,
             offset: 0,
             partial: Vec::new(),
+            discarding: false,
             details: SessionDetails::default(),
         }
     }
@@ -164,6 +167,7 @@ impl CodexRollout {
             // Replaced or truncated: read it again from the start.
             self.offset = 0;
             self.partial.clear();
+            self.discarding = false;
         }
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
             return false;
@@ -173,11 +177,28 @@ impl CodexRollout {
             return false;
         };
         self.offset += read as u64;
-        self.partial.extend_from_slice(&added);
+        if self.discarding {
+            if let Some(first_newline) = added.iter().position(|byte| *byte == b'\n') {
+                self.discarding = false;
+                self.partial.extend_from_slice(&added[first_newline + 1..]);
+            } else {
+                return false;
+            }
+        } else {
+            self.partial.extend_from_slice(&added);
+        }
         let Some(end) = self.partial.iter().rposition(|byte| *byte == b'\n') else {
+            if self.partial.len() > MAX_READ as usize {
+                self.partial.clear();
+                self.discarding = true;
+            }
             return false;
         };
         let complete: Vec<u8> = self.partial.drain(..=end).collect();
+        if self.partial.len() > MAX_READ as usize {
+            self.partial.clear();
+            self.discarding = true;
+        }
         let before = self.details.clone();
         for line in complete.split(|byte| *byte == b'\n') {
             apply_codex_line(line, &mut self.details);
@@ -481,5 +502,34 @@ mod tests {
 
         let plain = folder("no-git");
         assert_eq!(git_branch(&plain), None);
+    }
+
+    #[test]
+    fn oversized_rollout_line_is_discarded_and_following_lines_still_parse() {
+        use std::io::Write;
+        let dir = folder("oversized");
+        let path = dir.join("rollout-big.jsonl");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..5 {
+            file.write_all(&chunk).unwrap();
+        }
+        file.flush().unwrap();
+        let mut rollout = CodexRollout::new(path.clone());
+        assert!(!rollout.poll());
+        assert!(!rollout.poll());
+        assert!(rollout.discarding);
+        assert!(rollout.partial.is_empty());
+
+        writeln!(file, "tail").unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"turn_context","payload":{{"model":"gpt-5-codex"}}}}"#
+        )
+        .unwrap();
+        file.flush().unwrap();
+        assert!(rollout.poll());
+        assert_eq!(rollout.details().model.as_deref(), Some("gpt-5-codex"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

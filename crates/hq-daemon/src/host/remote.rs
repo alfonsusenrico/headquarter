@@ -50,6 +50,24 @@ pub(super) struct Remote {
     /// Held while the gateway is started or stopped to follow the phones, so two such
     /// turns cannot interleave.
     following: Mutex<()>,
+    /// Count of in-flight `remote_pair` calls awaiting relay readiness before storing
+    /// `Pending`, so `follow_phones` will not stop the gateway mid-wait.
+    pairing_setup: AtomicUsize,
+}
+
+struct PairingSetupGuard<'a>(&'a AtomicUsize);
+
+impl<'a> PairingSetupGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        PairingSetupGuard(counter)
+    }
+}
+
+impl Drop for PairingSetupGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -237,10 +255,11 @@ impl Host {
     /// from outside the gateway's own runtime; from inside it, use `follow_phones_later`.
     pub(super) fn follow_phones(self: &Arc<Self>) {
         let _turn = lock(&self.remote.following);
-        let pairing = lock(&self.remote.state)
-            .running
-            .as_ref()
-            .is_some_and(|running| lock(&running.shared.pairing).is_some());
+        let pairing = self.remote.pairing_setup.load(Ordering::SeqCst) > 0
+            || lock(&self.remote.state)
+                .running
+                .as_ref()
+                .is_some_and(|running| lock(&running.shared.pairing).is_some());
         if self.has_phones() || pairing {
             if !self.remote.running()
                 && let Err(problem) = self.start_gateway()
@@ -371,6 +390,7 @@ impl Host {
         tell: mpsc::Sender<Outgoing>,
         connection: u64,
     ) -> Response {
+        let _setup = PairingSetupGuard::enter(&self.remote.pairing_setup);
         if !self.remote.running() {
             let _turn = lock(&self.remote.following);
             if !self.remote.running()
@@ -635,7 +655,11 @@ async fn serve_device(
     {
         return;
     }
-    lock(&shared.connections).insert(device.clone(), connection.clone());
+    if let Some(previous) = lock(&shared.connections).insert(device.clone(), connection.clone())
+        && previous.stable_id() != connection.stable_id()
+    {
+        previous.close(0u32.into(), b"replaced");
+    }
     let _ = lock(&host.store).touch_device(&device, hq_signals::now_ms());
     let path = path_kind(&connection);
     host.log.line(&format!(

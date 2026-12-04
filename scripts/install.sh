@@ -147,6 +147,28 @@ EOF
   return $made
 }
 
+# Restores the user keychain search list captured by `security list-keychains -d user`
+# without `eval`, preserving spaces or special characters in keychain paths.
+restore_keychains() {
+  tmp=$(mktemp) || return 1
+  printf '%s\n' "$1" >"$tmp"
+  set --
+  while IFS= read -r line; do
+    trimmed=$(printf '%s\n' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    case $trimmed in
+      \"*\")
+        trimmed=${trimmed#\"}
+        trimmed=${trimmed%\"}
+        ;;
+    esac
+    [ -n "$trimmed" ] && set -- "$@" "$trimmed"
+  done <"$tmp"
+  rm -f "$tmp"
+  if [ $# -gt 0 ]; then
+    security list-keychains -d user -s "$@"
+  fi
+}
+
 # A keychain with an empty password, readable only by its owner, holding only this
 # identity. It never joins the keychain search list, so nothing else sees it.
 make_signing_keychain() {
@@ -154,7 +176,7 @@ make_signing_keychain() {
   mkdir -p "$SHARE_DIR"
   security create-keychain -p "" "$SIGNING_KEYCHAIN" >/dev/null 2>&1 || return 1
   if [ "$(security list-keychains -d user)" != "$searched" ]; then
-    eval "security list-keychains -d user -s $searched"
+    restore_keychains "$searched"
   fi
   chmod 600 "$SIGNING_KEYCHAIN"
   if ! {
@@ -176,6 +198,11 @@ sign_bundle() {
     record "$SIGNING_KEYCHAIN"
     signed="signed by this Mac"
     return
+  fi
+  # Keep an existing signing keychain recorded so manifest pruning never deletes it on a
+  # transient signing failure.
+  if [ -f "$SIGNING_KEYCHAIN" ]; then
+    record "$SIGNING_KEYCHAIN"
   fi
   say "Could not make a signing certificate; the app is signed ad hoc and macOS will not show its notifications."
   signed="signed ad hoc, so macOS will not show its notifications"

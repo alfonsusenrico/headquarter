@@ -173,7 +173,7 @@ pub fn edit(
     }
     prune(&mut doc);
     let text = doc.to_string();
-    crate::parse(&text, file, known_agents, None)?;
+    crate::parse(&text, file, known_agents, crate::home().as_deref())?;
     Ok(Edited { text, kept })
 }
 
@@ -494,7 +494,13 @@ fn colors_text(colors: &ColorSettings) -> String {
         ],
     );
     section("cursor", vec![("cursor", colors.cursor)]);
-    section("selection", vec![("background", colors.selection)]);
+    section(
+        "selection",
+        vec![
+            ("background", colors.selection),
+            ("text", colors.selection_text),
+        ],
+    );
     const NAMES: [&str; 8] = [
         "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
     ];
@@ -768,5 +774,17 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colors_text_preserves_selection_text() {
+        let colors = ColorSettings {
+            selection: Some(0x112233),
+            selection_text: Some(0xAABBCC),
+            ..ColorSettings::default()
+        };
+        let text = colors_text(&colors);
+        assert!(text.contains("background = \"#112233\""), "{text}");
+        assert!(text.contains("text = \"#AABBCC\""), "{text}");
     }
 }

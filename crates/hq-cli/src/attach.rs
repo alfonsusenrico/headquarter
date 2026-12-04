@@ -7,7 +7,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, bail};
-use hq_protocol::{Frame, Request, Response, SessionInfo, read_frame, write_frame};
+use hq_protocol::{Frame, Request, Response, SessionInfo, read_frame};
 
 use hq_client::{Client, Writer};
 
@@ -66,10 +66,10 @@ pub fn attach(mut client: Client, session: &SessionInfo) -> Result<Outcome> {
 }
 
 fn send(writer: &Mutex<Writer>, frame: &Frame) -> bool {
-    let Ok(mut stream) = writer.lock() else {
+    let Ok(stream) = writer.lock() else {
         return false;
     };
-    write_frame(&mut *stream, frame).is_ok()
+    stream.write_frame(frame).is_ok()
 }
 
 fn spawn_input(writer: Arc<Mutex<Writer>>) {

@@ -72,6 +72,8 @@ import com.google.zxing.common.HybridBinarizer
 import kotlinx.coroutines.launch
 import uniffi.hq_mobile.MobileException
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** Pairs with a computer from its QR code, or the code typed in (add-android-app D3). */
 @Composable
@@ -116,12 +118,15 @@ fun PairScreen(
                 core.phone.pair(code.trim(), name)
                 core.scope.launch { onPaired() }
             } catch (error: MobileException) {
-                problem =
+                val message =
                     when (error) {
                         is MobileException.Refused -> "${error.reason} Show a new code on the computer."
                         else -> error.ownerText()
                     }
-                busy = false
+                core.scope.launch {
+                    problem = message
+                    busy = false
+                }
             }
         }
     }
@@ -163,7 +168,10 @@ fun PairScreen(
                         .clip(RoundedCornerShape(20.dp))
                         .semantics { contentDescription = "Camera" },
                 ) {
-                    Scanner(onCode = { if (it.startsWith("hqp")) pair(it) })
+                    Scanner(
+                        onCode = { if (it.startsWith("hqp")) pair(it) },
+                        onCameraError = { typing = true },
+                    )
                     Viewfinder(Modifier.fillMaxSize(0.62f).align(Alignment.Center))
                 }
             }
@@ -266,7 +274,10 @@ private fun Viewfinder(modifier: Modifier) {
 
 /** The camera's view, reading QR codes with ZXing until one is found. */
 @Composable
-private fun Scanner(onCode: (String) -> Unit) {
+private fun Scanner(
+    onCode: (String) -> Unit,
+    onCameraError: () -> Unit,
+) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
@@ -283,26 +294,42 @@ private fun Scanner(onCode: (String) -> Unit) {
                 )
             }
         }
-    DisposableEffect(Unit) { onDispose { executor.shutdown() } }
+    val providerRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+    val disposed = remember { AtomicBoolean(false) }
+    DisposableEffect(Unit) {
+        onDispose {
+            disposed.set(true)
+            providerRef.getAndSet(null)?.unbindAll()
+            executor.shutdown()
+        }
+    }
     AndroidView(
         factory = { viewContext ->
             val view = PreviewView(viewContext)
             val providerFuture = ProcessCameraProvider.getInstance(viewContext)
             providerFuture.addListener({
-                val provider = providerFuture.get()
-                val preview = Preview.Builder().build().also { it.surfaceProvider = view.surfaceProvider }
-                val analysis =
-                    ImageAnalysis
-                        .Builder()
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .build()
-                analysis.setAnalyzer(executor) { image ->
-                    val text = decode(reader, image)
-                    image.close()
-                    if (text != null) ContextCompat.getMainExecutor(context).execute { onCode(text) }
+                if (disposed.get()) return@addListener
+                try {
+                    val provider = providerFuture.get()
+                    if (disposed.get()) return@addListener
+                    providerRef.set(provider)
+                    val preview = Preview.Builder().build().also { it.surfaceProvider = view.surfaceProvider }
+                    val analysis =
+                        ImageAnalysis
+                            .Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .build()
+                    analysis.setAnalyzer(executor) { image ->
+                        val text = image.use { decode(reader, it) }
+                        if (text != null && !disposed.get()) {
+                            ContextCompat.getMainExecutor(context).execute { onCode(text) }
+                        }
+                    }
+                    provider.unbindAll()
+                    provider.bindToLifecycle(lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                } catch (_: Exception) {
+                    if (!disposed.get()) onCameraError()
                 }
-                provider.unbindAll()
-                provider.bindToLifecycle(lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
             }, ContextCompat.getMainExecutor(viewContext))
             view
         },
@@ -317,9 +344,29 @@ private fun decode(
 ): String? {
     val plane = image.planes[0]
     val buffer = plane.buffer
-    val data = ByteArray(buffer.remaining()).also { buffer.get(it) }
+    val width = image.width
+    val height = image.height
+    val rowStride = plane.rowStride
+    val remaining = buffer.remaining()
+    val (data, stride) =
+        if (remaining >= rowStride * height) {
+            ByteArray(remaining).also { buffer.get(it) } to rowStride
+        } else {
+            // Some devices omit stride padding on the final row; pack tightly by width.
+            val packed = ByteArray(width * height)
+            val rowBytes = ByteArray(rowStride)
+            for (row in 0 until height) {
+                val available = buffer.remaining()
+                val copyLen = minOf(width, available)
+                if (copyLen <= 0) break
+                val step = minOf(rowStride, available)
+                buffer.get(rowBytes, 0, step)
+                System.arraycopy(rowBytes, 0, packed, row * width, copyLen)
+            }
+            packed to width
+        }
     val source =
-        PlanarYUVLuminanceSource(data, plane.rowStride, image.height, 0, 0, image.width, image.height, false)
+        PlanarYUVLuminanceSource(data, stride, height, 0, 0, width, height, false)
     return try {
         reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
     } catch (_: NotFoundException) {

@@ -111,10 +111,20 @@ pub fn claude_snapshot_path() -> Option<PathBuf> {
     crate::paths::quota_dir().map(|dir| dir.join("claude.json"))
 }
 
+/// Where the Claude snapshot lives inside a specific data folder `dir`.
+pub fn claude_snapshot_path_in(dir: &Path) -> PathBuf {
+    dir.join("quota").join("claude.json")
+}
+
 /// Where the Phase 0 tool kept the Claude snapshot; read once by the host if the
 /// current file is missing.
 pub fn legacy_claude_snapshot_path() -> Option<PathBuf> {
     crate::paths::probe_dir().map(|dir| dir.join("quota-claude.json"))
+}
+
+/// Where the Phase 0 tool kept the Claude snapshot inside a specific data folder `dir`.
+pub fn legacy_claude_snapshot_path_in(dir: &Path) -> PathBuf {
+    dir.join("probe").join("quota-claude.json")
 }
 
 /// Replies the owner's terminal sends to an agent's queries (cursor position, device

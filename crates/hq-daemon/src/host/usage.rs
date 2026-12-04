@@ -102,14 +102,20 @@ impl Host {
         self.paths.dir.join("quota").join("agy-workspace")
     }
 
+    fn claude_file(&self) -> PathBuf {
+        hq_signals::helpers::claude_snapshot_path_in(&self.paths.dir)
+    }
+
+    fn legacy_claude_file(&self) -> PathBuf {
+        hq_signals::helpers::legacy_claude_snapshot_path_in(&self.paths.dir)
+    }
+
     /// Loads the last saved readings and moves the Claude snapshot from its Phase 0
     /// place, so a restart shows numbers at once with their age.
     pub(super) fn load_usage(&self) {
-        if let (Some(old), Some(current)) = (
-            hq_signals::helpers::legacy_claude_snapshot_path(),
-            hq_signals::helpers::claude_snapshot_path(),
-        ) && let Ok(true) = quota::migrate_snapshot(&old, &current)
-        {
+        let old = self.legacy_claude_file();
+        let current = self.claude_file();
+        if let Ok(true) = quota::migrate_snapshot(&old, &current) {
             self.log.line("usage snapshot moved agent=claude");
         }
         if let QuotaReport::Available(reading) =
@@ -191,15 +197,18 @@ impl Host {
     /// `Usage`: reads Codex first when it has never been read or the reading is due,
     /// so `hq usage` is current without an app open.
     pub(super) fn usage(&self) -> Vec<AgentUsage> {
-        let due = {
-            let book = lock(&self.usage);
-            !book.codex_reading
+        let run_codex = self.agent_wanted(Agent::Codex) && {
+            let mut book = lock(&self.usage);
+            let due = !book.codex_reading
                 && book
                     .codex_started
-                    .is_none_or(|started| started.elapsed() >= self.usage_interval)
+                    .is_none_or(|started| started.elapsed() >= self.usage_interval);
+            if due {
+                book.codex_reading = true;
+            }
+            due
         };
-        if due && self.agent_wanted(Agent::Codex) {
-            lock(&self.usage).codex_reading = true;
+        if run_codex {
             self.read_codex_now();
             self.usage_settled.notify_all();
         }
@@ -502,13 +511,22 @@ impl Host {
     /// Reads Claude's account when it was never read or the usage interval passed;
     /// returns whether it changed.
     fn read_claude_account_when_due(&self) -> bool {
-        let due = lock(&self.usage)
-            .claude_account_read
-            .is_none_or(|read| read.elapsed() >= self.usage_interval);
-        if !due || !self.agent_wanted(Agent::Claude) {
+        if !self.agent_wanted(Agent::Claude) {
             return false;
         }
-        lock(&self.usage).claude_account_read = Some(Instant::now());
+        let run = {
+            let mut book = lock(&self.usage);
+            let due = book
+                .claude_account_read
+                .is_none_or(|read| read.elapsed() >= self.usage_interval);
+            if due {
+                book.claude_account_read = Some(Instant::now());
+            }
+            due
+        };
+        if !run {
+            return false;
+        }
         let account = self
             .resolve_agent(Agent::Claude)
             .ok()
@@ -521,8 +539,8 @@ impl Host {
 
     /// Whether the Claude snapshot changed since the last check.
     fn claude_snapshot_changed(&self) -> bool {
-        let stamp = hq_signals::helpers::claude_snapshot_path()
-            .and_then(|path| std::fs::metadata(path).ok())
+        let stamp = std::fs::metadata(self.claude_file())
+            .ok()
             .and_then(|metadata| metadata.modified().ok());
         let mut book = lock(&self.usage);
         book.claude_checked = Some(Instant::now());
@@ -556,13 +574,7 @@ impl Host {
                     usage
                 }
                 Agent::Claude => {
-                    let report = match hq_signals::helpers::claude_snapshot_path() {
-                        Some(path) => quota::read_snapshot(&path, Agent::Claude),
-                        None => QuotaReport::Unavailable {
-                            provider: agent,
-                            reason: "the data folder is unknown".to_owned(),
-                        },
-                    };
+                    let report = quota::read_snapshot(&self.claude_file(), Agent::Claude);
                     let book = lock(&self.usage);
                     let mut usage = claude_usage(
                         report,

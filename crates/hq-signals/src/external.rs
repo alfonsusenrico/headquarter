@@ -198,12 +198,17 @@ pub fn claude_running(claude: &Path) -> Result<Vec<ExternalSession>, String> {
 /// Stops a session in Claude Code's background: `claude stop <background id>`. The id is the
 /// list's `id`, not the conversation id, which `claude stop` does not match.
 pub fn claude_stop(claude: &Path, background_id: &str) -> Result<(), String> {
-    let mut child = Command::new(claude)
+    let mut command = Command::new(claude);
+    command
         .args(["stop", background_id])
         .env("PATH", hq_discovery::shell::agent_path(claude))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    for marker in crate::adapters::PARENT_SESSION_MARKERS {
+        command.env_remove(marker);
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| format!("cannot run claude: {error}"))?;
     let deadline = std::time::Instant::now() + CLAUDE_STOP_TIMEOUT;
@@ -227,12 +232,17 @@ pub fn claude_stop(claude: &Path, background_id: &str) -> Result<(), String> {
 }
 
 fn claude_sessions(claude: &Path, timeout: Duration) -> Result<Vec<ExternalSession>, String> {
-    let mut child = Command::new(claude)
+    let mut command = Command::new(claude);
+    command
         .args(["agents", "--json"])
         .env("PATH", hq_discovery::shell::agent_path(claude))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    for marker in crate::adapters::PARENT_SESSION_MARKERS {
+        command.env_remove(marker);
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| format!("cannot run claude: {error}"))?;
     let mut stdout = child.stdout.take().ok_or("no output pipe")?;

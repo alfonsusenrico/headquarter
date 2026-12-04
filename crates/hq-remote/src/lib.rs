@@ -241,25 +241,36 @@ pub fn same_secret(a: &str, b: &str) -> bool {
 
 /// Reads one frame; `None` at a clean end of the stream.
 pub async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> Result<Option<Frame>, FrameError> {
-    let mut header = [0u8; 5];
-    match input.read_exact(&mut header).await {
+    let mut first = [0u8; 1];
+    match input.read(&mut first).await {
+        Ok(0) => return Ok(None),
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(FrameError::Io(error)),
     }
-    let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    let mut len_bytes = [0u8; 4];
+    input
+        .read_exact(&mut len_bytes)
+        .await
+        .map_err(FrameError::Io)?;
+    let kind = first[0];
+    if !matches!(kind, 0..=2) {
+        return Err(FrameError::UnknownKind(kind));
+    }
+    let length = u32::from_be_bytes(len_bytes) as usize;
     if length > MAX_PAYLOAD {
         return Err(FrameError::TooLarge(length));
     }
-    let mut frame = Vec::with_capacity(5 + length);
-    frame.extend_from_slice(&header);
-    frame.resize(5 + length, 0);
+    let mut payload = vec![0u8; length];
     input
-        .read_exact(&mut frame[5..])
+        .read_exact(&mut payload)
         .await
         .map_err(FrameError::Io)?;
-    // The synchronous reader checks the kind and builds the frame.
-    hq_protocol::read_frame(&mut frame.as_slice())
+    match kind {
+        0 => Ok(Some(Frame::Control(payload))),
+        1 => Ok(Some(Frame::Output(payload))),
+        2 => Ok(Some(Frame::Input(payload))),
+        other => Err(FrameError::UnknownKind(other)),
+    }
 }
 
 /// Writes one frame.
@@ -358,6 +369,16 @@ mod tests {
         assert!(matches!(
             read_frame(&mut too_big.as_slice()).await,
             Err(FrameError::TooLarge(_))
+        ));
+        let truncated_header: &[u8] = &[0, 0];
+        assert!(matches!(
+            read_frame(&mut &truncated_header[..]).await,
+            Err(FrameError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        let unknown_kind: &[u8] = &[9, 0, 0, 0, 0];
+        assert!(matches!(
+            read_frame(&mut &unknown_kind[..]).await,
+            Err(FrameError::UnknownKind(9))
         ));
     }
 

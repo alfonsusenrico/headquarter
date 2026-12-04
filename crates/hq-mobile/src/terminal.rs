@@ -50,7 +50,10 @@ struct ScrollBatch {
 
 impl ScrollBatch {
     fn add(&mut self, lines: i32, row: u16, col: u16) {
-        self.pending = (self.pending + lines).clamp(-SCROLL_KEPT, SCROLL_KEPT);
+        self.pending = self
+            .pending
+            .saturating_add(lines)
+            .clamp(-SCROLL_KEPT, SCROLL_KEPT);
         self.row = row;
         self.col = col;
     }
@@ -340,8 +343,10 @@ impl Terminal {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
-    pub fn scroll_to_bottom(&mut self) {
+    pub fn scroll_to_bottom(&mut self) -> bool {
+        let moved = self.term.grid().display_offset() != 0;
         self.term.scroll_display(Scroll::Bottom);
+        moved
     }
 
     /// The bytes a key sends, as the agent's current modes expect them.
@@ -372,6 +377,7 @@ impl Terminal {
         let cols = self.term.columns();
         let rows = self.term.screen_lines();
         let mut lines: Vec<Vec<Span>> = (0..rows).map(|_| Vec::new()).collect();
+        let mut mergeable: Vec<bool> = vec![false; rows];
         let content = self.term.renderable_content();
         let offset = content.display_offset as i32;
         for indexed in content.display_iter {
@@ -399,11 +405,14 @@ impl Terminal {
                 cell.flags.contains(Flags::DIM),
             );
             let wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let extra = cell.zerowidth();
+            let simple = !wide && extra.is_none_or(<[char]>::is_empty);
             let col = indexed.point.column.0 as u16;
             let line = &mut lines[row];
             match line.last_mut() {
                 Some(last)
-                    if !wide
+                    if simple
+                        && mergeable[row]
                         && last.fg == fg
                         && last.bg == bg
                         && (last.bold, last.italic, last.underline, last.dim) == style
@@ -412,17 +421,27 @@ impl Terminal {
                     last.text.push(cell.c);
                     last.cells += 1;
                 }
-                _ => line.push(Span {
-                    col,
-                    cells: if wide { 2 } else { 1 },
-                    text: cell.c.to_string(),
-                    fg,
-                    bg,
-                    bold: style.0,
-                    italic: style.1,
-                    underline: style.2,
-                    dim: style.3,
-                }),
+                _ => {
+                    let mut text = String::with_capacity(4);
+                    text.push(cell.c);
+                    if let Some(extra) = extra {
+                        for ch in extra {
+                            text.push(*ch);
+                        }
+                    }
+                    line.push(Span {
+                        col,
+                        cells: if wide { 2 } else { 1 },
+                        text,
+                        fg,
+                        bg,
+                        bold: style.0,
+                        italic: style.1,
+                        underline: style.2,
+                        dim: style.3,
+                    });
+                    mergeable[row] = simple;
+                }
             }
         }
         let cursor = content.cursor.point;
@@ -737,5 +756,35 @@ mod tests {
         terminal.resize(54, 40);
         assert_eq!(terminal.size(), (54, 40));
         assert_eq!(terminal.screen().lines.len(), 40);
+    }
+
+    #[test]
+    fn wide_and_combining_cells_stay_separate_spans() {
+        let mut terminal = Terminal::new(10, 2);
+        terminal.feed("日abc\r\ne\u{0301}x".as_bytes());
+        let screen = terminal.screen();
+        let row0 = &screen.lines[0];
+        assert_eq!(row0[0].col, 0);
+        assert_eq!(row0[0].cells, 2);
+        assert_eq!(row0[0].text, "日");
+        assert_eq!(row0[1].col, 2);
+        assert!(row0[1].text.starts_with("abc"));
+
+        let row1 = &screen.lines[1];
+        assert_eq!(row1[0].col, 0);
+        assert_eq!(row1[0].cells, 1);
+        assert_eq!(row1[0].text, "e\u{0301}");
+        assert_eq!(row1[1].col, 1);
+        assert!(row1[1].text.starts_with('x'));
+    }
+
+    #[test]
+    fn scroll_batch_add_saturates_extreme_values() {
+        let mut batch = ScrollBatch::default();
+        batch.add(i32::MAX, 0, 0);
+        batch.add(i32::MAX, 0, 0);
+        assert_eq!(batch.pending, SCROLL_KEPT);
+        batch.add(i32::MIN, 0, 0);
+        assert_eq!(batch.pending, -SCROLL_KEPT);
     }
 }

@@ -40,6 +40,7 @@ import com.alfonsusenrico.headquarter.Core
 import com.alfonsusenrico.headquarter.R
 import com.alfonsusenrico.headquarter.Route
 import com.alfonsusenrico.headquarter.ThemeChoice
+import kotlinx.coroutines.launch
 import uniffi.hq_mobile.ComputerInfo
 import uniffi.hq_mobile.LinkStatus
 import uniffi.hq_mobile.MobileException
@@ -65,7 +66,7 @@ fun SettingsScreen(
 
     fun unpair(computer: ComputerInfo) {
         core.io {
-            note =
+            val message =
                 try {
                     if (phone.unpair(computer.id)) {
                         "Unpaired ${computer.name}."
@@ -75,6 +76,7 @@ fun SettingsScreen(
                 } catch (error: MobileException) {
                     error.ownerText()
                 }
+            core.scope.launch { note = message }
         }
     }
 

@@ -476,14 +476,22 @@ pub fn apply_seeds(theme: &mut Theme, pinned: &BTreeSet<Token>) {
         teal: Token::BackgroundWork.get(theme),
         violet: Token::Review.get(theme),
     };
-    let made = Chrome::from_colours(back, front, hues);
+    let mode = if luminance(back) < 0.18 {
+        Mode::Dark
+    } else {
+        Mode::Light
+    };
+    let made = match mode {
+        Mode::Light => Chrome::for_light(back, front, hues),
+        Mode::Dark => Chrome::from_colours(back, front, hues),
+    };
     let derived = [
         (Token::Raised, made.selected.rgb),
         (Token::Lines, made.sidebar_line.rgb),
         (Token::Tracks, made.track.rgb),
         (Token::Muted, made.muted.rgb),
         (Token::Groups, made.group.rgb),
-        (Token::NeedsYouIcon, needs_you.rgb),
+        (Token::NeedsYouIcon, made.glyph_amber.rgb),
         (Token::BackgroundWork, made.teal.rgb),
         (Token::Review, made.violet.rgb),
         (Token::Background, back),
@@ -497,11 +505,7 @@ pub fn apply_seeds(theme: &mut Theme, pinned: &BTreeSet<Token>) {
             token.set(theme, Paint { rgb, opacity });
         }
     }
-    theme.mode = if luminance(back) < 0.18 {
-        Mode::Dark
-    } else {
-        Mode::Light
-    };
+    theme.mode = mode;
 }
 
 #[cfg(test)]
@@ -727,13 +731,29 @@ mod tests {
         );
         assert_eq!(Token::Background.get(&theme).rgb, rgb(0xFDF6E3));
         assert_eq!(Token::Foreground.get(&theme).rgb, rgb(0x586E75));
+        let expected_muted = Chrome::for_light(
+            rgb(0xFDF6E3),
+            rgb(0x586E75),
+            Hues {
+                accent: Token::Accent.get(&theme),
+                needs_you: Token::NeedsYou.get(&theme),
+                teal: Token::BackgroundWork.get(&theme),
+                violet: Token::Review.get(&theme),
+            },
+        )
+        .muted
+        .rgb;
         assert_eq!(
             Token::Muted.get(&theme),
             Paint {
-                rgb: mix(rgb(0xFDF6E3), rgb(0x586E75), 0.68),
+                rgb: expected_muted,
                 opacity: 70
             },
-            "made from the seeds, keeping its own opacity"
+            "made for a light background from the seeds, keeping its own opacity"
+        );
+        assert!(
+            contrast(Token::Muted.get(&theme).rgb, rgb(0xFDF6E3)) >= 4.5,
+            "muted text reads at 4.5:1 on light backgrounds"
         );
         assert_eq!(
             theme.mode,

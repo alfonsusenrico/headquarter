@@ -23,7 +23,12 @@ impl Background {
 
 /// The last background the app wrote, if any.
 pub fn read() -> Option<Background> {
-    read_from(&paths::data_dir()?.join(FILE))
+    read_in(&paths::data_dir()?)
+}
+
+/// The last background written inside `dir`, if any.
+pub fn read_in(dir: &Path) -> Option<Background> {
+    read_from(&dir.join(FILE))
 }
 
 /// Keeps `background` for the host; written whole, so a reader never sees half a file.
@@ -46,7 +51,10 @@ fn write_to(path: &Path, background: Background) -> std::io::Result<()> {
     if read_from(path) == Some(background) {
         return Ok(());
     }
-    let partial = path.with_extension("partial");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let partial = path.with_extension(format!("partial.{}", std::process::id()));
     std::fs::write(&partial, background.word())?;
     std::fs::rename(&partial, path)
 }

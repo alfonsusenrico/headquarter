@@ -5,6 +5,7 @@
 //! shared endpoint with one runtime (add-shared-host-endpoint D1).
 
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -201,6 +202,8 @@ struct Inner {
     shared: Arc<ClientEndpoint>,
     address: Mutex<HostAddress>,
     live: Mutex<Option<Live>>,
+    /// Bumped on every `close()`, so a slow in-flight `connect()` cannot revive a closed link.
+    closed_gen: AtomicU64,
     /// The sidebar and terminal may both need the first stream after a disconnect.
     dialing: Mutex<()>,
     welcome: Mutex<Option<Welcome>>,
@@ -215,6 +218,7 @@ struct Live {
 impl Inner {
     /// Closes this link's connection; the shared endpoint stays for the other links (D2).
     fn shut(&self) {
+        self.closed_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(live) = lock(&self.live).take() {
             live.connection.close(0u32.into(), b"bye");
         }
@@ -250,6 +254,7 @@ impl Link {
                 shared: Arc::clone(shared),
                 address: Mutex::new(address),
                 live: Mutex::new(None),
+                closed_gen: AtomicU64::new(0),
                 dialing: Mutex::new(()),
                 welcome: Mutex::new(None),
             }),
@@ -294,10 +299,12 @@ impl Link {
     pub fn open(&self) -> Result<(Reader, Writer), LinkError> {
         let connection = self.connection()?;
         let handle = self.inner.shared.runtime.handle().clone();
-        match handle.block_on(connection.open_bi()) {
-            Ok((send, recv)) => Ok(stream(&handle, send, recv)),
-            Err(_) => {
-                // The connection broke since it was checked: dial once more.
+        match handle
+            .block_on(async { tokio::time::timeout(ANSWER_WAIT, connection.open_bi()).await })
+        {
+            Ok(Ok((send, recv))) => Ok(stream(&handle, send, recv)),
+            _ => {
+                // The connection broke or stalled since it was checked: dial once more.
                 if removed(&connection) {
                     return Err(LinkError::NotKnown);
                 }
@@ -308,7 +315,10 @@ impl Link {
                 }
                 let connection = self.connection()?;
                 let (send, recv) = handle
-                    .block_on(connection.open_bi())
+                    .block_on(async {
+                        tokio::time::timeout(ANSWER_WAIT, connection.open_bi()).await
+                    })
+                    .map_err(|_| LinkError::Unreachable("the host did not answer".into()))?
                     .map_err(|error| LinkError::Unreachable(error.to_string()))?;
                 Ok(stream(&handle, send, recv))
             }
@@ -343,6 +353,7 @@ impl Link {
     /// Dials, opens the control stream with `first` (a `Hello` or a `Pair`), and reads the
     /// gateway's welcome and the host's.
     fn connect(&self, first: Request) -> Result<Welcome, LinkError> {
+        let close_gen = self.inner.closed_gen.load(Ordering::SeqCst);
         let address = self.address();
         let addr = address
             .endpoint_addr()
@@ -353,6 +364,11 @@ impl Link {
             .shared
             .runtime
             .block_on(greet(&endpoint, addr, first))?;
+        let mut slot = lock(&self.inner.live);
+        if self.inner.closed_gen.load(Ordering::SeqCst) != close_gen {
+            connection.close(0u32.into(), b"bye");
+            return Err(LinkError::Unreachable("the connection closed".into()));
+        }
         let live = Live {
             connection,
             _control: control,
@@ -361,7 +377,7 @@ impl Link {
             lock(&self.inner.address).relay = Some(relay.clone());
         }
         *lock(&self.inner.welcome) = Some(welcome.clone());
-        if let Some(old) = lock(&self.inner.live).replace(live) {
+        if let Some(old) = slot.replace(live) {
             old.connection.close(0u32.into(), b"bye");
         }
         Ok(welcome)
@@ -408,14 +424,31 @@ async fn greet(
         .await
         .map_err(|_| LinkError::Unreachable("the host did not answer".into()))?
         .map_err(|error| LinkError::Unreachable(error.to_string()))?;
-    let (mut send, mut recv) = connection
-        .open_bi()
+    match greet_on(&connection, first).await {
+        Ok((send, welcome)) => Ok((connection, send, welcome)),
+        Err(error) => {
+            connection.close(0u32.into(), b"handshake failed");
+            Err(error)
+        }
+    }
+}
+
+async fn greet_on(
+    connection: &Connection,
+    first: Request,
+) -> Result<(SendStream, Welcome), LinkError> {
+    let (mut send, mut recv) = tokio::time::timeout(ANSWER_WAIT, connection.open_bi())
         .await
+        .map_err(|_| LinkError::Unreachable("the host did not answer".into()))?
         .map_err(|error| LinkError::Unreachable(error.to_string()))?;
     let pairing = matches!(first, Request::Pair { .. });
-    crate::write_frame(&mut send, &Frame::request(&first))
-        .await
-        .map_err(|error| LinkError::Unreachable(error.to_string()))?;
+    tokio::time::timeout(
+        ANSWER_WAIT,
+        crate::write_frame(&mut send, &Frame::request(&first)),
+    )
+    .await
+    .map_err(|_| LinkError::Unreachable("the host did not answer".into()))?
+    .map_err(|error| LinkError::Unreachable(error.to_string()))?;
     if pairing {
         match read_response(&mut recv).await? {
             Response::Paired { .. } => {}
@@ -459,13 +492,17 @@ async fn greet(
     };
     if pairing {
         // The paired stream goes on as a host client: greet the host on it too.
-        crate::write_frame(
-            &mut send,
-            &Frame::request(&Request::Hello {
-                protocol: PROTOCOL_VERSION,
-            }),
+        tokio::time::timeout(
+            ANSWER_WAIT,
+            crate::write_frame(
+                &mut send,
+                &Frame::request(&Request::Hello {
+                    protocol: PROTOCOL_VERSION,
+                }),
+            ),
         )
         .await
+        .map_err(|_| LinkError::Unreachable("the host did not answer".into()))?
         .map_err(|error| LinkError::Unreachable(error.to_string()))?;
     }
     match read_response(&mut recv).await? {
@@ -483,18 +520,24 @@ async fn greet(
         let mut sink = [0u8; 1024];
         while let Ok(Some(_)) = recv.read(&mut sink).await {}
     });
-    Ok((connection, send, welcome))
+    Ok((send, welcome))
 }
 
 fn stream(handle: &Handle, send: SendStream, recv: RecvStream) -> (Reader, Writer) {
+    let closed = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(tokio::sync::Notify::new());
     (
         Reader {
             handle: handle.clone(),
             recv,
+            closed: Arc::clone(&closed),
+            wake: Arc::clone(&wake),
         },
         Writer {
             handle: handle.clone(),
             send,
+            closed,
+            wake,
         },
     )
 }
@@ -503,15 +546,36 @@ fn stream(handle: &Handle, send: SendStream, recv: RecvStream) -> (Reader, Write
 pub struct Reader {
     handle: Handle,
     recv: RecvStream,
+    closed: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.handle.block_on(self.recv.read(buf)) {
-            Ok(Some(read)) => Ok(read),
-            Ok(None) => Ok(0),
-            Err(error) => Err(io::Error::new(io::ErrorKind::ConnectionReset, error)),
+        if self.closed.load(Ordering::SeqCst) {
+            let _ = self.recv.stop(0u32.into());
+            return Ok(0);
         }
+        self.handle.block_on(async {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            if self.closed.load(Ordering::SeqCst) {
+                let _ = self.recv.stop(0u32.into());
+                return Ok(0);
+            }
+            tokio::select! {
+                biased;
+                _ = notified => {
+                    let _ = self.recv.stop(0u32.into());
+                    Ok(0)
+                }
+                result = self.recv.read(buf) => match result {
+                    Ok(Some(read)) => Ok(read),
+                    Ok(None) => Ok(0),
+                    Err(error) => Err(io::Error::new(io::ErrorKind::ConnectionReset, error)),
+                }
+            }
+        })
     }
 }
 
@@ -519,6 +583,8 @@ impl Read for Reader {
 pub struct Writer {
     handle: Handle,
     send: SendStream,
+    closed: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl Write for Writer {
@@ -534,9 +600,11 @@ impl Write for Writer {
 }
 
 impl Writer {
-    /// Ends the stream: the host's client on it goes away, and the reader then ends.
+    /// Ends the stream: the host's client on it goes away, and the reader wakes immediately.
     pub fn finish(&mut self) {
         let _ = self.send.finish();
+        self.closed.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
     }
 }
 

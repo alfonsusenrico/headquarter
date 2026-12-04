@@ -5,7 +5,7 @@
 //! decision 2026-10-20). Agent files are never written, and fields that hold prompt
 //! text (agy's `preview`, Claude's messages) are never read into a result.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -82,8 +82,10 @@ impl HistoryReader {
 
     pub fn scan(&mut self) -> ScanReport {
         let mut report = ScanReport::default();
+        let mut seen_files = HashSet::new();
         if let Some(projects) = self.roots.claude_projects.clone() {
             for file in claude_files(&projects) {
+                seen_files.insert(file.clone());
                 self.read_file(&file, Agent::Claude, &mut report);
             }
         }
@@ -92,6 +94,7 @@ impl HistoryReader {
             let mut files = Vec::new();
             collect_rollouts(&home.join("sessions"), &mut files);
             for file in files {
+                seen_files.insert(file.clone());
                 self.read_file(&file, Agent::Codex, &mut report);
             }
             for conversation in report
@@ -102,6 +105,7 @@ impl HistoryReader {
                 conversation.title = self.codex_titles.1.get(&conversation.id).cloned();
             }
         }
+        self.files.retain(|path, _| seen_files.contains(path));
         if let Some(dir) = self.roots.agy_dir.clone() {
             self.refresh_agy(&dir, &mut report);
             report.conversations.extend(self.agy.1.iter().cloned());
@@ -330,6 +334,9 @@ fn read_claude(path: &Path) -> Option<Conversation> {
 
 /// The transcript of Claude Code conversation `id`: `<projects>/<folder>/<id>.jsonl`.
 pub fn claude_transcript(projects: &Path, id: &str) -> Option<PathBuf> {
+    if !is_conversation_id(id) {
+        return None;
+    }
     let name = format!("{id}.jsonl");
     std::fs::read_dir(projects)
         .ok()?
@@ -417,7 +424,7 @@ pub fn claude_latest_conversation(projects: &Path, id: &str) -> String {
 
 /// A Claude conversation id as it names a transcript file: a record from another program's
 /// file must not reach outside the projects folder.
-fn is_conversation_id(id: &str) -> bool {
+pub fn is_conversation_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -582,7 +589,10 @@ fn parse_utc_timestamp(text: &str) -> Option<u64> {
         clock_parts.next()?.ok()?,
         clock_parts.next()?.ok()?,
     );
-    let millis_part: i64 = format!("{fraction:0<3}")[..3].parse().ok()?;
+    if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let millis_part: i64 = format!("{fraction:0<3}").get(..3)?.parse().ok()?;
     let days = days_from_civil(year, month, day);
     let total = ((days * 24 + hour) * 60 + minute) * 60 + second;
     u64::try_from(total * 1000 + millis_part).ok()
@@ -1044,5 +1054,29 @@ mod tests {
         );
         assert_eq!(first_file_uri(r#"["https://x"]"#), None);
         assert_eq!(first_file_uri("not json"), None);
+        assert_eq!(
+            parse_utc_timestamp("2026-10-20 04:47:39.éé+00:00"),
+            None,
+            "non-ASCII fractional seconds do not panic"
+        );
+    }
+
+    #[test]
+    fn deleted_files_are_evicted_from_history_cache_and_bad_ids_rejected() {
+        let fixture = Fixture::new("evict");
+        let path = fixture.write(
+            "claude/projects/-w/s1.jsonl",
+            r#"{"type":"user","cwd":"/w"}"#,
+        );
+        let mut reader = fixture.reader();
+        assert_eq!(reader.scan().conversations.len(), 1);
+        assert_eq!(reader.files.len(), 1);
+        std::fs::remove_file(&path).unwrap();
+        assert!(reader.scan().conversations.is_empty());
+        assert!(reader.files.is_empty());
+
+        let projects = fixture.root.join("claude/projects");
+        assert_eq!(claude_transcript(&projects, "../escape"), None);
+        assert_eq!(claude_transcript(&projects, "a/b"), None);
     }
 }
