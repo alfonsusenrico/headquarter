@@ -93,11 +93,7 @@ impl OwnerSettings {
 }
 
 pub fn launch_spec(agent: Agent, ctx: &LaunchContext<'_>, owner: &OwnerSettings) -> LaunchSpec {
-    match agent {
-        Agent::Claude => claude::launch_spec(ctx, owner),
-        Agent::Codex => codex::launch_spec(ctx.conversation),
-        Agent::Agy => agy::launch_spec(ctx.conversation),
-    }
+    (agent.spec().launch)(ctx, owner)
 }
 
 /// The keys that close an agent from its own interface, in order, as observed in each
@@ -114,34 +110,11 @@ pub struct CloseKeys {
     pub exit: &'static [&'static str],
 }
 
-const ESCAPE: &[u8] = b"\x1b";
-const CTRL_C: &[u8] = b"\x03";
-const CTRL_U: &[u8] = b"\x15";
-
 /// One Ctrl-C on an empty Codex prompt quits it and leaves its commands running, and
 /// Ctrl-C does not clear agy's prompt, so both clear with Ctrl-U. Codex's `/stop` ends
 /// the background commands its shared server would otherwise keep running.
 pub fn close_keys(agent: Agent) -> CloseKeys {
-    match agent {
-        Agent::Claude => CloseKeys {
-            interrupt: ESCAPE,
-            dismiss: b"",
-            clear: CTRL_C,
-            exit: &["/exit"],
-        },
-        Agent::Codex => CloseKeys {
-            interrupt: ESCAPE,
-            dismiss: b"",
-            clear: CTRL_U,
-            exit: &["/stop", "/quit"],
-        },
-        Agent::Agy => CloseKeys {
-            interrupt: ESCAPE,
-            dismiss: ESCAPE,
-            clear: CTRL_U,
-            exit: &["/quit"],
-        },
-    }
+    agent.spec().close_keys
 }
 
 /// Interprets a terminal signal for `agent`. Signal text is inspected here and

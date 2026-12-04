@@ -202,11 +202,7 @@ pub fn clicked<'a>(sessions: &'a [SessionInfo], tag: &str) -> Option<&'a Session
 }
 
 pub fn agent_name(agent: Agent) -> &'static str {
-    match agent {
-        Agent::Claude => "Claude",
-        Agent::Codex => "Codex",
-        Agent::Agy => "Antigravity",
-    }
+    agent.short_name()
 }
 
 pub fn asks(reason: Option<NeedsReason>) -> &'static str {
