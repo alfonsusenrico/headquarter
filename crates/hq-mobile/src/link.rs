@@ -608,10 +608,9 @@ impl Session<'_> {
                         }
                     }
                     Ok(Some(Frame::Output(bytes))) => {
-                        let replies = self.shared.output(self.link_id, &bytes);
-                        if !replies.is_empty() {
-                            self.write(&Frame::Input(replies)).await.ok()?;
-                        }
+                        // Setup-time frames arrive before attach completes; feed local state
+                        // without echoing phantom DSR/DA replies back into the host.
+                        let _ = self.shared.output(self.link_id, &bytes);
                     }
                     Ok(Some(_)) => continue,
                     _ => return None,
