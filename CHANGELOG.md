@@ -2,6 +2,27 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.5.0 (2026-12-04)
+
+Update your phone app, this computer and your servers together: this release moves to protocol 17
+for phone notifications and faster relayed scrolling.
+
+- **Phone notifications when your phone was used last**: turn on Session notifications in the
+  Android app's Settings to get notified when an agent needs you, finishes replying (after a
+  10-second quiet window) or fails to start, even while the app is in the background or the screen
+  is locked. As soon as you interact with Headquarter on your Mac or Windows desktop, the phone
+  stops watching and clears alerts immediately. Notifications respect Do Not Disturb, redact
+  session titles on the lock screen when App Lock is on, open the session when tapped and never
+  store or log titles.
+- **Smoother phone scrolling and faster relays**: computers now pick the lowest-latency n0 relay
+  automatically and fall back across relays if the relay changes. Phone scroll drags pipeline
+  batches instead of waiting one round trip at a time, and subscribed usage checks no longer stall
+  interactive replies.
+- **Reliability and resource fixes**: closes leaked sockets, tasks and stale remote streams across
+  the host, desktop app and phone. Desktop UI actions stay non-blocking on slow remote links, `agy`
+  plan reviews stay quiet in notifications, `~/` paths work on Windows, and theme files and
+  installs are hardened.
+
 ## 0.4.3 (2026-12-03)
 
 - The Windows desktop recognizes Ctrl+Shift+1, Ctrl+Shift+2 and Ctrl+Shift+/ for sidebar focus,
