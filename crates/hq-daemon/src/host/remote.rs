@@ -14,9 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hq_protocol::{DeviceKind, ErrorCode, Frame, RemoteDevice, Request, Response};
-use hq_remote::{ALPN, PAIRING_VALID_SECS, PairingCode, Relays};
+use hq_remote::{ALPN, PAIRING_VALID_SECS, PairingCode, RelayPick, Relays};
 use iroh::endpoint::Connection;
-use iroh::{Endpoint, SecretKey};
+use iroh::{Endpoint, RelayConfig, RelayUrl, SecretKey};
 
 use super::{Host, lock};
 use crate::session::Outgoing;
@@ -33,6 +33,21 @@ const MAX_STREAMS: usize = 64;
 /// Streams a paired phone may have open on one connection: its own, and one for sending an
 /// image while a session stays open (add-image-upload D9).
 const PHONE_STREAMS: usize = 2;
+/// How often the host re-measures n0's relays when `[remote] relays` is empty
+/// (fix-phone-scroll-latency D2).
+const RELAY_RECHECK: Duration = Duration::from_secs(10 * 60);
+/// How long the home relay must be unreachable before an early re-measure (D2).
+const RELAY_UNREACHABLE_WAIT: Duration = Duration::from_secs(30);
+/// How often the relay monitor polls `home_relay_status` in memory (no network I/O).
+const RELAY_STATUS_POLL: Duration = Duration::from_secs(5);
+
+fn relay_recheck_interval() -> Duration {
+    std::env::var("HQ_REMOTE_RELAY_CHECK_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(RELAY_RECHECK)
+}
 
 /// How long a code works: [`PAIRING_VALID_SECS`], or `HQ_REMOTE_PAIR_SECS` in tests.
 fn pairing_valid() -> Duration {
@@ -304,7 +319,28 @@ impl Host {
             .enable_all()
             .build()
             .map_err(|error| format!("cannot start the gateway's runtime: {error}"))?;
-        let endpoint = runtime.block_on(hq_remote::bind(secret, &relays, &[ALPN]))?;
+        // When no own relays are set, measure n0's relays by TCP connect time and home on
+        // the fastest (fix-phone-scroll-latency D2). Own relays and `HQ_REMOTE_RELAYS=none`
+        // skip the measure.
+        let (bind_relays, auto_relay) = match &relays {
+            Relays::Default => {
+                let n0 = hq_remote::default_n0_relays();
+                let measured = runtime.block_on(hq_remote::measure_relays(&n0));
+                match hq_remote::pick_relay(None, false, &measured) {
+                    RelayPick::Use { url, ms } => {
+                        self.log
+                            .line(&hq_remote::relay_log_line(Some((&url, ms)), &measured));
+                        (Relays::Custom(vec![url.clone()]), Some(Some(url)))
+                    }
+                    RelayPick::FallbackDefault => {
+                        self.log.line(&hq_remote::relay_log_line(None, &measured));
+                        (Relays::Default, Some(None))
+                    }
+                }
+            }
+            other => (other.clone(), None),
+        };
+        let endpoint = runtime.block_on(hq_remote::bind(secret, &bind_relays, &[ALPN]))?;
         let shared = Arc::new(Shared::default());
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let handle = runtime.handle().clone();
@@ -315,7 +351,7 @@ impl Host {
             thread::Builder::new()
                 .name("hq-remote".into())
                 .spawn(move || {
-                    runtime.block_on(accept_loop(host, endpoint, shared, stopped));
+                    runtime.block_on(accept_loop(host, endpoint, shared, auto_relay, stopped));
                 })
                 .map_err(|error| format!("cannot start the gateway: {error}"))?
         };
@@ -568,8 +604,11 @@ async fn accept_loop(
     host: Arc<Host>,
     endpoint: Endpoint,
     shared: Arc<Shared>,
+    auto_relay: Option<Option<RelayUrl>>,
     mut stopped: tokio::sync::oneshot::Receiver<()>,
 ) {
+    let relay_monitor = auto_relay
+        .map(|initial| tokio::spawn(monitor_relays(Arc::clone(&host), endpoint.clone(), initial)));
     loop {
         tokio::select! {
             _ = &mut stopped => break,
@@ -586,10 +625,79 @@ async fn accept_loop(
             }
         }
     }
+    if let Some(monitor) = relay_monitor {
+        monitor.abort();
+    }
     for (_, connection) in lock(&shared.connections).drain() {
         connection.close(0u32.into(), b"remote control stopped");
     }
     endpoint.close().await;
+}
+
+/// Periodically re-measures n0's relays (every 10 minutes and after 30 s without a connected
+/// home relay) and switches when another relay is strictly under two thirds of the current
+/// one's time or the current relay did not answer (fix-phone-scroll-latency D2).
+async fn monitor_relays(host: Arc<Host>, endpoint: Endpoint, mut current: Option<RelayUrl>) {
+    use iroh::Watcher as _;
+
+    let recheck = relay_recheck_interval();
+    let mut home = endpoint.home_relay_status();
+    let mut last_check = Instant::now();
+    let mut disconnected_since: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(RELAY_STATUS_POLL).await;
+        if endpoint.is_closed() {
+            break;
+        }
+        let connected = home.get().iter().any(|status| status.is_connected());
+        if connected {
+            disconnected_since = None;
+        } else if disconnected_since.is_none() {
+            disconnected_since = Some(Instant::now());
+        }
+        let unreachable =
+            disconnected_since.is_some_and(|since| since.elapsed() >= RELAY_UNREACHABLE_WAIT);
+        if !unreachable && last_check.elapsed() < recheck {
+            continue;
+        }
+        let n0 = hq_remote::default_n0_relays();
+        let measured = hq_remote::measure_relays(&n0).await;
+        last_check = Instant::now();
+        match hq_remote::pick_relay(current.as_ref(), unreachable, &measured) {
+            RelayPick::Use { url, ms } => {
+                if current.as_ref() != Some(&url) {
+                    endpoint
+                        .insert_relay(url.clone(), Arc::new(RelayConfig::from(url.clone())))
+                        .await;
+                    if let Some(old) = current.take() {
+                        endpoint.remove_relay(&old).await;
+                    } else {
+                        for relay in &n0 {
+                            if relay != &url {
+                                endpoint.remove_relay(relay).await;
+                            }
+                        }
+                    }
+                    current = Some(url.clone());
+                    disconnected_since = None;
+                    host.log
+                        .line(&hq_remote::relay_log_line(Some((&url, ms)), &measured));
+                }
+            }
+            RelayPick::FallbackDefault => {
+                if current.is_some() && unreachable {
+                    for relay in &n0 {
+                        endpoint
+                            .insert_relay(relay.clone(), Arc::new(RelayConfig::from(relay.clone())))
+                            .await;
+                    }
+                    current = None;
+                    disconnected_since = None;
+                    host.log.line(&hq_remote::relay_log_line(None, &measured));
+                }
+            }
+        }
+    }
 }
 
 /// One device's connection: pairing if needed, the welcome, then the proxy. A desktop

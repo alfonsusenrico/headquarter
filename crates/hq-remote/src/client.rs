@@ -18,6 +18,9 @@ use crate::{ALPN, PairingCode, Relays};
 
 /// How long dialling a host may take before it counts as unreachable.
 const DIAL_WAIT: Duration = Duration::from_secs(15);
+/// Shorter timeout for the stored-relay attempt when an n0 multi-relay fallback is available,
+/// so a moved host is reached well within 15 seconds (fix-phone-scroll-latency D3).
+const STORED_RELAY_DIAL_WAIT: Duration = Duration::from_secs(8);
 /// How long the gateway and the host have to answer the handshake.
 const ANSWER_WAIT: Duration = Duration::from_secs(15);
 
@@ -43,6 +46,21 @@ impl HostAddress {
         let host: PublicKey = self.id.parse().ok()?;
         let mut addr = EndpointAddr::new(host);
         if let Some(relay) = self.relay.as_deref().and_then(|relay| relay.parse().ok()) {
+            addr = addr.with_relay_url(relay);
+        }
+        for ip in self.addrs.iter().filter_map(|ip| ip.parse().ok()) {
+            addr = addr.with_ip_addr(ip);
+        }
+        Some(addr)
+    }
+
+    /// Fallback address naming all of n0's public relays when the stored relay is one of n0's
+    /// (fix-phone-scroll-latency D3). Own relays return `None` and are dialled alone.
+    fn fallback_endpoint_addr(&self) -> Option<EndpointAddr> {
+        let relays = crate::fallback_relays(self.relay.as_deref())?;
+        let host: PublicKey = self.id.parse().ok()?;
+        let mut addr = EndpointAddr::new(host);
+        for relay in relays {
             addr = addr.with_relay_url(relay);
         }
         for ip in self.addrs.iter().filter_map(|ip| ip.parse().ok()) {
@@ -351,7 +369,8 @@ impl Link {
     }
 
     /// Dials, opens the control stream with `first` (a `Hello` or a `Pair`), and reads the
-    /// gateway's welcome and the host's.
+    /// gateway's welcome and the host's. When the stored relay is one of n0's and cannot reach
+    /// the host, dials again naming all of n0's relays (fix-phone-scroll-latency D3).
     fn connect(&self, first: Request) -> Result<Welcome, LinkError> {
         let close_gen = self.inner.closed_gen.load(Ordering::SeqCst);
         let address = self.address();
@@ -359,11 +378,30 @@ impl Link {
             .endpoint_addr()
             .ok_or_else(|| LinkError::Unreachable("the host's key is not valid".into()))?;
         let endpoint = self.inner.shared.endpoint()?;
-        let (connection, control, welcome) = self
-            .inner
-            .shared
-            .runtime
-            .block_on(greet(&endpoint, addr, first))?;
+        let fallback = address.fallback_endpoint_addr();
+        let first_wait = if fallback.is_some() {
+            STORED_RELAY_DIAL_WAIT
+        } else {
+            DIAL_WAIT
+        };
+        let (connection, control, welcome) = match self.inner.shared.runtime.block_on(greet(
+            &endpoint,
+            addr,
+            first.clone(),
+            first_wait,
+        )) {
+            Ok(connected) => connected,
+            Err(LinkError::Unreachable(error)) => {
+                let Some(fallback) = fallback else {
+                    return Err(LinkError::Unreachable(error));
+                };
+                self.inner
+                    .shared
+                    .runtime
+                    .block_on(greet(&endpoint, fallback, first, DIAL_WAIT))?
+            }
+            Err(error) => return Err(error),
+        };
         let mut slot = lock(&self.inner.live);
         if self.inner.closed_gen.load(Ordering::SeqCst) != close_gen {
             connection.close(0u32.into(), b"bye");
@@ -419,8 +457,9 @@ async fn greet(
     endpoint: &Endpoint,
     addr: EndpointAddr,
     first: Request,
+    dial_wait: Duration,
 ) -> Result<(Connection, SendStream, Welcome), LinkError> {
-    let connection = tokio::time::timeout(DIAL_WAIT, endpoint.connect(addr, ALPN))
+    let connection = tokio::time::timeout(dial_wait, endpoint.connect(addr, ALPN))
         .await
         .map_err(|_| LinkError::Unreachable("the host did not answer".into()))?
         .map_err(|error| LinkError::Unreachable(error.to_string()))?;
@@ -640,5 +679,28 @@ mod tests {
         assert_eq!(address.id, key.public().to_string());
         let addr = address.endpoint_addr().unwrap();
         assert_eq!(addr.id, key.public());
+    }
+
+    #[test]
+    fn fallback_address_names_all_n0_relays_and_leaves_own_relays_alone() {
+        let key = SecretKey::generate();
+        let n0 = HostAddress {
+            id: key.public().to_string(),
+            relay: Some("https://euc1-1.relay.n0.iroh.link./".into()),
+            addrs: Vec::new(),
+        };
+        if std::env::var("HQ_REMOTE_RELAYS").as_deref() != Ok("none") {
+            let fallback = n0.fallback_endpoint_addr().expect("n0 fallback");
+            assert_eq!(
+                fallback.relay_urls().count(),
+                crate::default_n0_relays().len()
+            );
+        }
+        let own = HostAddress {
+            id: key.public().to_string(),
+            relay: Some("https://relay.example.com/".into()),
+            addrs: Vec::new(),
+        };
+        assert!(own.fallback_endpoint_addr().is_none());
     }
 }

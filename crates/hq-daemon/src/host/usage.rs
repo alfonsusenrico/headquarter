@@ -194,9 +194,26 @@ impl Host {
             .any(|subscriber| subscriber.usage)
     }
 
-    /// `Usage`: reads Codex first when it has never been read or the reading is due,
-    /// so `hq usage` is current without an app open.
-    pub(super) fn usage(&self) -> Vec<AgentUsage> {
+    /// `Usage`: for one-shot callers (such as `hq usage`), reads Codex synchronously when it
+    /// has never been read or the interval passed so the answer is current without an app open.
+    /// Subscribers (desktop and phone, which receive `UsageChanged`) never block on subprocess
+    /// reads: due refreshes kick off in the background so scroll pacing and UI queries stay
+    /// immediate.
+    pub(super) fn usage(self: &Arc<Self>, subscribed: bool) -> Vec<AgentUsage> {
+        if subscribed {
+            let codex_due = self.agent_wanted(Agent::Codex) && {
+                let book = lock(&self.usage);
+                !book.codex_reading
+                    && book
+                        .codex_started
+                        .is_none_or(|started| started.elapsed() >= self.usage_interval)
+            };
+            if codex_due {
+                self.start_codex_read();
+            }
+            self.start_claude_account_read_when_due();
+            return self.usage_report();
+        }
         let run_codex = self.agent_wanted(Agent::Codex) && {
             let mut book = lock(&self.usage);
             let due = !book.codex_reading
@@ -514,7 +531,7 @@ impl Host {
         if !self.agent_wanted(Agent::Claude) {
             return false;
         }
-        let run = {
+        let due = {
             let mut book = lock(&self.usage);
             let due = book
                 .claude_account_read
@@ -524,7 +541,7 @@ impl Host {
             }
             due
         };
-        if !run {
+        if !due {
             return false;
         }
         let account = self
@@ -535,6 +552,43 @@ impl Host {
         let changed = book.claude_account != account;
         book.claude_account = account;
         changed
+    }
+
+    /// Background variant for subscribed `Usage` callers so `claude auth status` never blocks
+    /// a live client stream.
+    fn start_claude_account_read_when_due(self: &Arc<Self>) {
+        if !self.agent_wanted(Agent::Claude) {
+            return;
+        }
+        let due = {
+            let mut book = lock(&self.usage);
+            let due = book
+                .claude_account_read
+                .is_none_or(|read| read.elapsed() >= self.usage_interval);
+            if due {
+                book.claude_account_read = Some(Instant::now());
+            }
+            due
+        };
+        if !due {
+            return;
+        }
+        let host = Arc::clone(self);
+        thread::spawn(move || {
+            let account = host
+                .resolve_agent(Agent::Claude)
+                .ok()
+                .and_then(|path| quota::read_claude_account(&path, CLAUDE_ACCOUNT_TIMEOUT));
+            let changed = {
+                let mut book = lock(&host.usage);
+                let changed = book.claude_account != account;
+                book.claude_account = account;
+                changed
+            };
+            if changed {
+                host.broadcast_usage();
+            }
+        });
     }
 
     /// Whether the Claude snapshot changed since the last check.
