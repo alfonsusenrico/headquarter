@@ -239,7 +239,7 @@ impl Host {
             Ok(folder) => folder,
             Err(reason) => return self.not_checked(agent, "status", &reason),
         };
-        match reports_at_start(executable, args, &folder) {
+        match reports_at_start(agent, executable, args, &folder) {
             Start::Reported => CheckResult::Ok,
             Start::TrustAsked => {
                 self.not_checked(agent, "status", "the folder's trust question was shown")
@@ -359,7 +359,7 @@ fn result_text(result: CheckResult) -> &'static str {
 
 /// Starts `program` in a terminal no one sees, answers its terminal's questions, and
 /// waits for a root OSC 7501 report in any state; then hangs it up (D2).
-fn reports_at_start(program: &Path, args: &[&str], folder: &Path) -> Start {
+fn reports_at_start(agent: Agent, program: &Path, args: &[&str], folder: &Path) -> Start {
     let pair = match native_pty_system().openpty(PtySize {
         rows: ROWS,
         cols: COLUMNS,
@@ -376,6 +376,9 @@ fn reports_at_start(program: &Path, args: &[&str], folder: &Path) -> Start {
         command.env_remove(marker);
     }
     command.env("TERM", "xterm-256color");
+    if agent == Agent::Claude {
+        command.env("CLAUDE_CODE_NO_FLICKER", "0");
+    }
     command.env("PATH", hq_discovery::shell::agent_path(program));
     let mut child = match pair.slave.spawn_command(command) {
         Ok(child) => child,
@@ -386,7 +389,12 @@ fn reports_at_start(program: &Path, args: &[&str], folder: &Path) -> Start {
         (Ok(reader), Ok(writer)) => watch_start(reader, writer),
         (Err(error), _) | (_, Err(error)) => Start::NotStarted(format!("pty: {error}")),
     };
-    let _ = child.kill();
+    // Send SIGHUP without portable-pty's 200 ms SIGKILL so EXIT_WAIT runs before force_kill.
+    if let Some(pid) = child.process_id() {
+        let _ = external::hangup(pid);
+    } else {
+        let _ = child.clone_killer().kill();
+    }
     let deadline = Instant::now() + EXIT_WAIT;
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -467,7 +475,10 @@ mod tests {
             "reports",
             r"printf '\033]7501;state=idle:app=stand-in\007'; sleep 30",
         );
-        assert_eq!(reports_at_start(&agent, &[], &dir), Start::Reported);
+        assert_eq!(
+            reports_at_start(Agent::Codex, &agent, &[], &dir),
+            Start::Reported
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -477,7 +488,10 @@ mod tests {
             "agytrust",
             r"printf 'Trust this folder?\r\n'; sleep 0.2; printf '\033]7501;state=blocked:kind=permission\007'; sleep 30",
         );
-        assert_eq!(reports_at_start(&agent, &[], &dir), Start::Reported);
+        assert_eq!(
+            reports_at_start(Agent::Agy, &agent, &[], &dir),
+            Start::Reported
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -488,7 +502,10 @@ mod tests {
             r"printf '\033]7501;state=working:id=task-1\007'; printf 'Do you trust the files in this folder?\r\n'; sleep 30",
         );
         let started = Instant::now();
-        assert_eq!(reports_at_start(&agent, &[], &dir), Start::TrustAsked);
+        assert_eq!(
+            reports_at_start(Agent::Codex, &agent, &[], &dir),
+            Start::TrustAsked
+        );
         assert!(
             started.elapsed() < START_WAIT,
             "a trust question shortens the wait"
@@ -499,7 +516,49 @@ mod tests {
     #[test]
     fn an_agent_that_exits_without_reporting_fails() {
         let (dir, agent) = script("silent", "echo starting; exit 0");
-        assert_eq!(reports_at_start(&agent, &[], &dir), Start::Silent);
+        assert_eq!(
+            reports_at_start(Agent::Codex, &agent, &[], &dir),
+            Start::Silent
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reports_at_start_waits_for_hangup_exit_before_force_kill() {
+        // Takes 400 ms after SIGHUP: portable-pty's 200 ms SIGKILL would cut this short.
+        let (dir, agent) = script(
+            "graceful",
+            r#"trap 'sleep 0.4; printf clean > "$PWD/exited"; exit 0' HUP
+printf '\033]7501;state=idle:app=stand-in\007'
+while :; do sleep 0.05; done"#,
+        );
+        assert_eq!(
+            reports_at_start(Agent::Claude, &agent, &[], &dir),
+            Start::Reported
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("exited")).ok().as_deref(),
+            Some("clean"),
+            "probe must allow SIGHUP cleanup within EXIT_WAIT instead of SIGKILL at 200 ms"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn claude_probe_sets_no_flicker_env() {
+        let (dir, agent) = script(
+            "noflicker",
+            r#"printf '%s' "${CLAUDE_CODE_NO_FLICKER:-unset}" > "$PWD/env"
+printf '\033]7501;state=idle:app=claude\007'"#,
+        );
+        assert_eq!(
+            reports_at_start(Agent::Claude, &agent, &[], &dir),
+            Start::Reported
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("env")).ok().as_deref(),
+            Some("0")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

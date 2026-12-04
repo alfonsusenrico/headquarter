@@ -201,8 +201,9 @@ impl Workspace {
                     initials,
                     total,
                     waiting,
+                    unread,
                     color,
-                } => self.render_rail_chip(id, name, initials, total, waiting, color, cx),
+                } => self.render_rail_chip(id, name, initials, total, waiting, unread, color, cx),
                 RailItem::Line => div()
                     .my(px(6.))
                     .mx(px(8.))
@@ -222,11 +223,14 @@ impl Workspace {
         let chrome = self.theme.chrome;
         let active = self.shown_id() == Some(row.id.as_str());
         let needs_you = row.glyph == model::Glyph::NeedsYou;
+        let unread = row.glyph == model::Glyph::IdleUnread;
         let mut hover = hsla(chrome.selected);
         hover.a = 0.55;
         let mut tooltip = format!("{}\n{}", row.title, row.path);
         if needs_you {
             tooltip.push_str("\nNeeds you");
+        } else if unread {
+            tooltip.push_str("\nUnread reply");
         }
         if row.dimmed() {
             tooltip.push_str("\nInactive");
@@ -255,6 +259,16 @@ impl Workspace {
             .on_click(cx.listener(move |this, _, window, cx| this.open(&open_id, window, cx)));
         if needs_you {
             cell = cell.border_2().border_color(hsla(chrome.glyph_amber));
+        } else if unread {
+            cell = cell.child(
+                div()
+                    .absolute()
+                    .top(px(5.))
+                    .right(px(5.))
+                    .size(px(7.))
+                    .rounded(px(4.))
+                    .bg(hsla(chrome.accent)),
+            );
         }
         if active {
             cell = cell.bg(hsla(chrome.selected)).child(
@@ -279,6 +293,7 @@ impl Workspace {
         initials: String,
         total: usize,
         waiting: bool,
+        unread: usize,
         color: hq_protocol::GroupColor,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -298,6 +313,10 @@ impl Workspace {
                 .count();
             tooltip.push_str(&format!(", {}", model::needing_note(needing)));
         }
+        if unread > 0 {
+            tooltip.push_str(&format!(", {}", model::unread_note(unread)));
+        }
+        let has_unread = !waiting && unread > 0;
         div()
             .id(SharedString::from(format!("rail-chip-{id}")))
             .h(px(32.))
@@ -317,6 +336,7 @@ impl Workspace {
                 waiting
                     .then(|| groups::waiting_dot(self.motion_phase(groups::WAITING_CYCLE), chrome)),
             )
+            .children(has_unread.then(|| groups::unread_dot(chrome)))
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)

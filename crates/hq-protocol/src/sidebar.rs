@@ -13,6 +13,9 @@ pub struct Layout<'a> {
     /// Sessions needing the owner, longest waiting first; also listed in their group or
     /// the ungrouped list.
     pub needs_you: Vec<&'a SessionInfo>,
+    /// Live sessions that finished a turn and have not been read yet, newest first; also
+    /// listed in their group or the ungrouped list.
+    pub replied: Vec<&'a SessionInfo>,
     /// The owner's groups, in the owner's order, including empty ones.
     pub groups: Vec<GroupSection<'a>>,
     /// Sidebar sessions in no group (or in a group that no longer exists), in
@@ -28,6 +31,7 @@ pub struct GroupSection<'a> {
     /// The group's sessions, in [`band`] order, most recently active first within each.
     pub sessions: Vec<&'a SessionInfo>,
     pub needing: usize,
+    pub unread: usize,
 }
 
 impl Layout<'_> {
@@ -102,6 +106,14 @@ pub fn untitled_id(session: &SessionInfo) -> Option<&str> {
 /// that terminal's to answer, so it never counts (ext-rows-without-status).
 pub fn needs_you(session: &SessionInfo) -> bool {
     session.external.is_none() && session.status == Status::NeedsYou
+}
+
+/// Whether the session finished a turn and has not been read yet.
+pub fn done_unread(session: &SessionInfo) -> bool {
+    session.external.is_none()
+        && !session.starting
+        && session.live
+        && session.status == Status::DoneUnread
 }
 
 /// What a session at its prompt shows beside its status (add-background-work-status D4):
@@ -199,6 +211,18 @@ pub fn layout<'a>(
         .collect();
     needing.sort_by_key(|session| (session.last_activity_at, session.id.as_str()));
 
+    let mut replied: Vec<&SessionInfo> = members
+        .iter()
+        .copied()
+        .filter(|session| done_unread(session))
+        .collect();
+    replied.sort_by_key(|session| {
+        (
+            std::cmp::Reverse(session.last_activity_at),
+            session.id.as_str(),
+        )
+    });
+
     let sections: Vec<GroupSection<'_>> = groups
         .iter()
         .map(|group| {
@@ -210,6 +234,10 @@ pub fn layout<'a>(
             GroupSection {
                 group,
                 needing: sessions.iter().filter(|session| needs_you(session)).count(),
+                unread: sessions
+                    .iter()
+                    .filter(|session| done_unread(session))
+                    .count(),
                 sessions,
             }
         })
@@ -235,6 +263,7 @@ pub fn layout<'a>(
     }
     Layout {
         needs_you: needing,
+        replied,
         groups: sections,
         ungrouped,
         folders,
@@ -523,6 +552,35 @@ mod tests {
         only.in_sidebar = false;
         let sessions = [only];
         let layout = layout(&sessions, &[], None);
-        assert!(layout.needs_you.is_empty() && layout.ungrouped.is_empty());
+        assert!(
+            layout.needs_you.is_empty() && layout.replied.is_empty() && layout.ungrouped.is_empty()
+        );
+    }
+
+    #[test]
+    fn replied_lists_done_unread_newest_first_and_counts_per_group() {
+        let mut older = session("older", "/w", Status::DoneUnread, 10);
+        older.group = Some(1);
+        let mut newer = session("newer", "/w", Status::DoneUnread, 30);
+        newer.group = Some(1);
+        let mut inactive = session("ended", "/w", Status::DoneUnread, 40);
+        inactive.live = false;
+        let mut external = session("ext", "/w", Status::DoneUnread, 50);
+        external.external = Some(External {
+            pid: Some(42),
+            status: Some(Status::DoneUnread),
+            background: false,
+        });
+        let groups = [GroupInfo {
+            id: 1,
+            name: "Core".into(),
+            collapsed: true,
+            color: None,
+        }];
+        let sessions = [older, newer, inactive, external];
+        let layout = layout(&sessions, &groups, None);
+        let ids: Vec<&str> = layout.replied.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["newer", "older"]);
+        assert_eq!(layout.groups[0].unread, 2);
     }
 }

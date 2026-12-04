@@ -24,8 +24,8 @@ const DETAILS_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) struct DetailsBook {
     /// What agents reported themselves (Claude's status line), by session id.
     reported: HashMap<String, SessionDetails>,
-    /// Followed Codex rollouts, by session id.
-    rollouts: HashMap<String, CodexRollout>,
+    /// Followed Codex rollouts with their bound conversation id, by session id.
+    rollouts: HashMap<String, (String, CodexRollout)>,
     /// The details last sent for each session, so unchanged ones are not sent again.
     sent: HashMap<String, SessionDetails>,
 }
@@ -120,7 +120,7 @@ impl Host {
 
     /// Gathers the session's details and sends them to its followers when they changed,
     /// or always with `force` (a client just started following).
-    fn send_details(&self, session: &str, force: bool) {
+    pub(super) fn send_details(&self, session: &str, force: bool) {
         let Ok(info) = self.info(session) else {
             return;
         };
@@ -159,19 +159,76 @@ fn codex_details(
     session: &str,
     conversation: Option<&str>,
 ) -> SessionDetails {
-    if !book.rollouts.contains_key(session) {
-        let Some(path) = conversation.and_then(|conversation| {
-            hq_signals::paths::codex_home().and_then(|home| codex_rollout(&home, conversation))
-        }) else {
+    let home = hq_signals::paths::codex_home();
+    codex_details_in(book, session, conversation, home.as_deref())
+}
+
+fn codex_details_in(
+    book: &mut DetailsBook,
+    session: &str,
+    conversation: Option<&str>,
+    codex_home: Option<&Path>,
+) -> SessionDetails {
+    let Some(conversation) = conversation else {
+        book.rollouts.remove(session);
+        return SessionDetails::default();
+    };
+    let stale = book
+        .rollouts
+        .get(session)
+        .is_none_or(|(bound, _)| bound != conversation);
+    if stale {
+        book.rollouts.remove(session);
+        let Some(path) = codex_home.and_then(|home| codex_rollout(home, conversation)) else {
             return SessionDetails::default();
         };
-        book.rollouts
-            .insert(session.to_owned(), CodexRollout::new(path));
+        book.rollouts.insert(
+            session.to_owned(),
+            (conversation.to_owned(), CodexRollout::new(path)),
+        );
     }
-    let rollout = book
+    let (_, rollout) = book
         .rollouts
         .get_mut(session)
         .expect("inserted above when missing");
     rollout.poll();
     rollout.details().clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_details_rebinds_rollout_when_conversation_changes() {
+        let dir = std::env::temp_dir().join(format!("hq-codex-rebind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let day = dir.join("sessions").join("2026").join("12").join("04");
+        std::fs::create_dir_all(&day).unwrap();
+        let old = day.join("rollout-2026-12-04T01-00-00-conv-old.jsonl");
+        let fresh = day.join("rollout-2026-12-04T01-05-00-conv-new.jsonl");
+        std::fs::write(
+            &old,
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.1-codex\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &fresh,
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.3-codex\"}}\n",
+        )
+        .unwrap();
+
+        let mut book = DetailsBook::default();
+        let first = codex_details_in(&mut book, "s1", Some("conv-old"), Some(&dir));
+        assert_eq!(first.model.as_deref(), Some("gpt-5.1-codex"));
+
+        let second = codex_details_in(&mut book, "s1", Some("conv-new"), Some(&dir));
+        assert_eq!(
+            second.model.as_deref(),
+            Some("gpt-5.3-codex"),
+            "switching conversation after Codex /new must rebind rollout instead of reading old file"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

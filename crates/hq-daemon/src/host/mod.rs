@@ -458,7 +458,12 @@ impl Spawned {
 }
 
 fn reap_child(mut child: Box<dyn Child + Send + Sync>) {
-    let _ = child.kill();
+    // Send SIGHUP without portable-pty's 200 ms SIGKILL so the 2 s grace period runs.
+    if let Some(pid) = child.process_id() {
+        let _ = external::hangup(pid);
+    } else {
+        let _ = child.clone_killer().kill();
+    }
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -2166,12 +2171,16 @@ impl Host {
                 hosted.id
             ));
         }
-        if status == Status::DoneUnread {
-            self.resolve_conversation(hosted);
+        let finished_turn = change.previous == Some(Status::Working)
+            && matches!(status, Status::DoneUnread | Status::Done);
+        if status == Status::DoneUnread || finished_turn {
+            if hosted.agent == Agent::Codex && finished_turn {
+                self.refresh_codex_conversation(hosted);
+            } else {
+                self.resolve_conversation(hosted);
+            }
         }
-        if change.previous == Some(Status::Working)
-            && matches!(status, Status::DoneUnread | Status::Done)
-        {
+        if finished_turn {
             match hosted.agent {
                 Agent::Codex => self.codex_turn_ended(),
                 Agent::Agy => self.agy_turn_ended(),
@@ -2179,6 +2188,50 @@ impl Host {
             }
         }
         self.broadcast(&hosted.id);
+    }
+
+    /// Re-checks a hosted Codex session's active rollout after a completed turn so `/new`
+    /// rebinds `agent_session_id`, header details, and future `Resume` without stealing a
+    /// rollout already owned by another live Codex session in the same folder.
+    fn refresh_codex_conversation(&self, hosted: &Arc<Hosted>) {
+        let started_secs = hosted.started_at_ms / 1000;
+        let Some(found) = external::codex_conversation(&hosted.cwd, started_secs) else {
+            if !*lock(&hosted.conversation_known) {
+                self.log
+                    .line(&format!("conversation not found id={}", hosted.id));
+            }
+            return;
+        };
+        let (current, owned_by_other_live) = {
+            let live_ids: HashSet<String> = lock(&self.live).keys().cloned().collect();
+            let store = lock(&self.store);
+            let current = store
+                .get(&hosted.id)
+                .ok()
+                .flatten()
+                .and_then(|row| row.agent_session_id);
+            let owned_by_other_live = store
+                .find_by_conversation(Agent::Codex, &found)
+                .ok()
+                .flatten()
+                .is_some_and(|other| other.id != hosted.id && live_ids.contains(&other.id));
+            (current, owned_by_other_live)
+        };
+        if owned_by_other_live {
+            return;
+        }
+        let was_known = *lock(&hosted.conversation_known);
+        *lock(&hosted.conversation_known) = true;
+        if current.as_deref() == Some(found.as_str()) {
+            return;
+        }
+        self.record_conversation(Agent::Codex, &hosted.id, &found);
+        self.log.line(&format!(
+            "conversation {} id={}",
+            if was_known { "updated" } else { "found" },
+            hosted.id
+        ));
+        self.send_details(&hosted.id, false);
     }
 
     /// Looked up after each completed turn until found: an agent writes its

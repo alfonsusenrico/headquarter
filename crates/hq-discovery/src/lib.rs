@@ -7,6 +7,7 @@ pub mod folders;
 pub mod platform;
 pub mod search;
 pub mod shell;
+pub mod update;
 
 pub use agents::{KNOWN_AGENTS, KnownAgent, MarkSource, known};
 pub use platform::Platform;

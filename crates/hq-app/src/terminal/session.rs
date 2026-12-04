@@ -26,6 +26,18 @@ const INITIAL_SIZE: GridSize = GridSize {
 /// How long to wait for the pane's first layout before attaching at `INITIAL_SIZE`.
 const LAYOUT_WAIT: Duration = Duration::from_millis(500);
 
+/// Bounds one UI-thread drain of queued PTY frames so streaming bursts coalesce into a
+/// single redraw without starving input events.
+const MAX_BATCH_EVENTS: usize = 64;
+const MAX_BATCH_BYTES: usize = 256 * 1024;
+
+fn incoming_bytes(item: &Incoming) -> usize {
+    match item {
+        Incoming::Output(bytes) => bytes.len(),
+        _ => 0,
+    }
+}
+
 enum Incoming {
     Connected(hq_client::Writer),
     Output(Vec<u8>),
@@ -139,9 +151,22 @@ impl TerminalSession {
             let _ = this.update(cx, |session, _| session.start(INITIAL_SIZE));
         });
         let reader = cx.spawn(async move |this, cx| {
-            while let Some(incoming) = rx.next().await {
+            let mut batch = Vec::with_capacity(8);
+            while let Some(first) = rx.next().await {
+                batch.clear();
+                let mut bytes = incoming_bytes(&first);
+                batch.push(first);
+                while batch.len() < MAX_BATCH_EVENTS && bytes < MAX_BATCH_BYTES {
+                    match rx.try_recv() {
+                        Ok(item) => {
+                            bytes += incoming_bytes(&item);
+                            batch.push(item);
+                        }
+                        Err(_) => break,
+                    }
+                }
                 if this
-                    .update(cx, |session, cx| session.receive(incoming, cx))
+                    .update(cx, |session, cx| session.receive_batch(&mut batch, cx))
                     .is_err()
                 {
                     break;
@@ -180,6 +205,13 @@ impl TerminalSession {
         let shell = self.shell;
         let (cols, rows) = (clamp(size.columns), clamp(size.rows));
         std::thread::spawn(move || run_connection(&host, &session_id, shell, cols, rows, &tx));
+    }
+
+    fn receive_batch(&mut self, batch: &mut Vec<Incoming>, cx: &mut Context<Self>) {
+        for incoming in batch.drain(..) {
+            self.receive(incoming, cx);
+        }
+        cx.notify();
     }
 
     fn receive(&mut self, incoming: Incoming, cx: &mut Context<Self>) {
@@ -245,7 +277,6 @@ impl TerminalSession {
                 self.writer = None;
             }
         }
-        cx.notify();
     }
 
     fn send(&self, frame: &Frame) -> bool {

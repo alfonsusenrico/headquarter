@@ -4,6 +4,7 @@
 // A window app on Windows: without this, starting it opens a console window too.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agent_updates;
 mod app_log;
 mod app_state;
 mod header;

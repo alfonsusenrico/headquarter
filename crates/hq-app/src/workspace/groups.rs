@@ -640,7 +640,7 @@ impl Workspace {
         id: i64,
         name: &str,
         (total, beside_note): (usize, Option<&str>),
-        needing: usize,
+        (needing, unread): (usize, usize),
         collapsed: bool,
         colors: (GroupColor, Option<GroupColor>),
         cx: &mut Context<Self>,
@@ -683,8 +683,10 @@ impl Workspace {
         };
         let hover_key = format!("group-{id}");
         // A collapsed group hides its rows, so a session waiting there shows as a
-        // fading amber dot and an amber edge on the header (D5, option A).
+        // fading amber dot and bar (D5); otherwise an unread reply shows a steady
+        // accent dot and bar with zero animation frames.
         let waiting = collapsed && needing > 0;
+        let has_unread = collapsed && !waiting && unread > 0;
         let dragged = DraggedGroup {
             id,
             name: name.to_owned(),
@@ -723,6 +725,7 @@ impl Workspace {
                     })),
             )
             .children(waiting.then(|| waiting_dot(self.motion_phase(WAITING_CYCLE), chrome)))
+            .children(has_unread.then(|| unread_dot(chrome)))
             .child(label)
             .child(
                 div()
@@ -763,7 +766,15 @@ impl Workspace {
                 }),
             );
         if waiting {
-            let note = model::needing_note(needing);
+            let note = if unread > 0 {
+                format!(
+                    "{} · {}",
+                    model::needing_note(needing),
+                    model::unread_note(unread)
+                )
+            } else {
+                model::needing_note(needing)
+            };
             header = header
                 .child(
                     div()
@@ -774,6 +785,20 @@ impl Workspace {
                         .w(px(2.))
                         .rounded(px(1.))
                         .bg(hsla(chrome.glyph_amber)),
+                )
+                .tooltip(move |window, cx| Tooltip::new(note.clone()).build(window, cx));
+        } else if has_unread {
+            let note = model::unread_note(unread);
+            header = header
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(6.))
+                        .bottom(px(6.))
+                        .w(px(2.))
+                        .rounded(px(1.))
+                        .bg(hsla(chrome.accent)),
                 )
                 .tooltip(move |window, cx| Tooltip::new(note.clone()).build(window, cx));
         }
@@ -980,6 +1005,16 @@ pub(super) fn waiting_dot(phase: Option<f32>, chrome: Chrome) -> AnyElement {
             .into_any_element(),
         None => dot.into_any_element(),
     }
+}
+
+/// The steady accent dot indicating unread replies without animation wakeups.
+pub(super) fn unread_dot(chrome: Chrome) -> AnyElement {
+    div()
+        .flex_none()
+        .size(px(7.))
+        .rounded(px(4.))
+        .bg(hsla(chrome.accent))
+        .into_any_element()
 }
 
 /// The hover group name of a group header, so its "⋯" shows while it is hovered.

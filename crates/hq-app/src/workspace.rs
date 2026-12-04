@@ -29,9 +29,11 @@ use hq_signals::details::SessionDetails;
 use hq_signals::event::Agent;
 use hq_signals::status::Status;
 
+use crate::agent_updates;
 use crate::app_state::SidebarState;
 use crate::marks::{self, Marks};
 use crate::menus;
+use crate::modal::agent_update::{AgentUpdateEvent, AgentUpdateModal};
 use crate::modal::new_session::{HostFolders, NewEvent, NewSession, Provider};
 use crate::modal::open_sessions::{OpenEvent, OpenSessions};
 use crate::modal::shortcuts::{ShortcutsEvent, ShortcutsWindow};
@@ -68,8 +70,11 @@ use groups::{DraggedSession, GroupRename};
 
 /// How far a group's rows sit in from its header, where the group's colour line runs.
 const GROUP_LINE_INDENT: f32 = 12.0;
-/// Ages ("3m") are redrawn this often.
-const CLOCK: Duration = Duration::from_secs(30);
+/// Minimum and maximum sleep for the sidebar relative-age clock.
+const CLOCK_MIN: Duration = Duration::from_secs(1);
+const CLOCK_MAX: Duration = Duration::from_secs(3_600);
+/// Cap for the clock while usage details (which show minute-level update ages) are open.
+const CLOCK_USAGE_MAX: Duration = Duration::from_secs(60);
 const ROW_HEIGHT: f32 = 40.0;
 /// The gap between the parts of a row or group header.
 const ROW_GAP: f32 = 8.0;
@@ -145,6 +150,11 @@ enum Modal {
     /// The theme creator's side panel; it draws its own full-window layer.
     Creator {
         view: Entity<ThemeCreator>,
+        _events: Subscription,
+    },
+    /// Local coding-agent CLI updater modal (`add-agent-updater`).
+    AgentUpdate {
+        view: Entity<AgentUpdateModal>,
         _events: Subscription,
     },
 }
@@ -277,6 +287,8 @@ pub struct Workspace {
     /// The pointer is over the sidebar or the rail: rows hold their places
     /// (add-working-sessions-first D2).
     sidebar_pointer: bool,
+    /// Whether the compact "Replied" strip above groups is folded (Option A).
+    replied_collapsed: bool,
     /// The rows last shown, by [`model::row_key`], for holding them still.
     shown_rows: RefCell<Vec<String>>,
     /// The latest start failure already notified per host (Unix milliseconds).
@@ -307,8 +319,13 @@ pub struct Workspace {
     check_updates: bool,
     /// New releases and the update in progress (add-in-app-update).
     updates: update::Updates,
-    _reload: Task<()>,
-    _clock: Task<()>,
+    /// Detected local agent CLI install methods and daily upstream version checks.
+    agent_updates: agent_updates::AgentUpdateSnapshot,
+    /// Whether the window is currently visible; timers and animations pause while hidden.
+    window_visible: bool,
+    reload: Option<Task<()>>,
+    clock: Option<Task<()>>,
+    clock_deadline: Option<Instant>,
     /// The agent whose usage details are open.
     usage_open: Option<Agent>,
     /// The Remote Control window, while open (add-remote-gateway D12).
@@ -357,38 +374,20 @@ impl Workspace {
             cx.notify();
         })
         .detach();
-        // The host scans for outside sessions less often while nobody can see them.
-        cx.observe_window_visibility(window, |this, visibility, _, _| {
+        // The host scans for outside sessions less often while nobody can see them, and
+        // the window pauses its own periodic timers and sidebar motion while hidden.
+        cx.observe_window_visibility(window, |this, visibility, window, cx| {
+            let visible = visibility.is_visible();
             for control in this.hosts.controls.values() {
-                control.set_visible(visibility.is_visible());
+                control.set_visible(visible);
             }
+            this.set_window_visible(visible, window, cx);
         })
         .detach();
         cx.observe_window_bounds(window, |this, window, cx| {
             this.schedule_window_save(window, cx);
         })
         .detach();
-        let reload = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(settings::RELOAD_INTERVAL)
-                    .await;
-                let reloaded = this.update_in(cx, |workspace, window, cx| {
-                    workspace.reload_settings(window, cx);
-                });
-                if reloaded.is_err() {
-                    break;
-                }
-            }
-        });
-        let clock = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(CLOCK).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        });
         let workspace_entity = cx.entity();
         let sidebar_view = cx.new(|cx| sidebar_view::SidebarView::new(&workspace_entity, cx));
         let mut workspace = Workspace {
@@ -446,6 +445,7 @@ impl Workspace {
             resume_failed: None,
             pane_focus: cx.focus_handle(),
             sidebar_pointer: false,
+            replied_collapsed: false,
             shown_rows: RefCell::new(Vec::new()),
             start_failures_told: crate::app_state::path()
                 .map(|path| crate::app_state::load_start_failures_told_by_host(&path))
@@ -465,9 +465,12 @@ impl Workspace {
             notifications: hq_config::Notifications::default(),
             check_updates: true,
             updates: update::Updates::new(),
+            agent_updates: agent_updates::AgentUpdateSnapshot::default(),
             watcher,
-            _reload: reload,
-            _clock: clock,
+            window_visible: true,
+            reload: None,
+            clock: None,
+            clock_deadline: None,
             usage_open: None,
             remote_window: None,
             host_menu_open: false,
@@ -499,12 +502,17 @@ impl Workspace {
         });
         workspace.listen_for_notification_clicks(window, cx);
         workspace.follow_every_host(window, cx);
+        if crate::hosts::has_local_host() {
+            workspace.refresh_agent_updates(false, cx);
+        }
         // Outside an app bundle macOS shows none of the app's notifications (D5).
         if cfg!(target_os = "macos") && cx.app_path().is_err() {
             workspace.bundle_note =
                 Some("Notifications show only in the installed Headquarter.app.".to_owned());
         }
         workspace.apply_settings(window, cx);
+        workspace.start_reload_timer(window, cx);
+        workspace.schedule_clock(cx);
         window.focus(&workspace.sidebar_focus, cx);
         // Without a host here, the first launch starts at Connect to a Host
         // (add-windows-client D2).
@@ -652,19 +660,98 @@ impl Workspace {
 
     // ---- settings ----------------------------------------------------------------
 
+    /// Pauses periodic UI timers and sidebar motion while the window is hidden, and
+    /// catches up immediately when it becomes visible again.
+    fn set_window_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_visible == visible {
+            return;
+        }
+        self.window_visible = visible;
+        if visible {
+            self.reload_settings(window, cx);
+            self.start_reload_timer(window, cx);
+            self.schedule_clock(cx);
+            cx.notify();
+        } else {
+            self.motion = None;
+            self.reload = None;
+            self.clock = None;
+            self.clock_deadline = None;
+        }
+    }
+
+    fn start_reload_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.window_visible || self.reload.is_some() {
+            return;
+        }
+        self.reload = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(settings::RELOAD_INTERVAL)
+                    .await;
+                let reloaded = this.update_in(cx, |workspace, window, cx| {
+                    workspace.reload_settings(window, cx);
+                });
+                if reloaded.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Schedules one redraw for the next relative-age bucket rollover instead of waking
+    /// on a fixed interval while all displayed ages are unchanged.
+    fn schedule_clock(&mut self, cx: &mut Context<Self>) {
+        if !self.window_visible {
+            self.clock = None;
+            self.clock_deadline = None;
+            return;
+        }
+        let wait = next_age_rollover(
+            &self.sessions,
+            hq_signals::now_ms(),
+            self.usage_open.is_some() || self.resources.is_some(),
+        );
+        let target = Instant::now() + wait;
+        if self.clock.is_some()
+            && self
+                .clock_deadline
+                .is_some_and(|deadline| deadline <= target + Duration::from_secs(1))
+        {
+            return;
+        }
+        self.clock_deadline = Some(target);
+        self.clock = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.clock = None;
+                workspace.clock_deadline = None;
+                if workspace.window_visible {
+                    cx.notify();
+                    workspace.schedule_clock(cx);
+                }
+            });
+        }));
+    }
+
     /// Picks up edits to the settings file, unless the owner turned live reload off.
     fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.appearance.live_reload {
             return;
         }
-        self.notifications = settings::notifications(&mut self.watcher, Some(self.notifications));
-        self.check_updates = settings::check_updates(&mut self.watcher, Some(self.check_updates));
-        let (appearance, note) = settings::read(&mut self.watcher, Some(&self.appearance));
-        if appearance == self.appearance && note == self.settings_note {
+        let reloaded = settings::read_all(
+            &mut self.watcher,
+            self.notifications,
+            self.check_updates,
+            &self.appearance,
+        );
+        self.notifications = reloaded.notifications;
+        self.check_updates = reloaded.check_updates;
+        if reloaded.appearance == self.appearance && reloaded.note == self.settings_note {
             return;
         }
-        self.appearance = appearance;
-        self.settings_note = note;
+        self.appearance = reloaded.appearance;
+        self.settings_note = reloaded.note;
         self.apply_settings(window, cx);
     }
 
@@ -741,6 +828,10 @@ impl Workspace {
             Some(Modal::Shortcuts { view: window, .. }) => {
                 window.update(cx, |window, cx| window.set_chrome(chrome, cx));
             }
+            Some(Modal::AgentUpdate { view: window, .. }) => {
+                let palette = self.theme.palette.clone();
+                window.update(cx, |window, cx| window.set_theme(chrome, palette, cx));
+            }
             Some(Modal::Creator { .. }) | None => {}
         }
         cx.notify();
@@ -807,7 +898,13 @@ impl Workspace {
             Some(Modal::New { view: window, .. }) => {
                 window.update(cx, |window, cx| window.set_marks(shared, cx));
             }
-            Some(Modal::Theme { .. } | Modal::Shortcuts { .. } | Modal::Creator { .. }) | None => {}
+            Some(
+                Modal::Theme { .. }
+                | Modal::Shortcuts { .. }
+                | Modal::Creator { .. }
+                | Modal::AgentUpdate { .. },
+            )
+            | None => {}
         }
         self.marks = marks;
         cx.notify();
@@ -1341,6 +1438,12 @@ impl Workspace {
         }
     }
 
+    fn jump_to_next_replied(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = model::next_replied(&self.sessions, self.shown_id()) {
+            self.open(&id, window, cx);
+        }
+    }
+
     /// The sidebar's elements: header, rows or rail, usage and notes. Built for
     /// [`sidebar_view::SidebarView`], which GPUI keeps between frames, so a busy
     /// terminal does not lay the sidebar out again on every frame it causes.
@@ -1356,6 +1459,7 @@ impl Workspace {
         };
         let items = self.items(cx);
         self.keep_motion(model::motion_rate(&items), window, cx);
+        self.schedule_clock(cx);
         let empty = items.is_empty();
         let rendered = if rail {
             self.render_rail(&items, cx)
@@ -1507,7 +1611,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(rate) = rate.filter(|_| !settings::reduce_motion()) else {
+        let Some(rate) = rate.filter(|_| self.window_visible && !settings::reduce_motion()) else {
             self.motion = None;
             return;
         };
@@ -1554,6 +1658,7 @@ impl Workspace {
             &self.groups,
             self.home.as_deref(),
             &self.row_hosts(),
+            self.replied_collapsed,
             hq_signals::now_ms(),
         );
         let shown = if self.sidebar_pointer || cx.has_active_drag() {
@@ -1859,7 +1964,7 @@ impl Workspace {
                 self.theme_preview = None;
                 self.apply_settings(window, cx);
             }
-            Some(Modal::Open { .. } | Modal::New { .. }) | None => {}
+            Some(Modal::Open { .. } | Modal::New { .. } | Modal::AgentUpdate { .. }) | None => {}
         }
         let chrome = self.theme.chrome;
         let keys = cx.new(|cx| ShortcutsWindow::new(chrome, window, cx));
@@ -1872,6 +1977,83 @@ impl Workspace {
         );
         self.modal = Some(Modal::Shortcuts {
             view: keys,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Refreshes local agent CLI update plans in the background (`add-agent-updater`).
+    fn refresh_agent_updates(&mut self, force: bool, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { agent_updates::discover_plans(force) });
+        cx.spawn(async move |this, cx| {
+            let snapshot = task.await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.agent_updates = snapshot;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the Agent CLI updater modal for `agent` (`add-agent-updater`).
+    fn open_agent_updater(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage_open = None;
+        self.usage_all = false;
+        let local_host = self
+            .usage_host()
+            .is_none_or(|host| host == crate::hosts::HostId::Local)
+            && crate::hosts::has_local_host();
+        let (live_sessions, working_sessions) =
+            agent_updates::active_session_counts(&self.sessions, agent);
+        let plan = self.agent_updates.plan(agent).cloned().unwrap_or_else(|| {
+            hq_discovery::update::UpdatePlan {
+                agent_id: agent.id().to_owned(),
+                agent_name: agent.to_string(),
+                installed_version: None,
+                latest_version: None,
+                update_available: false,
+                binary_path: None,
+                resolved_path: None,
+                method: hq_discovery::update::InstallMethod::PinnedOrCustom,
+                command: Vec::new(),
+                display_command: String::new(),
+                needs_sudo: false,
+                can_run: false,
+                warnings: vec![
+                    "Checking local installation details… Re-open in a moment if discovery is still running."
+                        .to_owned(),
+                ],
+            }
+        });
+        let chrome = self.theme.chrome;
+        let palette = self.theme.palette.clone();
+        let marks = self.marks.clone();
+        let modal = cx.new(|cx| {
+            AgentUpdateModal::new(
+                agent,
+                plan,
+                local_host,
+                live_sessions,
+                working_sessions,
+                marks,
+                chrome,
+                palette,
+                window,
+                cx,
+            )
+        });
+        let events = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &AgentUpdateEvent, window, cx| match event {
+                AgentUpdateEvent::Close => this.close_modal(window, cx),
+                AgentUpdateEvent::Updated => this.refresh_agent_updates(true, cx),
+            },
+        );
+        self.modal = Some(Modal::AgentUpdate {
+            view: modal,
             _events: events,
         });
         cx.notify();
@@ -2223,6 +2405,7 @@ impl Workspace {
             Shortcut::NewSession => self.show_new_session(window, cx),
             Shortcut::OpenSessions => self.show_open_sessions(window, cx),
             Shortcut::NextNeedingYou => self.jump_to_next_needing(window, cx),
+            Shortcut::NextReplied => self.jump_to_next_replied(window, cx),
             Shortcut::ToggleRail => self.toggle_rail(cx),
             Shortcut::ThemeSwitcher => self.toggle_theme_switcher(window, cx),
             Shortcut::Quit => self.request_quit(window, cx),
@@ -2302,11 +2485,53 @@ impl Workspace {
                         .child(count.to_string()),
                 )
                 .into_any_element(),
+            Item::RepliedHeader { count, collapsed } => {
+                let mut hover = hsla(chrome.selected);
+                hover.a = 0.55;
+                div()
+                    .id("replied-header")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .mt(px(4.))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .text_size(px(13.))
+                    .child(groups::unread_dot(chrome))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hsla(chrome.accent))
+                            .child("Replied"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(hsla(chrome.muted))
+                            .child(count.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(hsla(chrome.muted))
+                            .child(if *collapsed { "▸" } else { "▾" }),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.replied_collapsed = !this.replied_collapsed;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
             Item::GroupHeader {
                 id,
                 name,
                 total,
                 needing,
+                unread,
                 collapsed,
                 color,
                 picked,
@@ -2315,7 +2540,7 @@ impl Workspace {
                 *id,
                 name,
                 (*total, beside_note.as_deref()),
-                *needing,
+                (*needing, *unread),
                 *collapsed,
                 (*color, *picked),
                 cx,
@@ -2464,7 +2689,7 @@ impl Workspace {
                 .iter()
                 .find(|group| group.id == id)
                 .map(|group| self.theme.group_color(group.shown_color())),
-            model::Section::Pinned | model::Section::Ungrouped => None,
+            model::Section::Pinned | model::Section::Replied | model::Section::Ungrouped => None,
         };
         match group_color {
             Some(color) => div()
@@ -2962,9 +3187,14 @@ impl Workspace {
                 usage.problem.as_deref().unwrap_or("usage not available")
             ),
         };
+        let has_update = self
+            .usage_host()
+            .is_none_or(|host| host == crate::hosts::HostId::Local)
+            && self.agent_updates.has_update(agent);
         let mark_size = if rings.inner.is_some() { 11. } else { 16. };
         let mut ring = div()
             .id(SharedString::from(format!("usage-{agent}")))
+            .relative()
             .rounded(px(8.))
             .cursor_pointer()
             .child(glyph::usage_ring(
@@ -2977,6 +3207,17 @@ impl Workspace {
                     .has(agent)
                     .then(|| self.marks.element(agent, mark_size, chrome.muted)),
             ))
+            .when(has_update, |ring| {
+                ring.child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .right(px(2.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(hsla(chrome.accent)),
+                )
+            })
             .tooltip(move |window, cx| Tooltip::new(description.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_usage(agent, cx)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -3049,7 +3290,7 @@ impl Workspace {
             if index > 0 {
                 panel = panel.child(div().h(px(1.)).bg(hsla(chrome.sidebar_line)));
             }
-            panel = panel.child(self.usage_details(usage));
+            panel = panel.child(self.usage_details(usage, cx));
         }
         Some(
             panel.child(
@@ -3113,10 +3354,20 @@ impl Workspace {
     }
 
     /// One agent's part of the usage details.
-    fn usage_details(&self, usage: &AgentUsage) -> gpui::Div {
+    fn usage_details(&self, usage: &AgentUsage, cx: &mut Context<Self>) -> gpui::Div {
         let chrome = self.theme.chrome;
         let now = hq_signals::now_ms() / 1000;
         let local_now = jiff::Zoned::now();
+        let agent = usage.agent;
+        let plan = self.agent_updates.plan(agent);
+        let update_label = match plan.filter(|plan| plan.update_available) {
+            Some(plan) => match plan.latest_version.as_deref() {
+                Some(ver) => format!("Update to {ver}…"),
+                None => "Update available…".to_owned(),
+            },
+            None => "Update CLI…".to_owned(),
+        };
+        let highlight_update = plan.is_some_and(|plan| plan.update_available);
         let mut part = div().flex().flex_col().gap(px(8.)).child(
             div()
                 .flex()
@@ -3238,7 +3489,19 @@ impl Workspace {
                     .child(format!("Not available: {problem}")),
             );
         }
-        part
+        let mut update_button =
+            Button::new(SharedString::from(format!("usage-update-{}", agent.id())))
+                .xsmall()
+                .label(update_label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_agent_updater(agent, window, cx);
+                }));
+        update_button = if highlight_update {
+            update_button.primary()
+        } else {
+            update_button.ghost()
+        };
+        part.child(div().flex().justify_end().child(update_button))
     }
 
     /// The sidebar's top control: a command field that opens "Add sessions", where
@@ -3688,6 +3951,7 @@ impl Render for Workspace {
                 Modal::New { view: new, .. } => new.clone().into_any_element(),
                 Modal::Theme { view: switcher, .. } => switcher.clone().into_any_element(),
                 Modal::Shortcuts { view: keys, .. } => keys.clone().into_any_element(),
+                Modal::AgentUpdate { view: updater, .. } => updater.clone().into_any_element(),
                 // The creator keeps the app in view: no dimming, its own layer.
                 Modal::Creator { .. } => return None,
             };
@@ -3989,6 +4253,32 @@ fn refusal(error: anyhow::Error) -> (String, bool) {
     (format!("{error:#}"), background)
 }
 
+/// Exact delay until the next sidebar relative-age string (`0m`->`1m`, `59m`->`1h`,
+/// `23h`->`1d`, `6d`->`1w`) will change.
+fn next_age_rollover(sessions: &[SessionInfo], now_ms: u64, usage_visible: bool) -> Duration {
+    let cap = if usage_visible {
+        CLOCK_USAGE_MAX
+    } else {
+        CLOCK_MAX
+    };
+    let mut soonest = cap;
+    for session in sessions.iter().filter(|session| session.in_sidebar) {
+        let elapsed_ms = now_ms.saturating_sub(session.last_activity_at);
+        let bucket_ms: u64 = match elapsed_ms / 1_000 {
+            0..3_600 => 60_000,
+            3_600..86_400 => 3_600_000,
+            86_400..1_209_600 => 86_400_000,
+            _ => 604_800_000,
+        };
+        let remaining_ms = bucket_ms - (elapsed_ms % bucket_ms);
+        let remaining = Duration::from_millis(remaining_ms).max(CLOCK_MIN);
+        if remaining < soonest {
+            soonest = remaining;
+        }
+    }
+    soonest.max(CLOCK_MIN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4016,5 +4306,59 @@ mod tests {
         assert_eq!(removed, Some(HostTrouble::pair_again()));
         let dropped = from_a_call(LinkError::Unreachable("timed out".into()));
         assert_eq!(link_failure(&dropped), None, "reconnects instead");
+    }
+
+    fn sidebar_session(last_activity_at: u64, in_sidebar: bool) -> SessionInfo {
+        SessionInfo {
+            id: "s".into(),
+            agent: Agent::Claude,
+            cwd: "/tmp".into(),
+            name: "s".into(),
+            agent_session_id: None,
+            status: Status::Done,
+            needs_reason: None,
+            created_at: 0,
+            last_activity_at,
+            ended_at: None,
+            live: true,
+            origin: hq_protocol::Origin::Hosted,
+            title: None,
+            external: None,
+            in_sidebar,
+            group: None,
+            owner_named: false,
+            starting: false,
+            start_error: None,
+            offered: true,
+            phone: None,
+            background: hq_signals::work::BackgroundWork::default(),
+            review: false,
+            folder_exists: true,
+        }
+    }
+
+    #[test]
+    fn next_age_rollover_tracks_exact_bucket_boundaries() {
+        let now = 100_000_000;
+        // 45 seconds old -> flips from 0m to 1m in 15 seconds.
+        let recent = vec![sidebar_session(now - 45_000, true)];
+        assert_eq!(
+            next_age_rollover(&recent, now, false),
+            Duration::from_secs(15)
+        );
+        // 3h 20m old -> flips from 3h to 4h in 40 minutes, not 30 seconds.
+        let hours = vec![sidebar_session(now - (3 * 3_600 + 20 * 60) * 1_000, true)];
+        assert_eq!(
+            next_age_rollover(&hours, now, false),
+            Duration::from_secs(40 * 60)
+        );
+        // Usage details open caps at 60 s so usage update timestamps stay fresh.
+        assert_eq!(
+            next_age_rollover(&hours, now, true),
+            Duration::from_secs(60)
+        );
+        // Non-sidebar sessions do not wake the sidebar clock.
+        let hidden = vec![sidebar_session(now - 5_000, false)];
+        assert_eq!(next_age_rollover(&hidden, now, false), CLOCK_MAX);
     }
 }

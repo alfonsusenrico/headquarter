@@ -1,7 +1,9 @@
 //! The terminal pane: paints the attached session's screen and turns the owner's
 //! keys, text input, clipboard and mouse into input for the agent.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -14,12 +16,12 @@ use gpui::{
     EntityInputHandler, ExternalPaths, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta,
-    ScrollWheelEvent, SharedString, StrikethroughStyle, Styled, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, canvas, div, fill, point, px, size,
+    ScrollWheelEvent, ShapedLine, SharedString, StrikethroughStyle, Styled, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, size,
 };
 
 use super::copy;
-use super::frame::{self, Frame, TextStyle, Underline};
+use super::frame::{self, Frame, StyledCell, TextStyle, Underline};
 use super::images;
 use super::keys::{self, Binding, KeyModes, KeyPress};
 use super::model::GridSize;
@@ -189,6 +191,7 @@ pub struct TerminalView {
     focus: FocusHandle,
     options: PaneOptions,
     layout: Rc<Cell<Option<Layout>>>,
+    paint_cache: Rc<RefCell<PaintCache>>,
     /// Text the input method is composing, shown at the cursor until committed.
     marked: Option<String>,
     /// Where the left button went down, until it comes up.
@@ -253,6 +256,7 @@ impl TerminalView {
             focus: cx.focus_handle(),
             options,
             layout: Rc::new(Cell::new(None)),
+            paint_cache: Rc::new(RefCell::new(PaintCache::default())),
             marked: None,
             press: None,
             selecting: false,
@@ -916,6 +920,8 @@ impl Render for TerminalView {
         let session = self.session.clone();
         let focus = self.focus.clone();
         let layout = Rc::clone(&self.layout);
+        let paint_cache = Rc::clone(&self.paint_cache);
+        let paint_cache_pre = Rc::clone(&paint_cache);
         let options = self.options.clone();
         let marked = self.marked.clone();
         let copied = self.copied.as_ref().map(|(_, note)| note.clone());
@@ -944,7 +950,10 @@ impl Render for TerminalView {
             .child(
                 canvas(
                     move |bounds, window, cx| {
-                        let metrics = Metrics::measure(&options, window);
+                        let scale = window.scale_factor();
+                        let metrics = paint_cache_pre
+                            .borrow_mut()
+                            .metrics(&options, scale, window);
                         let origin = point(
                             bounds.origin.x + px(options.padding.0),
                             bounds.origin.y + px(options.padding.1),
@@ -978,6 +987,7 @@ impl Render for TerminalView {
                             &options,
                             focused,
                             marked.as_deref(),
+                            &mut paint_cache.borrow_mut(),
                             window,
                             cx,
                         );
@@ -1119,6 +1129,140 @@ fn styled_font(options: &PaneOptions, style: &TextStyle) -> Font {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MetricsKey {
+    font_family: SharedString,
+    font_size_bits: u32,
+    normal_weight: u16,
+    scale_bits: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShapeConfig {
+    font_family: SharedString,
+    font_size_bits: u32,
+    cell_width_bits: u32,
+    weights: [u16; 4],
+    slants: [bool; 2],
+    scale_bits: u32,
+}
+
+impl ShapeConfig {
+    fn from_options(options: &PaneOptions, metrics: &Metrics, scale: f32) -> Self {
+        ShapeConfig {
+            font_family: options.font_family.clone(),
+            font_size_bits: options.font_size.to_bits(),
+            cell_width_bits: f32::from(metrics.cell_width).to_bits(),
+            weights: [
+                options.normal_weight.0 as u16,
+                options.bold_weight.0 as u16,
+                options.italic_weight.0 as u16,
+                options.bold_italic_weight.0 as u16,
+            ],
+            slants: [options.italic_slanted, options.bold_italic_slanted],
+            scale_bits: scale.to_bits(),
+        }
+    }
+}
+
+struct CachedRun {
+    column: usize,
+    shaped: ShapedLine,
+}
+
+struct CachedRow {
+    signature: u128,
+    runs: Vec<CachedRun>,
+}
+
+/// Caches font metrics and shaped terminal text runs per row across frames so unchanged
+/// rows skip `text_system().shape_line` (perf-gpui-wakeups-and-terminal-frame).
+#[derive(Default)]
+struct PaintCache {
+    metrics: Option<(MetricsKey, Metrics)>,
+    shape_config: Option<ShapeConfig>,
+    rows: Vec<Option<CachedRow>>,
+}
+
+impl PaintCache {
+    fn metrics(&mut self, options: &PaneOptions, scale: f32, window: &mut Window) -> Metrics {
+        let key = MetricsKey {
+            font_family: options.font_family.clone(),
+            font_size_bits: options.font_size.to_bits(),
+            normal_weight: options.normal_weight.0 as u16,
+            scale_bits: scale.to_bits(),
+        };
+        if let Some((cached_key, cached)) = &self.metrics
+            && *cached_key == key
+        {
+            return *cached;
+        }
+        let measured = Metrics::measure(options, window);
+        self.metrics = Some((key, measured));
+        measured
+    }
+
+    fn prepare_rows(&mut self, config: ShapeConfig, row_count: usize) {
+        if self.shape_config.as_ref() != Some(&config) {
+            self.shape_config = Some(config);
+            self.rows.clear();
+        }
+        if self.rows.len() != row_count {
+            self.rows.resize_with(row_count, || None);
+        }
+    }
+}
+
+/// Dual 64-bit hash (SipHash + FNV-1a) of a row's visible text, style and any focused
+/// block-cursor colour override on that row.
+fn row_signature(cells: &[StyledCell], block_cursor_col: Option<usize>, frame_bg: Paint) -> u128 {
+    let mut sip = DefaultHasher::new();
+    let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |fnv: &mut u64, value: u64| {
+        *fnv ^= value;
+        *fnv = fnv.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    let cursor_tag = block_cursor_col.map_or(u64::MAX, |col| col as u64);
+    cursor_tag.hash(&mut sip);
+    mix(&mut fnv, cursor_tag);
+    if block_cursor_col.is_some() {
+        let bg = u64::from(frame_bg.rgb.r)
+            | (u64::from(frame_bg.rgb.g) << 8)
+            | (u64::from(frame_bg.rgb.b) << 16)
+            | (u64::from(frame_bg.opacity) << 24);
+        bg.hash(&mut sip);
+        mix(&mut fnv, bg);
+    }
+
+    for cell in cells {
+        let flags = u64::from(cell.style.bold)
+            | (u64::from(cell.style.italic) << 1)
+            | (u64::from(cell.style.strike) << 2)
+            | (u64::from(cell.wide) << 3)
+            | (u64::from(cell.spacer) << 4)
+            | ((cell.style.underline as u64) << 5)
+            | (u64::from(cell.style.color.rgb.r) << 8)
+            | (u64::from(cell.style.color.rgb.g) << 16)
+            | (u64::from(cell.style.color.rgb.b) << 24)
+            | (u64::from(cell.style.color.opacity) << 32);
+        let ch = u64::from(cell.ch);
+        ch.hash(&mut sip);
+        flags.hash(&mut sip);
+        mix(&mut fnv, ch);
+        mix(&mut fnv, flags);
+        if !cell.zerowidth.is_empty() {
+            (cell.zerowidth.len() as u64).hash(&mut sip);
+            mix(&mut fnv, cell.zerowidth.len() as u64);
+            for &zw in &cell.zerowidth {
+                u64::from(zw).hash(&mut sip);
+                mix(&mut fnv, u64::from(zw));
+            }
+        }
+    }
+    (u128::from(sip.finish()) << 64) | u128::from(fnv)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_frame(
     frame: &Frame,
@@ -1127,6 +1271,7 @@ fn paint_frame(
     options: &PaneOptions,
     focused: bool,
     marked: Option<&str>,
+    cache: &mut PaintCache,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1158,30 +1303,49 @@ fn paint_frame(
         ));
     }
 
+    let shape_config = ShapeConfig::from_options(options, metrics, window.scale_factor());
+    cache.prepare_rows(shape_config, frame.rows.len());
+
     for (row, cells) in frame.rows.iter().enumerate() {
-        for run in frame::text_runs(row, cells) {
-            let mut style = run.style;
-            if let Some(cursor) = cursor
-                && focused
-                && cursor.shape == CursorShape::Block
-                && cursor.row == row
-                && run.column == cursor.column
-                && run.cells <= 2
-            {
-                style.color = frame.background;
+        let row_cursor_col = cursor.and_then(|cursor| {
+            (focused && cursor.shape == CursorShape::Block && cursor.row == row)
+                .then_some(cursor.column)
+        });
+        let signature = row_signature(cells, row_cursor_col, frame.background);
+        let hit = cache.rows[row]
+            .as_ref()
+            .is_some_and(|cached| cached.signature == signature);
+        if !hit {
+            let runs = frame::text_runs(row, cells)
+                .into_iter()
+                .map(|run| {
+                    let mut style = run.style;
+                    if let Some(cursor_col) = row_cursor_col
+                        && run.column == cursor_col
+                        && run.cells <= 2
+                    {
+                        style.color = frame.background;
+                    }
+                    CachedRun {
+                        column: run.column,
+                        shaped: shape_text(&run.text, run.wide, &style, metrics, options, window),
+                    }
+                })
+                .collect();
+            cache.rows[row] = Some(CachedRow { signature, runs });
+        }
+        if let Some(cached) = &cache.rows[row] {
+            for run in &cached.runs {
+                let origin = cell_bounds(row, run.column, 1).origin;
+                let _ = run.shaped.paint(
+                    origin,
+                    metrics.line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
-            paint_text(
-                &run.text,
-                run.column,
-                row,
-                run.wide,
-                &style,
-                metrics,
-                &cell_bounds,
-                options,
-                window,
-                cx,
-            );
         }
     }
 
@@ -1258,19 +1422,14 @@ fn paint_frame(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_text(
+fn shape_text(
     text: &str,
-    column: usize,
-    row: usize,
     wide: bool,
     style: &TextStyle,
     metrics: &Metrics,
-    cell_bounds: &dyn Fn(usize, usize, usize) -> Bounds<Pixels>,
     options: &PaneOptions,
     window: &mut Window,
-    cx: &mut App,
-) {
+) -> ShapedLine {
     let color = hsla(style.color);
     let underline = match style.underline {
         Underline::None => None,
@@ -1294,12 +1453,28 @@ fn paint_text(
     // Every glyph gets exactly one cell so columns line up; wide characters keep their
     // natural width across two cells.
     let force_width = (!wide).then_some(metrics.cell_width);
-    let shaped = window.text_system().shape_line(
+    window.text_system().shape_line(
         SharedString::from(text.to_owned()),
         metrics.font_size,
         &[run],
         force_width,
-    );
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_text(
+    text: &str,
+    column: usize,
+    row: usize,
+    wide: bool,
+    style: &TextStyle,
+    metrics: &Metrics,
+    cell_bounds: &dyn Fn(usize, usize, usize) -> Bounds<Pixels>,
+    options: &PaneOptions,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let shaped = shape_text(text, wide, style, metrics, options, window);
     let origin = cell_bounds(row, column, 1).origin;
     let _ = shaped.paint(
         origin,
@@ -1382,7 +1557,7 @@ impl EntityInputHandler for TerminalView {
     ) -> Option<Bounds<Pixels>> {
         // Places the input method's candidate window at the cursor.
         let layout = self.layout.get()?;
-        let cursor = frame::build(self.session.read(cx).model(), None, 1.0).cursor?;
+        let cursor = frame::cursor(self.session.read(cx).model())?;
         Some(Bounds::new(
             point(
                 layout.origin.x + layout.cell_width * cursor.column as f32,
@@ -1514,5 +1689,51 @@ mod tests {
             "a pane smaller than its padding still has one cell"
         );
         assert_eq!(grid_size(100.0, 100.0, 0.0, 0.0).columns, 1);
+    }
+
+    #[test]
+    fn row_signature_detects_text_style_and_cursor_changes() {
+        let bg = Paint::solid(alacritty_terminal::vte::ansi::Rgb { r: 0, g: 0, b: 0 });
+        let fg = Paint::solid(alacritty_terminal::vte::ansi::Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        });
+        let base_cell = StyledCell {
+            ch: 'a',
+            zerowidth: Vec::new(),
+            background: bg,
+            style: TextStyle {
+                color: fg,
+                bold: false,
+                italic: false,
+                underline: Underline::None,
+                strike: false,
+            },
+            wide: false,
+            spacer: false,
+        };
+        let row = vec![base_cell.clone(); 4];
+        let s0 = row_signature(&row, None, bg);
+        assert_eq!(s0, row_signature(&row, None, bg), "stable across frames");
+
+        let mut edited = row.clone();
+        edited[2].ch = 'b';
+        assert_ne!(s0, row_signature(&edited, None, bg), "text change");
+
+        let mut bolded = row.clone();
+        bolded[1].style.bold = true;
+        assert_ne!(s0, row_signature(&bolded, None, bg), "style change");
+
+        assert_ne!(
+            s0,
+            row_signature(&row, Some(0), bg),
+            "block cursor arriving invalidates row"
+        );
+        assert_ne!(
+            row_signature(&row, Some(0), bg),
+            row_signature(&row, Some(1), bg),
+            "block cursor moving invalidates row"
+        );
     }
 }

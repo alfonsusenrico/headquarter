@@ -406,10 +406,13 @@ pub enum RemoveWay {
 /// command, so its transcript goes to the Trash; Codex has `archive` and `delete`; agy
 /// deletes only inside its own picker, so Headquarter offers nothing.
 pub fn removal_ways(agent: Agent) -> &'static [RemoveWay] {
-    match agent {
-        Agent::Claude => &[RemoveWay::Trash],
-        Agent::Codex => &[RemoveWay::Archive, RemoveWay::Delete],
-        Agent::Agy => &[],
+    use hq_signals::provider::RemovalCapability as Cap;
+    match agent.capabilities().removal {
+        [Cap::Trash] => &[RemoveWay::Trash],
+        [Cap::Archive, Cap::Delete] => &[RemoveWay::Archive, RemoveWay::Delete],
+        [Cap::Archive] => &[RemoveWay::Archive],
+        [Cap::Delete] => &[RemoveWay::Delete],
+        _ => &[],
     }
 }
 

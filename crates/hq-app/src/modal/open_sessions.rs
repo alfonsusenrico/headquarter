@@ -245,9 +245,13 @@ fn pick_items_with_homes<'a>(
 
 /// The folders offered under the search field while it holds a path.
 pub fn suggestions(text: &str, home: &Path) -> Vec<PathBuf> {
+    suggestions_when(text, home, crate::hosts::has_local_host())
+}
+
+fn suggestions_when(text: &str, home: &Path, has_local_host: bool) -> Vec<PathBuf> {
     // This computer's folders say nothing about a remote host's
     // (add-remote-desktop-client D7).
-    if !folders::is_path(text) || !crate::hosts::has_local_host() {
+    if !folders::is_path(text) || !has_local_host {
         return Vec::new();
     }
     folders::list(text, home, &[])
@@ -1586,13 +1590,18 @@ mod tests {
         for folder in ["work/api", "web", ".hidden"] {
             std::fs::create_dir_all(root.join(folder)).unwrap();
         }
-        let found = suggestions("~/w", &root);
-        let all = suggestions("~/", &root);
-        let none = suggestions("work", &root);
+        let found = suggestions_when("~/w", &root, true);
+        let all = suggestions_when("~/", &root, true);
+        let none = suggestions_when("work", &root, true);
+        let remote_only = suggestions_when("~/w", &root, false);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(found, [root.join("web"), root.join("work")]);
         assert_eq!(all, [root.join("web"), root.join("work")]);
         assert!(none.is_empty(), "a bare word searches titles");
+        assert!(
+            remote_only.is_empty(),
+            "without a local host, local folders are not suggested"
+        );
         assert_eq!(folders::into_text(&root.join("work"), &root), "~/work/");
     }
 

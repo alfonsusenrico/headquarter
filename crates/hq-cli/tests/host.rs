@@ -6205,3 +6205,96 @@ sleep 60
     );
     phone.disconnect();
 }
+
+/// After Codex `/new`, completing a turn in the same hosted session rebinds its
+/// `agent_session_id` to the newly created rollout, while never stealing a rollout already
+/// owned by another live Codex session in the same folder.
+#[test]
+fn codex_new_rebinds_conversation_without_stealing_other_live_session() {
+    const TURN_STUB: &str = r#"printf '\033]7501;state=idle\007'
+while IFS= read -r line; do
+  printf '\033]7501;state=working\007'
+  sleep 0.1
+  printf '\033]7501;state=idle\007'
+done"#;
+
+    let mut env = TestEnv::new("codexnew");
+    env.stub("codex", TURN_STUB);
+    env.start_daemon();
+
+    let write_rollout = |id: &str, model: &str| {
+        let path = env.root.join(format!(
+            "home/.codex/sessions/2026/12/04/rollout-{id}.jsonl"
+        ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"{}\",\"source\":\"cli\"}}}}\n{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"{model}\"}}}}\n",
+                env.work().display()
+            ),
+        )
+        .unwrap();
+    };
+
+    let first = env.create(Agent::Codex);
+    let mut conn = env.connect();
+    assert!(matches!(
+        conn.request(&Request::Attach {
+            session: first.id.clone(),
+            cols: 80,
+            rows: 24,
+        }),
+        Response::Attached { .. }
+    ));
+
+    // Turn 1 binds `first` to `conv-old`.
+    write_rollout("conv-old", "gpt-5.1-codex");
+    write_frame(&mut conn.writer, &Frame::Input(b"turn 1\n".to_vec())).unwrap();
+    wait_until("first session bound to conv-old", || {
+        env.sessions()
+            .into_iter()
+            .find(|s| s.id == first.id)
+            .and_then(|s| s.agent_session_id)
+            .as_deref()
+            == Some("conv-old")
+    });
+
+    // Simulate `/new`: a newer rollout appears with a fresh mtime (>1 s newer).
+    std::thread::sleep(Duration::from_millis(1100));
+    write_rollout("conv-new", "gpt-5.3-codex");
+    write_frame(&mut conn.writer, &Frame::Input(b"turn 2\n".to_vec())).unwrap();
+    wait_until("first session rebound to conv-new after /new", || {
+        env.sessions()
+            .into_iter()
+            .find(|s| s.id == first.id)
+            .and_then(|s| s.agent_session_id)
+            .as_deref()
+            == Some("conv-new")
+    });
+
+    // A second live Codex session in the same folder completing a turn must NOT steal
+    // `conv-new` while `first` is still live and owns it.
+    let second = env.create(Agent::Codex);
+    let mut conn2 = env.connect();
+    assert!(matches!(
+        conn2.request(&Request::Attach {
+            session: second.id.clone(),
+            cols: 80,
+            rows: 24,
+        }),
+        Response::Attached { .. }
+    ));
+    write_frame(&mut conn2.writer, &Frame::Input(b"hello\n".to_vec())).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let second_conv = env
+        .sessions()
+        .into_iter()
+        .find(|s| s.id == second.id)
+        .and_then(|s| s.agent_session_id);
+    assert_ne!(
+        second_conv.as_deref(),
+        Some("conv-new"),
+        "second live Codex session must not steal conv-new owned by first live session"
+    );
+}

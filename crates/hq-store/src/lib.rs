@@ -4,6 +4,8 @@
 //! The index holds metadata only (see `migrations/`); terminal output, prompts, and
 //! model output are never stored.
 
+pub mod backup;
+
 use std::path::Path;
 
 use hq_signals::event::{Agent, NeedsReason};
@@ -103,6 +105,7 @@ impl Origin {
 #[derive(Debug)]
 pub enum StoreError {
     Sqlite(rusqlite::Error),
+    Io(String),
     /// An applied migration's file no longer matches what was applied.
     ChangedMigration {
         version: i64,
@@ -119,6 +122,7 @@ impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreError::Sqlite(error) => write!(f, "database error: {error}"),
+            StoreError::Io(error) => write!(f, "storage error: {error}"),
             StoreError::ChangedMigration { version, name } => write!(
                 f,
                 "applied migration {version} ({name}) has changed since it was applied"
