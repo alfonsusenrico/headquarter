@@ -209,6 +209,8 @@ struct Conn {
     frames: Receiver<Frame>,
     /// `InUse` notices, set aside so they are never taken for an answer.
     in_use: VecDeque<Holder>,
+    /// `LastDevice` updates, set aside so they are never taken for an answer.
+    last_device: VecDeque<bool>,
 }
 
 impl Conn {
@@ -231,6 +233,7 @@ impl Conn {
             writer,
             frames,
             in_use: VecDeque::new(),
+            last_device: VecDeque::new(),
         }
     }
 
@@ -255,6 +258,7 @@ impl Conn {
             match self.frames.recv_timeout(left).expect("a response in time") {
                 Frame::Control(bytes) => match Response::parse(&bytes).unwrap() {
                     Response::InUse { holder } => self.in_use.push_back(holder),
+                    Response::LastDevice { here } => self.last_device.push_back(here),
                     response => return response,
                 },
                 _ => continue,
@@ -272,13 +276,37 @@ impl Conn {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             match self.frames.recv_timeout(left) {
-                Ok(Frame::Control(bytes)) => {
-                    if let Ok(Response::InUse { holder }) = Response::parse(&bytes) {
-                        self.in_use.push_back(holder);
-                    }
-                }
+                Ok(Frame::Control(bytes)) => match Response::parse(&bytes) {
+                    Ok(Response::InUse { holder }) => self.in_use.push_back(holder),
+                    Ok(Response::LastDevice { here }) => self.last_device.push_back(here),
+                    _ => {}
+                },
                 Ok(_) => {}
                 Err(_) => panic!("{expected:?} not said to be in use; got {:?}", self.in_use),
+            }
+        }
+    }
+
+    /// Waits for the host to report `LastDevice { here: expected }`, passing earlier notices.
+    fn last_device_until(&mut self, expected: bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(at) = self.last_device.iter().position(|here| *here == expected) {
+                self.last_device.drain(..=at);
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.frames.recv_timeout(left) {
+                Ok(Frame::Control(bytes)) => match Response::parse(&bytes) {
+                    Ok(Response::LastDevice { here }) => self.last_device.push_back(here),
+                    Ok(Response::InUse { holder }) => self.in_use.push_back(holder),
+                    _ => {}
+                },
+                Ok(_) => {}
+                Err(_) => panic!(
+                    "last_device={expected} not received; got {:?}",
+                    self.last_device
+                ),
             }
         }
     }
@@ -297,7 +325,8 @@ impl Conn {
                 Response::SessionChanged { .. }
                 | Response::GroupsChanged { .. }
                 | Response::DetailsChanged { .. }
-                | Response::UsageChanged { .. } => continue,
+                | Response::UsageChanged { .. }
+                | Response::LastDevice { .. } => continue,
                 other => return other,
             }
         }
@@ -3859,6 +3888,8 @@ struct Phone {
     welcome: Option<Response>,
     /// `InUse` notices, set aside so they are never taken for an answer.
     in_use: VecDeque<Holder>,
+    /// `LastDevice` updates, set aside so they are never taken for an answer.
+    last_device: VecDeque<bool>,
     /// What it pairs as: a phone, or a desktop app (add-remote-desktop-client).
     kind: DeviceKind,
 }
@@ -3893,7 +3924,9 @@ impl Phone {
                     .ok()??;
                 if let Frame::Control(bytes) = frame {
                     match Response::parse(&bytes).unwrap() {
-                        Response::InUse { .. } | Response::RemoteWelcome { .. } => continue,
+                        Response::InUse { .. }
+                        | Response::RemoteWelcome { .. }
+                        | Response::LastDevice { .. } => continue,
                         response => return Some(response),
                     }
                 }
@@ -3918,7 +3951,9 @@ impl Phone {
                     .ok()??;
                 if let Frame::Control(bytes) = frame {
                     match Response::parse(&bytes).unwrap() {
-                        Response::InUse { .. } | Response::RemoteWelcome { .. } => continue,
+                        Response::InUse { .. }
+                        | Response::RemoteWelcome { .. }
+                        | Response::LastDevice { .. } => continue,
                         response => return Some(response),
                     }
                 }
@@ -3947,6 +3982,7 @@ impl Phone {
             recv: None,
             welcome: None,
             in_use: VecDeque::new(),
+            last_device: VecDeque::new(),
             kind: DeviceKind::Phone,
         }
     }
@@ -3998,6 +4034,7 @@ impl Phone {
                 Frame::Control(bytes) => match Response::parse(&bytes).unwrap() {
                     welcome @ Response::RemoteWelcome { .. } => self.welcome = Some(welcome),
                     Response::InUse { holder } => self.in_use.push_back(holder),
+                    Response::LastDevice { here } => self.last_device.push_back(here),
                     response => return Some(response),
                 },
                 _ => continue,
@@ -4030,15 +4067,37 @@ impl Phone {
                 return;
             }
             match self.next() {
-                Some(Frame::Control(bytes)) => {
-                    if let Ok(Response::InUse { holder }) = Response::parse(&bytes) {
-                        self.in_use.push_back(holder);
-                    }
-                }
+                Some(Frame::Control(bytes)) => match Response::parse(&bytes) {
+                    Ok(Response::InUse { holder }) => self.in_use.push_back(holder),
+                    Ok(Response::LastDevice { here }) => self.last_device.push_back(here),
+                    _ => {}
+                },
                 Some(_) => {}
                 None => panic!(
                     "closed before {expected:?} was in use; got {:?}",
                     self.in_use
+                ),
+            }
+        }
+    }
+
+    /// Waits for the host to report `LastDevice { here: expected }`, passing earlier notices.
+    fn last_device_until(&mut self, expected: bool) {
+        loop {
+            if let Some(at) = self.last_device.iter().position(|here| *here == expected) {
+                self.last_device.drain(..=at);
+                return;
+            }
+            match self.next() {
+                Some(Frame::Control(bytes)) => match Response::parse(&bytes) {
+                    Ok(Response::LastDevice { here }) => self.last_device.push_back(here),
+                    Ok(Response::InUse { holder }) => self.in_use.push_back(holder),
+                    _ => {}
+                },
+                Some(_) => {}
+                None => panic!(
+                    "closed before last_device={expected}; got {:?}",
+                    self.last_device
                 ),
             }
         }
@@ -4152,6 +4211,8 @@ fn a_paired_phone_follows_types_and_is_held_to_the_allow_list() {
         Request::RemotePair {},
         Request::Device {
             name: "MacBook".into(),
+            id: None,
+            kind: DeviceKind::Phone,
         },
     ] {
         phone.request(&refused);
@@ -5832,4 +5893,288 @@ relays = ["https://relay.example.com/"]
         !log.contains("remote relay url="),
         "own relays must not measure n0's: {log}"
     );
+}
+
+/// The host tracks the last device the owner deliberately interacted with across local
+/// desktop, paired remote desktops, and multiple paired phones, ignoring background polls
+/// and terminal query replies (add-phone-notifications D1).
+#[test]
+fn last_device_tracks_intentional_interaction_across_devices() {
+    let mut env = TestEnv::new("lastdev");
+    env.stub("agy", INTERACTIVE_STUB);
+    env.start_daemon();
+    let session = env.create(Agent::Agy);
+
+    // Local subscriber starts as the host's last device (`Local`).
+    let mut local = env.connect();
+    assert!(matches!(
+        local.request(&Request::Subscribe { usage: false }),
+        Response::Done
+    ));
+    local.last_device_until(true);
+
+    // Pair Phone A, Phone B (even with the same display name!), and a remote Desktop.
+    let (_s1, code_a) = env.remote_on_and_pair();
+    let mut phone_a = Phone::new();
+    phone_a.pair(&code_a, "Phone");
+    phone_a.request(&Request::Hello {
+        protocol: PROTOCOL_VERSION,
+    });
+    assert!(matches!(
+        phone_a.next_response(),
+        Some(Response::Welcome { .. })
+    ));
+    phone_a.request(&Request::Subscribe { usage: false });
+    assert!(matches!(phone_a.next_response(), Some(Response::Done)));
+    phone_a.last_device_until(false);
+
+    let (_s2, code_b) = env.remote_on_and_pair();
+    let mut phone_b = Phone::new();
+    phone_b.pair(&code_b, "Phone");
+    phone_b.request(&Request::Hello {
+        protocol: PROTOCOL_VERSION,
+    });
+    assert!(matches!(
+        phone_b.next_response(),
+        Some(Response::Welcome { .. })
+    ));
+    phone_b.request(&Request::Subscribe { usage: false });
+    assert!(matches!(phone_b.next_response(), Some(Response::Done)));
+    phone_b.last_device_until(false);
+
+    let (_s3, code_pc) = env.remote_on_and_pair();
+    let mut remote_pc = Phone::desktop();
+    remote_pc.pair(&code_pc, "Windows PC");
+    remote_pc.request(&Request::Hello {
+        protocol: PROTOCOL_VERSION,
+    });
+    assert!(matches!(
+        remote_pc.next_response(),
+        Some(Response::Welcome { .. })
+    ));
+    remote_pc.request(&Request::Subscribe { usage: false });
+    assert!(matches!(remote_pc.next_response(), Some(Response::Done)));
+    remote_pc.last_device_until(false);
+
+    // Phone A sends Interact: Phone A becomes last device; local, Phone B, and remote PC
+    // all hear `here = false` (two phones with the same name never collide).
+    phone_a.request(&Request::Interact {});
+    phone_a.last_device_until(true);
+    local.last_device_until(false);
+    phone_b.last_device_until(false);
+    remote_pc.last_device_until(false);
+
+    // Automatic background traffic from local desktop (List, Usage, Resources, Visible,
+    // Focus, Resize, and terminal DA/CPR replies) MUST NOT steal last_device from Phone A.
+    let mut local_attached = env.connect();
+    assert!(matches!(
+        local_attached.request(&Request::List {}),
+        Response::Sessions { .. }
+    ));
+    assert!(matches!(
+        local_attached.request(&Request::Usage {}),
+        Response::Usage { .. }
+    ));
+    assert!(matches!(
+        local_attached.request(&Request::Resources {}),
+        Response::Resources { .. }
+    ));
+    assert!(matches!(
+        local.answer(&Request::Visible { visible: true }),
+        Response::Done
+    ));
+    local_attached.send(&Request::Focus {});
+    local_attached.send(&Request::Resize { cols: 80, rows: 24 });
+    // Attach from Phone A first so we can verify an automatic terminal query reply on
+    // another local connection doesn't flip ownership either:
+    let mut local_poll = env.connect();
+    assert!(matches!(
+        local_poll.request(&Request::List {}),
+        Response::Sessions { .. }
+    ));
+    // Re-attach local to test terminal report filtering on Frame::Input:
+    assert!(matches!(
+        local_attached.request(&Request::Attach {
+            session: session.id.clone(),
+            cols: 80,
+            rows: 24,
+        }),
+        Response::Attached { .. }
+    ));
+    // Local Attach flipped to Local; flip back to Phone A and send a DA report from local.
+    phone_a.last_device_until(false);
+    phone_a.request(&Request::Interact {});
+    phone_a.last_device_until(true);
+    local.last_device_until(false);
+    // Terminal DA1 reply `\x1b[?62;c` must NOT flip last_device back to Local.
+    write_frame(
+        &mut local_attached.writer,
+        &Frame::Input(b"\x1b[?62;c".to_vec()),
+    )
+    .unwrap();
+    // Confirm Phone A is STILL last_device by checking a fresh local subscriber sees false.
+    let mut probe = env.connect();
+    assert!(matches!(
+        probe.request(&Request::Subscribe { usage: false }),
+        Response::Done
+    ));
+    probe.last_device_until(false);
+
+    // Paired remote Windows PC clicks (`Interact`): Phone A immediately hears `false`.
+    remote_pc.request(&Request::Interact {});
+    remote_pc.last_device_until(true);
+    phone_a.last_device_until(false);
+
+    // Phone B interacts: Phone B hears `true`, remote PC hears `false`, Phone A stays `false`.
+    phone_b.request(&Request::Interact {});
+    phone_b.last_device_until(true);
+    remote_pc.last_device_until(false);
+
+    // Local desktop types real input (`"hi"`): Phone B immediately hears `false`.
+    write_frame(&mut local_attached.writer, &Frame::Input(b"hi".to_vec())).unwrap();
+    local.last_device_until(true);
+    phone_b.last_device_until(false);
+}
+
+/// End-to-end phone notifications with a real `hq_mobile::Phone` paired to a real host:
+/// `NeedsYou` fires immediately when backgrounded and last-used, `Clear` fires when work
+/// resumes, `replied` fires after the 10 s quiet window, desktop `Interact` triggers
+/// `StandDown`, and zero session titles reach logs (add-phone-notifications).
+#[test]
+fn phone_core_alerts_notify_clear_settle_and_stand_down() {
+    use hq_mobile::{LinkStatus, Phone, PhoneAlert, new_phone_key};
+
+    const ALERT_STUB: &str = r#"printf '\033]7501;state=working\007'
+while [ ! -e "$STUB_ARGS.ask" ]; do sleep 0.05; done
+printf '\033]7501;state=blocked:kind=permission\007'
+while [ ! -e "$STUB_ARGS.work" ]; do sleep 0.05; done
+printf '\033]7501;state=working\007'
+while [ ! -e "$STUB_ARGS.done" ]; do sleep 0.05; done
+printf '\033]7501;state=done\007'
+sleep 60
+"#;
+
+    let mut env = TestEnv::new("phalert");
+    env.stub("agy", ALERT_STUB);
+    env.start_daemon();
+    let session = match env.connect().request(&Request::New {
+        agent: Agent::Agy,
+        cwd: env.work().to_string_lossy().into_owned(),
+        args: Vec::new(),
+        term: None,
+        name: Some("Secret Login Task".into()),
+        group: None,
+    }) {
+        Response::Created { session } => session,
+        other => panic!("unexpected create: {other:?}"),
+    };
+    env.wait_status(&session.id, Status::Working);
+
+    let (mut shower, code) = env.remote_on_and_pair();
+    let folder = env.root.join("phone");
+    std::fs::create_dir_all(&folder).unwrap();
+    let phone = Phone::new(new_phone_key(), folder.to_string_lossy().into_owned()).unwrap();
+    let computer = phone.pair(code, "Alert Phone".into()).unwrap();
+    assert!(matches!(
+        shower.next_response(),
+        Response::RemotePairUsed { .. }
+    ));
+    wait_until("connected", || phone.status() == LinkStatus::Connected);
+    phone.set_notifications(true, true);
+    // Owner sends a prompt from the phone, then leaves the app / locks the phone.
+    phone.open_session(session.id.clone(), 54, 40).unwrap();
+    phone.edit(0, "go".into()).unwrap();
+    phone.send_key(hq_mobile::Key::Enter).unwrap();
+    phone.close_terminal();
+    wait_until("phone is last device", || phone.is_last_device());
+    phone.set_backgrounded(true);
+    let _ = phone.take_alerts();
+
+    let wait_alert = |what: &str, pred: &dyn Fn(&PhoneAlert) -> bool| -> PhoneAlert {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            for alert in phone.take_alerts() {
+                if pred(&alert) {
+                    return alert;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // 1. NeedsYou fires immediately.
+    std::fs::write(env.root.join("stub-args.txt.ask"), "").unwrap();
+    let asked = wait_alert(
+        "needs-you alert",
+        &|alert| matches!(alert, PhoneAlert::Notify { session_id, .. } if session_id == &session.id),
+    );
+    assert_eq!(
+        asked,
+        PhoneAlert::Notify {
+            computer_id: computer.id.clone(),
+            computer_name: computer.name.clone(),
+            session_id: session.id.clone(),
+            title: "Secret Login Task".into(),
+            body: "Antigravity needs your permission".into(),
+        }
+    );
+
+    // 2. Resuming work dismisses the notification.
+    std::fs::write(env.root.join("stub-args.txt.work"), "").unwrap();
+    let cleared = wait_alert(
+        "clear alert",
+        &|alert| matches!(alert, PhoneAlert::Clear { session_id, .. } if session_id == &session.id),
+    );
+    assert_eq!(
+        cleared,
+        PhoneAlert::Clear {
+            computer_id: computer.id.clone(),
+            session_id: session.id.clone(),
+        }
+    );
+
+    // 3. DoneUnread settles after 10 s quiet and posts "replied".
+    std::fs::write(env.root.join("stub-args.txt.done"), "").unwrap();
+    let replied = wait_alert(
+        "settled replied alert",
+        &|alert| matches!(alert, PhoneAlert::Notify { session_id, .. } if session_id == &session.id),
+    );
+    assert_eq!(
+        replied,
+        PhoneAlert::Notify {
+            computer_id: computer.id.clone(),
+            computer_name: computer.name.clone(),
+            session_id: session.id.clone(),
+            title: "Secret Login Task".into(),
+            body: "Antigravity replied".into(),
+        }
+    );
+
+    // 4. Desktop interacts -> phone immediately receives StandDown and drops last_device.
+    let mut desktop = env.connect();
+    desktop.send(&Request::Interact {});
+    let stood_down = wait_alert("stand-down alert", &|alert| {
+        matches!(alert, PhoneAlert::StandDown { .. })
+    });
+    assert_eq!(
+        stood_down,
+        PhoneAlert::StandDown {
+            computer_id: computer.id.clone(),
+        }
+    );
+    assert!(!phone.is_last_device());
+
+    // 5. Privacy: zero session titles in host log or phone link log.
+    let host_log = env.log();
+    let phone_log = phone.take_link_log().join("\n");
+    assert!(
+        !host_log.contains("Secret Login Task"),
+        "title leaked to host log"
+    );
+    assert!(
+        !phone_log.contains("Secret Login Task"),
+        "title leaked to phone link log"
+    );
+    phone.disconnect();
 }

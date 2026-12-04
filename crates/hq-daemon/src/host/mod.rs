@@ -30,14 +30,14 @@ use std::time::{Duration, Instant};
 use hq_config::SettingsWatcher;
 use hq_discovery::{Platform, SearchContext};
 use hq_protocol::{
-    ErrorCode, Frame, GroupInfo, Request, Response, SessionInfo, answer_hello, read_frame,
-    write_frame,
+    DeviceKind, ErrorCode, Frame, GroupInfo, Request, Response, SessionInfo, answer_hello,
+    read_frame, write_frame,
 };
 use hq_signals::adapters::{self, Conversation, LaunchContext, OwnerSettings, hook};
 use hq_signals::event::{Agent, EventKind, Source};
 use hq_signals::external;
 use hq_signals::forward::ForwardedPayload;
-use hq_signals::helpers::SESSION_ENV;
+use hq_signals::helpers::{SESSION_ENV, is_terminal_report};
 use hq_signals::history::{HistoryReader, HistoryRoots};
 use hq_signals::now_ms;
 use hq_signals::scanner::{PROGRAM_STATUS_SUPPORT_REPLY, Scanner, TerminalSignal};
@@ -159,6 +159,7 @@ pub fn run(options: HostOptions) -> Result<(), HostError> {
         shells_changed: Condvar::new(),
         starts: starting::Starts::default(),
         subscribers: Mutex::new(Vec::new()),
+        last_device: Mutex::new(DeviceIdentity::Local),
         usage: Mutex::new(usage::UsageBook::default()),
         resources: Mutex::new(hq_signals::resources::Sampler::new()),
         usage_settled: Condvar::new(),
@@ -340,6 +341,9 @@ struct Host {
     /// Sessions starting with the host, and why any could not (add-inactive-sessions).
     starts: starting::Starts,
     subscribers: Mutex<Vec<Subscriber>>,
+    /// The client that last deliberately interacted with this host (add-phone-notifications D1).
+    /// Lock order: `last_device` before `subscribers`.
+    last_device: Mutex<DeviceIdentity>,
     usage: Mutex<usage::UsageBook>,
     /// The process table between Usage window samples (add-usage-window D1).
     resources: Mutex<hq_signals::resources::Sampler>,
@@ -378,6 +382,14 @@ struct Host {
     _lock: std::fs::File,
 }
 
+/// Who a client connection belongs to for last-device-used tracking
+/// (add-phone-notifications D1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceIdentity {
+    Local,
+    Remote { id: String, kind: DeviceKind },
+}
+
 /// A client receiving changes; `usage` also gets usage readings.
 struct Subscriber {
     /// The connection subscribed; its subscriptions end with it.
@@ -390,6 +402,8 @@ struct Subscriber {
     visible: bool,
     /// The paired device behind the connection, as the remote gateway named it.
     device: Option<String>,
+    /// Unique client identity for `Response::LastDevice`.
+    identity: DeviceIdentity,
 }
 
 struct ClientGuard<'a>(&'a AtomicUsize);
@@ -519,9 +533,10 @@ impl Host {
         // An image arriving on this connection, which then attaches to nothing
         // (add-image-upload D1). Dropped unfinished, its partial file goes.
         let mut upload: Option<images::Upload> = None;
-        // The paired phone behind this connection, when the remote gateway names one.
+        // The paired device behind this connection, when the remote gateway names one.
         let mut device: Option<String> = None;
         let mut subscribed_usage = false;
+        let mut identity = DeviceIdentity::Local;
         let mut stop_requested = false;
         loop {
             if !greeted {
@@ -544,6 +559,9 @@ impl Host {
                             Err(refusal) => send(*self.refused_upload(current.session(), &refusal)),
                         }
                     } else if let Some((hosted, viewer)) = &attached {
+                        if !is_terminal_report(&bytes) {
+                            self.mark_interacted(&identity);
+                        }
                         self.tracking_phone(hosted, || {
                             hosted.input_from(*viewer, &bytes, now_ms());
                         });
@@ -590,12 +608,16 @@ impl Host {
                             term,
                             name,
                             group,
-                        } => send(
-                            self.create(agent, &cwd, args, term, name, group)
-                                .map(|session| Response::Created { session })
-                                .unwrap_or_else(|error| *error),
-                        ),
+                        } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.create(agent, &cwd, args, term, name, group)
+                                    .map(|session| Response::Created { session })
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
                         Request::Upload { session, size } => {
+                            self.mark_interacted(&identity);
                             match self.start_upload(&session, size, attached.is_some()) {
                                 Ok(started) => {
                                     upload = Some(started);
@@ -609,6 +631,7 @@ impl Host {
                             cols,
                             rows,
                         } => {
+                            self.mark_interacted(&identity);
                             if let Some((hosted, viewer)) = attached.take() {
                                 self.tracking_phone(&hosted, || hosted.detach(viewer));
                             }
@@ -642,6 +665,7 @@ impl Host {
                             cols,
                             rows,
                         } => {
+                            self.mark_interacted(&identity);
                             if let Some((hosted, viewer)) = attached.take() {
                                 self.tracking_phone(&hosted, || hosted.detach(viewer));
                             }
@@ -667,14 +691,17 @@ impl Host {
                                 Err(error) => send(*error),
                             }
                         }
-                        Request::CloseShell { session } => send(
-                            self.resolve(&session)
-                                .map(|row| {
-                                    self.end_shell(&row.id);
-                                    Response::Done
-                                })
-                                .unwrap_or_else(|error| *error),
-                        ),
+                        Request::CloseShell { session } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.resolve(&session)
+                                    .map(|row| {
+                                        self.end_shell(&row.id);
+                                        Response::Done
+                                    })
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
                         Request::Resize { cols, rows } => {
                             if let Some((hosted, viewer)) = &attached {
                                 hosted.resize(*viewer, cols, rows);
@@ -686,100 +713,156 @@ impl Host {
                             }
                             send(Response::Detached);
                         }
-                        Request::Rename { session, name } => send(
-                            self.rename(&session, &name)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::Close { session } => send(
-                            self.close(&session)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::Kill { session } => send(
-                            self.kill(&session)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::Resume { session, term } => send(
-                            self.resume(&session, term)
-                                .map(|session| Response::Created { session })
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::BringIn { session, term } => send(
-                            self.bring_in(&session, term)
-                                .map(|session| Response::Created { session })
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::Add { sessions } => send(
-                            self.add_to_sidebar(&sessions)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::Remove { sessions } => send(
-                            self.remove_from_sidebar(&sessions)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::RemoveConversation { session, way } => send(
-                            self.remove_conversation(&session, way)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::NewGroup { name, session } => send(
-                            self.new_group(name.as_deref(), session.as_deref())
-                                .map(|group| Response::GroupCreated { group })
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::RenameGroup { group, name } => send(
-                            self.rename_group(group, &name)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::DeleteGroup { group } => send(
-                            self.delete_group(group)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::MoveGroup { group, before } => send(
-                            self.move_group(group, before)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::CollapseGroup { group, collapsed } => send(
-                            self.collapse_group(group, collapsed)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::SetGroupColor { group, color } => send(
-                            self.set_group_color(group, color.as_deref())
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::SetGroup { session, group } => send(
-                            self.set_group(&session, group)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
-                        Request::Seen { session } => send(
-                            self.seen(&session)
-                                .map(|()| Response::Done)
-                                .unwrap_or_else(|error| *error),
-                        ),
+                        Request::Rename { session, name } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.rename(&session, &name)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::Close { session } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.close(&session)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::Kill { session } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.kill(&session)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::Resume { session, term } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.resume(&session, term)
+                                    .map(|session| Response::Created { session })
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::BringIn { session, term } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.bring_in(&session, term)
+                                    .map(|session| Response::Created { session })
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::Add { sessions } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.add_to_sidebar(&sessions)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::Remove { sessions } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.remove_from_sidebar(&sessions)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::RemoveConversation { session, way } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.remove_conversation(&session, way)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::NewGroup { name, session } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.new_group(name.as_deref(), session.as_deref())
+                                    .map(|group| Response::GroupCreated { group })
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::RenameGroup { group, name } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.rename_group(group, &name)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::DeleteGroup { group } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.delete_group(group)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::MoveGroup { group, before } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.move_group(group, before)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::CollapseGroup { group, collapsed } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.collapse_group(group, collapsed)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::SetGroupColor { group, color } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.set_group_color(group, color.as_deref())
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::SetGroup { session, group } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.set_group(&session, group)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
+                        Request::Seen { session } => {
+                            self.mark_interacted(&identity);
+                            send(
+                                self.seen(&session)
+                                    .map(|()| Response::Done)
+                                    .unwrap_or_else(|error| *error),
+                            );
+                        }
                         Request::Subscribe { usage } => {
                             if usage {
                                 subscribed_usage = true;
                             }
-                            lock(&self.subscribers).push(Subscriber {
-                                connection,
-                                tx: tx.clone(),
-                                usage,
-                                follows: None,
-                                visible: true,
-                                device: device.clone(),
-                            });
+                            {
+                                let last = lock(&self.last_device);
+                                let here = *last == identity;
+                                lock(&self.subscribers).push(Subscriber {
+                                    connection,
+                                    tx: tx.clone(),
+                                    usage,
+                                    follows: None,
+                                    visible: true,
+                                    device: device.clone(),
+                                    identity: identity.clone(),
+                                });
+                                // Queue `Done` and initial `LastDevice` before releasing
+                                // `last_device` so later broadcasts stay ordered after it.
+                                send(Response::Done);
+                                send(Response::LastDevice { here });
+                            }
                             self.wake_outside();
-                            send(Response::Done);
                         }
                         Request::Visible { visible } => {
                             for subscriber in lock(&self.subscribers).iter_mut() {
@@ -800,6 +883,7 @@ impl Host {
                             agents: self.usage(subscribed_usage),
                         }),
                         Request::RefreshUsage {} => {
+                            self.mark_interacted(&identity);
                             self.refresh_usage();
                             send(Response::Done);
                         }
@@ -817,7 +901,14 @@ impl Host {
                                 self.tracking_phone(hosted, || hosted.focus(*viewer));
                             }
                         }
-                        Request::Device { name } => device = Some(name),
+                        Request::Interact {} => {
+                            self.mark_interacted(&identity);
+                        }
+                        Request::Device { name, id, kind } => {
+                            let unique = id.unwrap_or_else(|| name.clone());
+                            device = Some(name);
+                            identity = DeviceIdentity::Remote { id: unique, kind };
+                        }
                         Request::Pair { .. } => send(Response::error(
                             ErrorCode::BadRequest,
                             "pairing is for other devices, through remote control",
@@ -857,6 +948,26 @@ impl Host {
     }
 
     // ---- requests --------------------------------------------------------------
+
+    /// Records `actor` as the last device that deliberately interacted with this host,
+    /// telling subscribed clients whenever ownership changes (add-phone-notifications D1).
+    fn mark_interacted(&self, actor: &DeviceIdentity) {
+        let mut last = lock(&self.last_device);
+        if *last == *actor {
+            return;
+        }
+        *last = actor.clone();
+        let mut subscribers = lock(&self.subscribers);
+        subscribers.retain(|subscriber| {
+            let here = subscriber.identity == *last;
+            subscriber
+                .tx
+                .send(Outgoing::Frame(Frame::response(&Response::LastDevice {
+                    here,
+                })))
+                .is_ok()
+        });
+    }
 
     /// Every session, as the client on `device` sees them.
     fn list(&self, device: Option<&str>) -> OpResult<Response> {

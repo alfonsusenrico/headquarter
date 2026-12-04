@@ -143,6 +143,7 @@ fn allowed(kind: DeviceKind, request: &Request) -> bool {
         | Request::Detach {}
         | Request::Resize { .. }
         | Request::Focus {}
+        | Request::Interact {}
         | Request::Resume { .. }
         | Request::Add { .. }
         | Request::Seen { .. }
@@ -1061,6 +1062,8 @@ async fn proxy(
         if greeting {
             let named = Frame::request(&Request::Device {
                 name: stream.name.clone(),
+                id: Some(stream.device.clone()),
+                kind: stream.kind,
             });
             if hq_remote::write_frame(&mut to_host, &named).await.is_err() {
                 break;
@@ -1083,6 +1086,7 @@ mod tests {
         let both = [
             Request::List {},
             Request::Focus {},
+            Request::Interact {},
             Request::Resume {
                 session: "s".into(),
                 term: None,
@@ -1125,6 +1129,8 @@ mod tests {
             Request::RemoteStatus {},
             Request::Device {
                 name: "MacBook".into(),
+                id: Some("endpoint-1".into()),
+                kind: DeviceKind::Desktop,
             },
             Request::Unpair {},
         ];

@@ -1,11 +1,18 @@
 package com.alfonsusenrico.headquarter.ui
 
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,6 +29,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,12 +37,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.alfonsusenrico.headquarter.AlertNotifier
 import com.alfonsusenrico.headquarter.BuildConfig
 import com.alfonsusenrico.headquarter.Core
 import com.alfonsusenrico.headquarter.R
@@ -44,6 +57,7 @@ import kotlinx.coroutines.launch
 import uniffi.hq_mobile.ComputerInfo
 import uniffi.hq_mobile.LinkStatus
 import uniffi.hq_mobile.MobileException
+import android.provider.Settings as AndroidSettings
 
 @Composable
 fun SettingsScreen(
@@ -55,14 +69,82 @@ fun SettingsScreen(
     onBack: () -> Unit,
 ) {
     val tokens = LocalTokens.current
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val phone = core.phone
     val computers = remember(version) { phone.computers() }
     val status = remember(version) { phone.status() }
     val path = remember(version) { phone.path() }
     var appLock by remember { mutableStateOf(core.settings.appLock && core.lockAvailable()) }
     var updateCheck by remember { mutableStateOf(core.settings.updateCheck) }
+    var hasNotificationPermission by remember { mutableStateOf(AlertNotifier.hasPermission(context)) }
+    var notificationsEnabled by remember {
+        mutableStateOf(core.settings.notificationsEnabled && hasNotificationPermission)
+    }
+    var notifyNeedsYou by remember { mutableStateOf(core.settings.notifyNeedsYou) }
+    var notifyReplied by remember { mutableStateOf(core.settings.notifyReplied) }
+    var batteryUnrestricted by remember { mutableStateOf(isBatteryUnrestricted(context)) }
+    var permissionDenied by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
     var confirming by remember { mutableStateOf<ComputerInfo?>(null) }
+
+    // Refresh OS permission and battery exemption status when returning from Android settings.
+    DisposableEffect(lifecycleOwner) {
+        val observer =
+            LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    val granted = AlertNotifier.hasPermission(context)
+                    hasNotificationPermission = granted
+                    if (!granted && notificationsEnabled) {
+                        notificationsEnabled = false
+                        core.settings.notificationsEnabled = false
+                        core.syncNotificationSettings()
+                    }
+                    if (granted) permissionDenied = false
+                    batteryUnrestricted = isBatteryUnrestricted(context)
+                }
+            }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val permissionLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            hasNotificationPermission = granted && AlertNotifier.hasPermission(context)
+            if (hasNotificationPermission) {
+                permissionDenied = false
+                notificationsEnabled = true
+                core.settings.notificationsEnabled = true
+                core.syncNotificationSettings()
+            } else {
+                permissionDenied = true
+                notificationsEnabled = false
+                core.settings.notificationsEnabled = false
+                core.syncNotificationSettings()
+            }
+        }
+
+    fun toggleNotifications(wantEnabled: Boolean) {
+        if (!wantEnabled) {
+            permissionDenied = false
+            notificationsEnabled = false
+            core.settings.notificationsEnabled = false
+            core.syncNotificationSettings()
+            return
+        }
+        if (AlertNotifier.hasPermission(context)) {
+            hasNotificationPermission = true
+            permissionDenied = false
+            notificationsEnabled = true
+            core.settings.notificationsEnabled = true
+            core.syncNotificationSettings()
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            permissionDenied = true
+            openNotificationSettings(context)
+        }
+    }
 
     fun unpair(computer: ComputerInfo) {
         core.io {
@@ -124,6 +206,64 @@ fun SettingsScreen(
                     onClick = { go(Route.Pair) },
                 )
             }
+            SectionLabel("Notifications")
+            Card {
+                SettingRow(
+                    "Session notifications",
+                    "Alerts while backgrounded or locked, only when this phone was the last device used.",
+                ) {
+                    Switch(
+                        checked = notificationsEnabled,
+                        onCheckedChange = ::toggleNotifications,
+                    )
+                }
+                if (permissionDenied) {
+                    SettingRow(
+                        "Notification permission is off",
+                        "Tap to allow Headquarter notifications in Android settings.",
+                        accent = true,
+                        onClick = { openNotificationSettings(context) },
+                    )
+                }
+                if (notificationsEnabled) {
+                    SettingRow(
+                        "Needs you",
+                        "Permission prompts, questions, and sign-ins.",
+                    ) {
+                        Switch(
+                            checked = notifyNeedsYou,
+                            onCheckedChange = {
+                                notifyNeedsYou = it
+                                core.settings.notifyNeedsYou = it
+                                core.syncNotificationSettings()
+                            },
+                        )
+                    }
+                    SettingRow(
+                        "Replies",
+                        "When an agent finishes a turn and stays unread for 10 seconds.",
+                    ) {
+                        Switch(
+                            checked = notifyReplied,
+                            onCheckedChange = {
+                                notifyReplied = it
+                                core.settings.notifyReplied = it
+                                core.syncNotificationSettings()
+                            },
+                        )
+                    }
+                    SettingRow(
+                        if (batteryUnrestricted) "Battery: Unrestricted" else "Battery: Optimized",
+                        if (batteryUnrestricted) {
+                            "Background alerts stay responsive while locked."
+                        } else {
+                            "Tap to allow Unrestricted battery so locked-screen alerts are not delayed."
+                        },
+                        accent = !batteryUnrestricted,
+                        onClick = { openBatterySettings(context) },
+                    )
+                }
+            }
             SectionLabel("Security")
             Card {
                 val available = core.lockAvailable()
@@ -179,8 +319,16 @@ fun SettingsScreen(
             SectionLabel("Connection")
             Card {
                 SettingRow(
-                    "Connected only while open",
-                    "The app disconnects 30 seconds after you leave it, to save data and battery.",
+                    if (notificationsEnabled) {
+                        "Watches only while this phone was used last"
+                    } else {
+                        "Connected only while open"
+                    },
+                    if (notificationsEnabled) {
+                        "Keeps a quiet background link after you use this phone, and stops as soon as you use a desktop."
+                    } else {
+                        "The app disconnects 30 seconds after you leave it, to save data and battery."
+                    },
                 )
             }
             SectionLabel("Updates")
@@ -199,6 +347,44 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+}
+
+private fun isBatteryUnrestricted(context: Context): Boolean {
+    val power = context.getSystemService(PowerManager::class.java) ?: return false
+    return power.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+private fun openNotificationSettings(context: Context) {
+    val intent =
+        Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+    try {
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        openAppDetails(context)
+    }
+}
+
+private fun openBatterySettings(context: Context) {
+    val intent = Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+    try {
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        openAppDetails(context)
+    }
+}
+
+private fun openAppDetails(context: Context) {
+    val details =
+        Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+        }
+    try {
+        context.startActivity(details)
+    } catch (_: ActivityNotFoundException) {
+        // Nothing can open settings on this device.
     }
 }
 

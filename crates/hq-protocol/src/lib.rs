@@ -5,6 +5,7 @@
 //! [`Request`] or [`Response`]; output and input frames carry raw terminal bytes.
 
 pub mod image;
+pub mod notifications;
 pub mod paste;
 pub mod sidebar;
 pub mod usage;
@@ -18,7 +19,7 @@ pub use hq_signals::resources::Footprint;
 use hq_signals::status::Status;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 pub const MAX_PAYLOAD: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,11 +278,21 @@ pub enum Request {
     /// The owner brought the attached session to the front on this client: its terminal
     /// takes this client's size (add-remote-gateway D6).
     Focus {},
-    /// Names the paired phone behind this connection, for other clients' "In use on"
-    /// notices. Sent only by the remote gateway; a phone's own is refused
-    /// (fix-terminal-in-use-elsewhere D2).
+    /// The owner deliberately interacted with Headquarter on this client (clicking, typing,
+    /// scrolling, or opening the unlocked phone app), claiming the host's last-device-used
+    /// state so other phones stand down (add-phone-notifications D1). Sends no response.
+    Interact {},
+    /// Names the paired device behind this connection, for "In use on" notices and
+    /// last-device-used tracking. Sent only by the remote gateway; a device's own is
+    /// refused (fix-terminal-in-use-elsewhere D2, add-phone-notifications D1).
     Device {
         name: String,
+        /// The paired device's unique endpoint id, injected by the remote gateway.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// What the paired device is, injected by the remote gateway.
+        #[serde(default, skip_serializing_if = "DeviceKind::is_phone")]
+        kind: DeviceKind,
     },
     /// A phone that is not paired yet presents the pairing code's secret; handled by the
     /// remote gateway, never forwarded to the host.
@@ -510,6 +521,11 @@ pub enum Response {
     /// whenever it changes (fix-terminal-in-use-elsewhere D1).
     InUse {
         holder: Holder,
+    },
+    /// Whether this client is the host's last-used device, pushed after `Subscribe` and
+    /// whenever active-device ownership changes (add-phone-notifications D1).
+    LastDevice {
+        here: bool,
     },
     /// The attached session's agent exited.
     Ended {
@@ -1222,6 +1238,7 @@ mod tests {
     fn remote_messages_round_trip() {
         for request in [
             Request::Focus {},
+            Request::Interact {},
             Request::Pair {
                 secret: "s3cret".into(),
                 name: "Pixel 8".into(),
@@ -1248,6 +1265,13 @@ mod tests {
             },
             Request::Device {
                 name: "Pixel 8".into(),
+                id: Some("endpoint-a".into()),
+                kind: DeviceKind::Phone,
+            },
+            Request::Device {
+                name: "Studio PC".into(),
+                id: Some("endpoint-b".into()),
+                kind: DeviceKind::Desktop,
             },
         ] {
             let bytes = serde_json::to_vec(&request).unwrap();
@@ -1315,6 +1339,8 @@ mod tests {
                     name: "Pixel 8".into(),
                 },
             },
+            Response::LastDevice { here: true },
+            Response::LastDevice { here: false },
         ] {
             let bytes = serde_json::to_vec(&response).unwrap();
             assert_eq!(Response::parse(&bytes).unwrap(), response);

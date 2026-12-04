@@ -22,8 +22,10 @@ const ANSWER_WAIT: Duration = Duration::from_secs(15);
 /// Shorter timeout for the first stored-relay dial when a multi-relay fallback is available,
 /// so a host whose n0 relay moved is reached well within 15 seconds (fix-phone-scroll-latency D3).
 const STORED_RELAY_DIAL_WAIT: Duration = Duration::from_secs(8);
-/// The longest wait between reconnects (D6).
+/// The longest wait between reconnects while on screen (D6).
 const MAX_DELAY: Duration = Duration::from_secs(15);
+/// The longest wait between reconnects while background-watching (add-phone-notifications D3).
+const BACKGROUND_MAX_DELAY: Duration = Duration::from_secs(60);
 
 pub(crate) enum Command {
     /// A request the host answers. The answer goes back on `answer`.
@@ -181,7 +183,12 @@ async fn run(
                 },
             }
         }
-        delay = (delay * 2).min(MAX_DELAY);
+        let cap = if shared.is_backgrounded() {
+            BACKGROUND_MAX_DELAY
+        } else {
+            MAX_DELAY
+        };
+        delay = (delay * 2).min(cap);
     }
 }
 
@@ -473,6 +480,7 @@ async fn serve_connection(
     let mut session = Session {
         shared,
         link_id,
+        computer_id: computer.id.clone(),
         send,
         recv: Some(recv),
         pending: VecDeque::new(),
@@ -486,7 +494,7 @@ async fn serve_connection(
     ] {
         match session.ask_now(request).await {
             Some(Response::Sessions { sessions, groups }) => {
-                shared.listed(link_id, sessions, groups)
+                shared.listed(link_id, &computer.id, sessions, groups);
             }
             Some(Response::Usage { agents }) => shared.usage(link_id, agents),
             Some(Response::Done) => {}
@@ -495,6 +503,19 @@ async fn serve_connection(
     }
     if !shared.is_current_link(link_id) {
         return Ending::Stopped;
+    }
+    if shared.is_backgrounded()
+        && session
+            .ask_now(Request::Visible { visible: false })
+            .await
+            .is_none()
+    {
+        return lost(false, "no answer setting background visibility");
+    }
+    if shared.take_want_interact()
+        && let Err(error) = session.write(&Frame::request(&Request::Interact {})).await
+    {
+        return lost(false, format!("interact: {error}"));
     }
     shared.connected(link_id, connection.clone());
     let connected_at = std::time::Instant::now();
@@ -554,6 +575,7 @@ fn removed_by_computer(connection: &Connection) -> bool {
 struct Session<'a> {
     shared: &'a Arc<Shared>,
     link_id: u64,
+    computer_id: String,
     send: SendStream,
     /// Read directly during setup, then handed to the frame reader for good.
     recv: Option<RecvStream>,
@@ -575,7 +597,10 @@ impl Session<'_> {
                 match hq_remote::read_frame(self.recv.as_mut()?).await {
                     Ok(Some(Frame::Control(bytes))) => {
                         let response = Response::parse(&bytes).ok()?;
-                        if let Taken::Answer(answer) = self.shared.take_in(self.link_id, response) {
+                        if let Taken::Answer(answer) =
+                            self.shared
+                                .take_in(self.link_id, &self.computer_id, response)
+                        {
                             return Some(*answer);
                         }
                     }
@@ -611,13 +636,25 @@ impl Session<'_> {
         rx: &mut mpsc::UnboundedReceiver<Command>,
     ) -> Ending {
         loop {
+            let next_due = self.shared.next_reply_deadline();
+            let reply_timer = async {
+                match next_due {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
+                () = reply_timer => {
+                    self.shared.flush_due_alerts(std::time::Instant::now());
+                }
                 // A channel, not `read_frame` itself: a command winning this race must never
                 // drop half a frame (fix-phone-scroll-link D4).
                 frame = frames.recv() => match frame.unwrap_or(Ok(None)) {
                     Ok(Some(Frame::Control(bytes))) => {
                         let Ok(response) = Response::parse(&bytes) else { continue };
-                        match self.shared.take_in(self.link_id, response) {
+                        match self.shared.take_in(self.link_id, &self.computer_id, response) {
                             Taken::Change => {}
                             Taken::Answer(answer) => {
                                 if let Some(waiting) = self.pending.pop_front() {

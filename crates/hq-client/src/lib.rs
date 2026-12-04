@@ -337,6 +337,8 @@ pub enum Change {
         session: String,
         details: SessionDetails,
     },
+    /// Whether this client is the host's last device used (add-phone-notifications D1).
+    LastDevice(bool),
 }
 
 /// Tells the host what this feed's client shows: which session's details, and whether
@@ -355,6 +357,11 @@ impl FeedControl {
 
     pub fn set_visible(&mut self, visible: bool) -> Result<()> {
         self.send(&Request::Visible { visible })
+    }
+
+    /// Tells the host the owner interacted with this client (add-phone-notifications D1).
+    pub fn interact(&mut self) -> Result<()> {
+        self.send(&Request::Interact {})
     }
 
     fn send(&mut self, request: &Request) -> Result<()> {
@@ -461,6 +468,7 @@ fn incoming(response: Response) -> Incoming {
         Response::DetailsChanged { session, details } => {
             Incoming::Change(Change::Details { session, details })
         }
+        Response::LastDevice { here } => Incoming::Change(Change::LastDevice(here)),
         other => Incoming::Answer(other),
     }
 }

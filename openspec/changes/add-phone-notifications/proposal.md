@@ -1,6 +1,6 @@
 # Phone notifications when the phone was the last device used
 
-Status: proposed on 2026-12-04; awaiting owner choice of delivery option and approval before building.
+Status: approved by the owner on 2026-12-04 (Option (a) foreground service + all recommended defaults).
 
 ## Why
 

@@ -16,6 +16,18 @@ class Settings(
         get() = prefs.getBoolean("app_lock", false)
         set(value) = prefs.edit { putBoolean("app_lock", value) }
 
+    var notificationsEnabled: Boolean
+        get() = prefs.getBoolean("notifications_enabled", false)
+        set(value) = prefs.edit { putBoolean("notifications_enabled", value) }
+
+    var notifyNeedsYou: Boolean
+        get() = prefs.getBoolean("notify_needs_you", true)
+        set(value) = prefs.edit { putBoolean("notify_needs_you", value) }
+
+    var notifyReplied: Boolean
+        get() = prefs.getBoolean("notify_replied", true)
+        set(value) = prefs.edit { putBoolean("notify_replied", value) }
+
     var updateCheck: Boolean
         get() = prefs.getBoolean("update_check", true)
         set(value) = prefs.edit { putBoolean("update_check", value) }
