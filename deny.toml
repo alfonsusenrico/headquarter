@@ -36,10 +36,6 @@ confidence-threshold = 0.9
 # The list is policy, not inventory; allowances may be unused today.
 unused-allowed-license = "allow"
 
-[licenses.private]
-# Workspace crates are not published and carry no licence field.
-ignore = true
-
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"

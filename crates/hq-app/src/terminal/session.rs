@@ -4,13 +4,14 @@
 
 use std::cell::Cell;
 use std::io::BufReader;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::ClipboardType;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{App, ClipboardItem, Context, Task};
-use hq_protocol::{Frame, Holder, Request, Response, SessionInfo, read_frame, write_frame};
+use hq_protocol::{Frame, Holder, Request, Response, SessionInfo, read_frame};
 
 use super::model::{GridSize, TerminalModel};
 use crate::hosts::HostId;
@@ -34,12 +35,45 @@ enum Incoming {
     Failed(String),
 }
 
+/// Bounded background writer for one terminal stream so a stalled remote QUIC link never
+/// blocks the GPUI UI thread on keystrokes, resizes, or focus changes.
+const WRITE_QUEUE: usize = 256;
+
+struct StreamSender {
+    writer: hq_client::Writer,
+    tx: mpsc::SyncSender<Frame>,
+}
+
+impl StreamSender {
+    fn spawn(writer: hq_client::Writer) -> StreamSender {
+        let (tx, rx) = mpsc::sync_channel::<Frame>(WRITE_QUEUE);
+        let send_writer = writer.clone();
+        std::thread::spawn(move || {
+            while let Ok(frame) = rx.recv() {
+                if send_writer.write_frame(&frame).is_err() {
+                    send_writer.shutdown();
+                    break;
+                }
+            }
+        });
+        StreamSender { writer, tx }
+    }
+
+    fn send(&self, frame: Frame) -> bool {
+        self.tx.try_send(frame).is_ok()
+    }
+
+    fn shutdown(&self) {
+        self.writer.shutdown();
+    }
+}
+
 pub struct TerminalSession {
     pub info: SessionInfo,
     /// The host the session runs on (add-merged-host-list D4).
     pub host: HostId,
     model: TerminalModel,
-    writer: Option<hq_client::Writer>,
+    writer: Option<StreamSender>,
     /// Why the pane shows no live agent: it ended, or the connection failed.
     pub ended: Option<String>,
     /// How many copies the agent has made (OSC 52), and the note for the latest, so
@@ -153,13 +187,15 @@ impl TerminalSession {
             Incoming::Connected(stream) => {
                 let size = self.model.size();
                 if self.reconnecting {
+                    let cursor = self.model.default_cursor();
                     self.model = TerminalModel::new(size, self.model.palette());
+                    self.model.set_default_cursor(cursor);
                     self.holder = None;
                     self.last_input.set(None);
                     self.reconnecting = false;
                 }
                 self.ended = None;
-                self.writer = Some(stream);
+                self.writer = Some(StreamSender::spawn(stream));
                 self.send(&Frame::request(&Request::Resize {
                     cols: clamp(size.columns),
                     rows: clamp(size.rows),
@@ -214,8 +250,8 @@ impl TerminalSession {
 
     fn send(&self, frame: &Frame) -> bool {
         self.writer
-            .clone()
-            .is_some_and(|mut stream| write_frame(&mut stream, frame).is_ok())
+            .as_ref()
+            .is_some_and(|stream| stream.send(frame.clone()))
     }
 
     /// Owner input: keys, pasted text, composed characters.

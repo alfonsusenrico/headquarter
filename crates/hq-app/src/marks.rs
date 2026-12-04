@@ -273,9 +273,12 @@ fn zip_entry(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
             8 => {
                 let mut out = Vec::with_capacity(unpacked);
                 flate2::read::DeflateDecoder::new(data)
-                    .take(MAX_BYTES)
+                    .take(MAX_BYTES + 1)
                     .read_to_end(&mut out)
                     .map_err(|error| error.to_string())?;
+                if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_BYTES {
+                    return Err(format!("`{name}` is too large"));
+                }
                 Ok(out)
             }
             other => Err(format!("`{name}` uses compression method {other}")),

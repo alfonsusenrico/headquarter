@@ -16,6 +16,7 @@ permissions:
 jobs:
   apk:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     # The signing key lives in this environment, which only version tags may use (D3).
     environment: android-release
     env:
@@ -35,7 +36,7 @@ jobs:
       - name: Android SDK packages
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$sdkmanager" --licenses > /dev/null
+          { yes || true; } | "$sdkmanager" --licenses > /dev/null
           "$sdkmanager" "platforms;android-37.0" "build-tools;37.0.0" "ndk;$NDK_VERSION" > /dev/null
           # The runner points at its own NDK. The core is built with this one.
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
@@ -54,6 +55,7 @@ jobs:
           done
           export HQ_ANDROID_KEYSTORE="$RUNNER_TEMP/release.jks"
           trap 'rm -f "$HQ_ANDROID_KEYSTORE"' EXIT
+          install -m 600 /dev/null "$HQ_ANDROID_KEYSTORE"
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$HQ_ANDROID_KEYSTORE"
           # The release APK ships arm64-v8a only (ship-arm64-apk).
           (cd mobile/android && HQ_ANDROID_ABIS=arm64-v8a ./gradlew --no-daemon assembleRelease)

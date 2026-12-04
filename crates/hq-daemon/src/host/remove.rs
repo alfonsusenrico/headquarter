@@ -74,6 +74,9 @@ impl Host {
     /// Moves the transcript and the folder Claude Code keeps beside it (sub-agents,
     /// tool output) to the Trash.
     fn trash_claude(&self, conversation: &str) -> Result<(), String> {
+        if !hq_signals::history::is_conversation_id(conversation) {
+            return Err("invalid conversation id".to_owned());
+        }
         let projects = paths::claude_config_dir()
             .ok_or("the home folder is unknown")?
             .join("projects");
@@ -94,12 +97,17 @@ impl Host {
         let codex = self
             .resolve_agent(Agent::Codex)
             .map_err(|error| super::usage::problem_text(*error))?;
-        let mut child = Command::new(&codex)
+        let mut command = Command::new(&codex);
+        command
             .args(args)
             .env("PATH", hq_discovery::shell::agent_path(&codex))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        for marker in hq_signals::adapters::PARENT_SESSION_MARKERS {
+            command.env_remove(marker);
+        }
+        let mut child = command
             .spawn()
             .map_err(|error| format!("cannot start codex: {error}"))?;
         let deadline = Instant::now() + CODEX_TIMEOUT;

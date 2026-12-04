@@ -70,6 +70,7 @@ class Core(
     fun unlocked() {
         lockedFlow.value = false
         phone.connect()
+        checkForUpdate()
     }
 
     fun setAppLock(enabled: Boolean) {
@@ -82,9 +83,11 @@ class Core(
         if (leftAt != 0L && away > LOCK_AFTER_MS && settings.appLock && lockAvailable()) {
             lockedFlow.value = true
         }
-        if (!lockedFlow.value) phone.connect()
+        if (!lockedFlow.value) {
+            phone.connect()
+            checkForUpdate()
+        }
         watch()
-        checkForUpdate()
     }
 
     override fun onStop(owner: LifecycleOwner) {
@@ -126,7 +129,6 @@ class Core(
         }
         val now = System.currentTimeMillis()
         if (!settings.updateCheck || now - settings.lastUpdateCheck < UpdateCheck.DAY_MS) return
-        settings.lastUpdateCheck = now
         scope.launch(Dispatchers.IO) {
             val found =
                 try {
@@ -134,7 +136,11 @@ class Core(
                 } catch (error: java.io.IOException) {
                     android.util.Log.i("Headquarter", "update check failed: ${error.javaClass.simpleName}")
                     return@launch
+                } catch (error: org.json.JSONException) {
+                    android.util.Log.i("Headquarter", "update check failed: ${error.javaClass.simpleName}")
+                    return@launch
                 }
+            settings.lastUpdateCheck = System.currentTimeMillis()
             settings.newerRelease = found?.let { "${it.version} ${it.page}" }
             newerFlow.value = found
         }
@@ -142,12 +148,22 @@ class Core(
 
     private fun savedNewer(): NewerRelease? {
         val saved = settings.newerRelease?.split(" ", limit = 2) ?: return null
-        return NewerRelease(saved[0], saved.getOrElse(1) { "" })
+        val page = saved.getOrElse(1) { "" }
+        if (!page.startsWith("https://")) return null
+        return NewerRelease(saved[0], page)
     }
 
     /** Runs a blocking core call off the main thread. */
     fun io(block: () -> Unit) {
         scope.launch(Dispatchers.IO) { block() }
+    }
+
+    /**
+     * Runs terminal lifecycle calls (open, resize, close) sequentially off the main thread
+     * so closing a previous screen never races with opening the next one.
+     */
+    fun terminal(block: () -> Unit) {
+        scope.launch(terminalOps) { block() }
     }
 
     /**
@@ -159,6 +175,7 @@ class Core(
     }
 
     private val inputs = Dispatchers.IO.limitedParallelism(1)
+    private val terminalOps = Dispatchers.IO.limitedParallelism(1)
 
     private companion object {
         const val DISCONNECT_AFTER_MS = 30_000L

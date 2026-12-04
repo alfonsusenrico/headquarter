@@ -87,6 +87,7 @@ fn relative_imports_resolve_against_the_settings_folder() {
     assert!(
         error
             .message
+            .replace('\\', "/")
             .contains(".config/headquarter/themes/missing.toml"),
         "{error}"
     );

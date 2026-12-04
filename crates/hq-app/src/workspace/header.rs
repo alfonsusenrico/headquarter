@@ -37,9 +37,9 @@ impl Workspace {
         // (add-merged-host-list D2).
         let host = shown.as_deref().map(|id| self.host_of(id));
         let mut told = false;
-        for (owner, control) in &mut self.hosts.controls {
+        for (owner, control) in &self.hosts.controls {
             let follow = shown.as_deref().filter(|_| host.as_ref() == Some(owner));
-            told |= control.follow(follow).is_ok() && follow.is_some() == shown.is_some();
+            told |= control.follow(follow) && follow.is_some() == shown.is_some();
         }
         if told || shown.is_none() {
             self.details_open = false;

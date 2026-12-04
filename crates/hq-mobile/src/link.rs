@@ -17,6 +17,8 @@ use crate::{LinkStatus, MobileError, Shared, Taken};
 
 /// How long dialling a computer may take before it counts as unreachable.
 const DIAL_WAIT: Duration = Duration::from_secs(15);
+/// How long handshake and setup frames may take before timing out.
+const ANSWER_WAIT: Duration = Duration::from_secs(15);
 /// The longest wait between reconnects (D6).
 const MAX_DELAY: Duration = Duration::from_secs(15);
 
@@ -56,9 +58,10 @@ impl Link {
         shared: Arc<Shared>,
         key: SecretKey,
         computer: String,
+        link_id: u64,
     ) -> Link {
         let (tx, rx) = mpsc::unbounded_channel();
-        let task = runtime.spawn(run(shared, key, computer.clone(), rx));
+        let task = runtime.spawn(run(shared, key, computer.clone(), link_id, rx));
         Link {
             tx,
             computer,
@@ -104,25 +107,32 @@ async fn run(
     shared: Arc<Shared>,
     key: SecretKey,
     id: String,
+    link_id: u64,
     mut rx: mpsc::UnboundedReceiver<Command>,
 ) {
     let mut delay = Duration::from_secs(1);
     let mut attempts = 0u32;
     let mut since: Option<u64> = None;
     loop {
+        if !shared.is_current_link(link_id) {
+            return;
+        }
         let Some(computer) = shared.computer(&id) else {
             return;
         };
-        shared.set_link(match since {
-            None => LinkStatus::Connecting,
-            Some(since_ms) => LinkStatus::Reconnecting { since_ms, attempts },
-        });
-        let ending = connect(&shared, &key, &computer, &mut rx).await;
+        shared.set_link(
+            link_id,
+            match since {
+                None => LinkStatus::Connecting,
+                Some(since_ms) => LinkStatus::Reconnecting { since_ms, attempts },
+            },
+        );
+        let ending = connect(&shared, link_id, &key, &computer, &mut rx).await;
         shared.note_link(ending_line(&ending));
         match ending {
             Ending::Stopped => return,
             Ending::Final(status) => {
-                shared.set_link(status);
+                shared.set_link(link_id, status);
                 // Requests fail until the app picks another computer or pairs again.
                 while let Some(command) = rx.recv().await {
                     drop(command);
@@ -132,7 +142,10 @@ async fn run(
             Ending::Lost { was_connected, .. } => {
                 // A link being stopped, or for a computer just forgotten, says nothing more:
                 // the status now belongs to whatever replaced it.
-                if rx.is_closed() || shared.computer(&id).is_none() {
+                if rx.is_closed()
+                    || !shared.is_current_link(link_id)
+                    || shared.computer(&id).is_none()
+                {
                     return;
                 }
                 if was_connected {
@@ -145,10 +158,13 @@ async fn run(
             }
         }
         attempts += 1;
-        shared.set_link(LinkStatus::Reconnecting {
-            since_ms: since.unwrap_or_default(),
-            attempts,
-        });
+        shared.set_link(
+            link_id,
+            LinkStatus::Reconnecting {
+                since_ms: since.unwrap_or_default(),
+                attempts,
+            },
+        );
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {
@@ -193,22 +209,40 @@ pub(crate) fn address(computer: &Computer) -> Option<EndpointAddr> {
     Some(addr)
 }
 
-/// Binds and dials, then opens the one stream the gateway serves.
+/// Binds and dials, then opens the one stream the gateway serves. Closes the endpoint
+/// cleanly on any failure so no relay sockets leak.
 pub(crate) async fn dial(
     key: &SecretKey,
     relays: &Relays,
     addr: EndpointAddr,
 ) -> Result<(Endpoint, Connection, SendStream, RecvStream), String> {
     let endpoint = hq_remote::bind(key.clone(), relays, &[]).await?;
-    let connection = tokio::time::timeout(DIAL_WAIT, endpoint.connect(addr, hq_remote::ALPN))
-        .await
-        .map_err(|_| "the computer did not answer".to_owned())?
-        .map_err(|error| error.to_string())?;
-    let (send, recv) = connection
-        .open_bi()
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok((endpoint, connection, send, recv))
+    let connected =
+        match tokio::time::timeout(DIAL_WAIT, endpoint.connect(addr, hq_remote::ALPN)).await {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => {
+                endpoint.close().await;
+                return Err(error.to_string());
+            }
+            Err(_) => {
+                endpoint.close().await;
+                return Err("the computer did not answer".to_owned());
+            }
+        };
+    let (send, recv) = match tokio::time::timeout(ANSWER_WAIT, connected.open_bi()).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            connected.close(0u32.into(), b"dial failed");
+            endpoint.close().await;
+            return Err(error.to_string());
+        }
+        Err(_) => {
+            connected.close(0u32.into(), b"dial timeout");
+            endpoint.close().await;
+            return Err("the computer did not answer".to_owned());
+        }
+    };
+    Ok((endpoint, connected, send, recv))
 }
 
 /// Bytes in each input frame of an upload, so progress moves often over a relay.
@@ -225,13 +259,20 @@ pub(crate) async fn upload(
     let cut = || MobileError::Failed {
         reason: "The image didn't arrive".to_owned(),
     };
-    let (mut send, mut recv) = connection.open_bi().await.map_err(|_| cut())?;
+    let (mut send, mut recv) = tokio::time::timeout(UPLOAD_ANSWER_WAIT, connection.open_bi())
+        .await
+        .map_err(|_| cut())?
+        .map_err(|_| cut())?;
     let hello = Request::Hello {
         protocol: PROTOCOL_VERSION,
     };
-    hq_remote::write_frame(&mut send, &Frame::request(&hello))
-        .await
-        .map_err(|_| cut())?;
+    tokio::time::timeout(
+        UPLOAD_ANSWER_WAIT,
+        hq_remote::write_frame(&mut send, &Frame::request(&hello)),
+    )
+    .await
+    .map_err(|_| cut())?
+    .map_err(|_| cut())?;
     if !matches!(answer(&mut recv).await, Some(Response::Welcome { .. })) {
         return Err(cut());
     }
@@ -239,9 +280,13 @@ pub(crate) async fn upload(
         session: session.to_owned(),
         size: image.len() as u64,
     };
-    hq_remote::write_frame(&mut send, &Frame::request(&upload))
-        .await
-        .map_err(|_| cut())?;
+    tokio::time::timeout(
+        UPLOAD_ANSWER_WAIT,
+        hq_remote::write_frame(&mut send, &Frame::request(&upload)),
+    )
+    .await
+    .map_err(|_| cut())?
+    .map_err(|_| cut())?;
     match answer(&mut recv).await {
         Some(Response::UploadReady {}) => {}
         Some(Response::Error { message, .. }) => {
@@ -251,9 +296,13 @@ pub(crate) async fn upload(
     }
     let mut done = 0u64;
     for chunk in image.chunks(UPLOAD_CHUNK) {
-        hq_remote::write_frame(&mut send, &Frame::Input(chunk.to_vec()))
-            .await
-            .map_err(|_| cut())?;
+        tokio::time::timeout(
+            UPLOAD_ANSWER_WAIT,
+            hq_remote::write_frame(&mut send, &Frame::Input(chunk.to_vec())),
+        )
+        .await
+        .map_err(|_| cut())?
+        .map_err(|_| cut())?;
         done += chunk.len() as u64;
         sent(done);
     }
@@ -302,6 +351,7 @@ async fn read_response(recv: &mut RecvStream) -> Option<Response> {
 
 async fn connect(
     shared: &Arc<Shared>,
+    link_id: u64,
     key: &SecretKey,
     computer: &Computer,
     rx: &mut mpsc::UnboundedReceiver<Command>,
@@ -310,26 +360,56 @@ async fn connect(
         return Ending::Final(LinkStatus::NotKnown);
     };
     let relays = relays_for(computer.relay.as_deref());
-    let (endpoint, connection, mut send, mut recv) = match dial(key, &relays, addr).await {
+    let (endpoint, connection, send, recv) = match dial(key, &relays, addr).await {
         Ok(dialled) => dialled,
         Err(error) => return lost(false, format!("dial: {error}")),
     };
+    let ending = serve_connection(shared, link_id, computer, &connection, send, recv, rx).await;
+    shared.disconnected(link_id, &connection);
+    connection.close(0u32.into(), b"bye");
+    endpoint.close().await;
+    ending
+}
+
+async fn read_response_timed(recv: &mut RecvStream) -> Option<Response> {
+    tokio::time::timeout(ANSWER_WAIT, read_response(recv))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn serve_connection(
+    shared: &Arc<Shared>,
+    link_id: u64,
+    computer: &Computer,
+    connection: &Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+) -> Ending {
     let hello = Request::Hello {
         protocol: PROTOCOL_VERSION,
     };
-    if let Err(error) = hq_remote::write_frame(&mut send, &Frame::request(&hello)).await {
-        return lost(false, format!("hello: {error}"));
+    match tokio::time::timeout(
+        ANSWER_WAIT,
+        hq_remote::write_frame(&mut send, &Frame::request(&hello)),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return lost(false, format!("hello: {error}")),
+        Err(_) => return lost(false, "hello: timed out"),
     }
     // The gateway's welcome comes first. A refusal instead means the computer no longer
     // knows this phone.
-    match read_response(&mut recv).await {
+    match read_response_timed(&mut recv).await {
         Some(Response::RemoteWelcome {
             host,
             relay,
             protocol,
             version,
         }) => {
-            shared.welcomed(&computer.id, host, relay);
+            shared.welcomed(link_id, &computer.id, host, relay);
             if let Some(status) = mismatch(protocol, version) {
                 connection.close(0u32.into(), b"versions differ");
                 return Ending::Final(status);
@@ -342,13 +422,14 @@ async fn connect(
         _ => return lost(false, "no welcome from the gateway"),
     }
     if !matches!(
-        read_response(&mut recv).await,
+        read_response_timed(&mut recv).await,
         Some(Response::Welcome { .. })
     ) {
         return lost(false, "no welcome from the host");
     }
     let mut session = Session {
         shared,
+        link_id,
         send,
         recv: Some(recv),
         pending: VecDeque::new(),
@@ -361,16 +442,22 @@ async fn connect(
         Request::Usage {},
     ] {
         match session.ask_now(request).await {
-            Some(Response::Sessions { sessions, groups }) => shared.listed(sessions, groups),
-            Some(Response::Usage { agents }) => shared.usage(agents),
+            Some(Response::Sessions { sessions, groups }) => {
+                shared.listed(link_id, sessions, groups)
+            }
+            Some(Response::Usage { agents }) => shared.usage(link_id, agents),
             Some(Response::Done) => {}
             _ => return lost(false, "no answer while setting up"),
         }
     }
-    shared.connected(connection.clone());
+    if !shared.is_current_link(link_id) {
+        return Ending::Stopped;
+    }
+    shared.connected(link_id, connection.clone());
     let connected_at = std::time::Instant::now();
-    shared.note_link(format!("link connected: path {}", path_kind(&connection)));
-    if let Some(open) = shared.reopen() {
+    shared.note_link(format!("link connected: path {}", path_kind(connection)));
+    if let Some(open) = shared.reopen(link_id) {
+        let session_id = open.session.clone();
         let request = match open.shell {
             true => Request::AttachShell {
                 session: open.session,
@@ -383,32 +470,32 @@ async fn connect(
                 rows: open.rows,
             },
         };
-        let (answer, _ignored) = oneshot::channel();
-        if let Err(error) = session.write(&Frame::request(&request)).await {
-            return lost(true, format!("write: {error}"));
+        match session.ask_now(request).await {
+            Some(Response::Attached { .. }) => {}
+            Some(Response::Error {
+                code: ErrorCode::NotLive | ErrorCode::NotFound,
+                ..
+            }) => shared.mark_ended(link_id, &session_id),
+            Some(Response::Error { .. }) => {}
+            _ => return lost(true, "reopen failed"),
         }
-        session.pending.push_back(answer);
     }
-    let ending = match session.serve(rx).await {
+    match session.serve(rx).await {
         // The computer closed the link because it removed this phone: it will not answer
         // again (remote control stops with its last phone), so say so instead of retrying.
-        Ending::Lost { .. } if removed_by_computer(&connection) => {
+        Ending::Lost { .. } if removed_by_computer(connection) => {
             Ending::Final(LinkStatus::NotKnown)
         }
         Ending::Lost { was_connected, why } => Ending::Lost {
             was_connected,
             why: format!(
                 "{why}; path {}; connected {} s",
-                path_kind(&connection),
+                path_kind(connection),
                 connected_at.elapsed().as_secs()
             ),
         },
         ending => ending,
-    };
-    shared.disconnected(&connection);
-    connection.close(0u32.into(), b"bye");
-    endpoint.close().await;
-    ending
+    }
 }
 
 /// Whether the computer closed `connection` because it removed this phone (the host closes
@@ -423,6 +510,7 @@ fn removed_by_computer(connection: &Connection) -> bool {
 
 struct Session<'a> {
     shared: &'a Arc<Shared>,
+    link_id: u64,
     send: SendStream,
     /// Read directly during setup, then handed to the frame reader for good.
     recv: Option<RecvStream>,
@@ -435,22 +523,33 @@ impl Session<'_> {
         hq_remote::write_frame(&mut self.send, frame).await
     }
 
-    /// Sends a request during setup and waits for its answer, taking in the changes that
-    /// arrive first.
+    /// Sends a request during setup and waits for its answer within [`ANSWER_WAIT`],
+    /// taking in changes that arrive first.
     async fn ask_now(&mut self, request: Request) -> Option<Response> {
-        self.write(&Frame::request(&request)).await.ok()?;
-        loop {
-            match hq_remote::read_frame(self.recv.as_mut()?).await {
-                Ok(Some(Frame::Control(bytes))) => {
-                    let response = Response::parse(&bytes).ok()?;
-                    if let Taken::Answer(answer) = self.shared.take_in(response) {
-                        return Some(*answer);
+        tokio::time::timeout(ANSWER_WAIT, async {
+            self.write(&Frame::request(&request)).await.ok()?;
+            loop {
+                match hq_remote::read_frame(self.recv.as_mut()?).await {
+                    Ok(Some(Frame::Control(bytes))) => {
+                        let response = Response::parse(&bytes).ok()?;
+                        if let Taken::Answer(answer) = self.shared.take_in(self.link_id, response) {
+                            return Some(*answer);
+                        }
                     }
+                    Ok(Some(Frame::Output(bytes))) => {
+                        let replies = self.shared.output(self.link_id, &bytes);
+                        if !replies.is_empty() {
+                            self.write(&Frame::Input(replies)).await.ok()?;
+                        }
+                    }
+                    Ok(Some(_)) => continue,
+                    _ => return None,
                 }
-                Ok(Some(_)) => continue,
-                _ => return None,
             }
-        }
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn serve(&mut self, rx: &mut mpsc::UnboundedReceiver<Command>) -> Ending {
@@ -475,7 +574,7 @@ impl Session<'_> {
                 frame = frames.recv() => match frame.unwrap_or(Ok(None)) {
                     Ok(Some(Frame::Control(bytes))) => {
                         let Ok(response) = Response::parse(&bytes) else { continue };
-                        match self.shared.take_in(response) {
+                        match self.shared.take_in(self.link_id, response) {
                             Taken::Change => {}
                             Taken::Answer(answer) => {
                                 if let Some(waiting) = self.pending.pop_front() {
@@ -493,7 +592,7 @@ impl Session<'_> {
                         }
                     }
                     Ok(Some(Frame::Output(bytes))) => {
-                        let replies = self.shared.output(&bytes);
+                        let replies = self.shared.output(self.link_id, &bytes);
                         if !replies.is_empty()
                             && let Err(error) = self.write(&Frame::Input(replies)).await
                         {

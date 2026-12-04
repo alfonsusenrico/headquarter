@@ -16,6 +16,9 @@ class UpdateCheckTest {
         assertFalse(UpdateCheck.isNewer("0.1.13", "0.1.13"))
         assertFalse(UpdateCheck.isNewer("0.1.12", "0.1.13"))
         assertFalse(UpdateCheck.isNewer("next", "0.1.13"))
+        assertTrue(UpdateCheck.isNewer("0.2.0", "0.2.0-rc.1"))
+        assertFalse(UpdateCheck.isNewer("0.2.0-rc.1", "0.2.0"))
+        assertTrue(UpdateCheck.isNewer("0.2.0-rc.2", "0.2.0-rc.1"))
     }
 
     @Test
@@ -26,6 +29,10 @@ class UpdateCheckTest {
         assertNull(UpdateCheck.newer(withApk, "0.2.0"))
         val desktopOnly = """{"tag_name":"v0.2.0","html_url":"https://example.com/r","assets":[{"name":"hq.tar.xz"}]}"""
         assertNull(UpdateCheck.newer(desktopOnly, "0.1.14"))
+        assertNull(UpdateCheck.newer("<html>captive portal</html>", "0.1.14"))
+        val nonHttps =
+            """{"tag_name":"v0.2.0","html_url":"http://example.com/r","assets":[{"name":"headquarter-0.2.0.apk"}]}"""
+        assertNull(UpdateCheck.newer(nonHttps, "0.1.14"))
     }
 
     @Test

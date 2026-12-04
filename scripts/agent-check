@@ -45,8 +45,10 @@ done
 
 cargo build -q --manifest-path "$repo/Cargo.toml" -p hq-cli --bin hq
 hq=$repo/target/debug/hq
-# Under /private/tmp: socket paths stay short, and the host resolves /tmp there anyway.
-scratch=$(mktemp -d /private/tmp/hq-agent-check.XXXXXX)
+# Prefer /private/tmp on macOS so socket paths stay short; fall back to TMPDIR or /tmp on Linux.
+tmp_base=/private/tmp
+[ -d "$tmp_base" ] || tmp_base=${TMPDIR:-/tmp}
+scratch=$(mktemp -d "$tmp_base/hq-agent-check.XXXXXX")
 export HQ_DATA_DIR="$scratch/data"
 export HQ_CONFIG_DIR="$scratch/config"
 # Only the check asked for here runs, not the host's own after a new version.

@@ -31,6 +31,8 @@ uniffi::setup_scaffolding!();
 
 /// How long a request may wait for the host's answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(15);
+/// Largest single `Frame::Input` chunk sent from the phone (well under `MAX_PAYLOAD`).
+const INPUT_CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum MobileError {
@@ -113,6 +115,8 @@ struct Open {
 
 struct State {
     computers: Computers,
+    /// Monotonic id of the active `Link`, fencing stale callbacks from stopping links.
+    link_id: u64,
     link: LinkStatus,
     mirror: mirror::Mirror,
     /// When the mirror was last known to be current (Unix milliseconds).
@@ -190,37 +194,59 @@ impl Shared {
         state.link_log.push_back(line);
     }
 
-    pub(crate) fn set_link(&self, status: LinkStatus) {
-        self.lock().link = status;
-        self.changed();
+    pub(crate) fn is_current_link(&self, link_id: u64) -> bool {
+        self.lock().link_id == link_id
     }
 
-    /// The gateway's welcome: the computer's current name and relay (D4).
-    pub(crate) fn welcomed(&self, id: &str, name: String, relay: Option<String>) {
+    pub(crate) fn set_link(&self, link_id: u64, status: LinkStatus) {
         let mut state = self.lock();
-        if let Some(computer) = state.computers.get_mut(id) {
-            computer.name = name;
-            if relay.is_some() {
-                computer.relay = relay;
-            }
-            computer.last_seen_at = Some(hq_signals::now_ms());
+        if state.link_id != link_id {
+            return;
         }
-        // A failed save keeps the old relay for next time. This connection goes on.
-        let _ = state.computers.save(&self.folder);
+        state.link = status;
         drop(state);
         self.changed();
     }
 
-    pub(crate) fn listed(&self, sessions: Vec<SessionInfo>, groups: Vec<GroupInfo>) {
+    /// The gateway's welcome: the computer's current name and relay (D4).
+    pub(crate) fn welcomed(&self, link_id: u64, id: &str, name: String, relay: Option<String>) {
+        let snapshot = {
+            let mut state = self.lock();
+            if state.link_id != link_id {
+                return;
+            }
+            if let Some(computer) = state.computers.get_mut(id) {
+                computer.name = name;
+                if relay.is_some() {
+                    computer.relay = relay;
+                }
+                computer.last_seen_at = Some(hq_signals::now_ms());
+            }
+            state.computers.clone()
+        };
+        // Save off the state lock so disk I/O never stalls UI reads.
+        let _ = snapshot.save(&self.folder);
+        self.changed();
+    }
+
+    pub(crate) fn listed(&self, link_id: u64, sessions: Vec<SessionInfo>, groups: Vec<GroupInfo>) {
         let mut state = self.lock();
+        if state.link_id != link_id {
+            return;
+        }
         state.mirror.sessions = sessions;
         state.mirror.groups = groups;
         drop(state);
         self.changed();
     }
 
-    pub(crate) fn usage(&self, agents: Vec<AgentUsage>) {
-        self.lock().mirror.usage = agents;
+    pub(crate) fn usage(&self, link_id: u64, agents: Vec<AgentUsage>) {
+        let mut state = self.lock();
+        if state.link_id != link_id {
+            return;
+        }
+        state.mirror.usage = agents;
+        drop(state);
         self.changed();
     }
 
@@ -229,8 +255,11 @@ impl Shared {
         self.changed();
     }
 
-    pub(crate) fn connected(&self, connection: Connection) {
+    pub(crate) fn connected(&self, link_id: u64, connection: Connection) {
         let mut state = self.lock();
+        if state.link_id != link_id {
+            return;
+        }
         state.connection = Some(connection);
         state.link = LinkStatus::Connected;
         state.current_at = Some(hq_signals::now_ms());
@@ -239,8 +268,11 @@ impl Shared {
     }
 
     /// `connection` ended. A link stopping while a newer one connects leaves the newer alone.
-    pub(crate) fn disconnected(&self, connection: &Connection) {
+    pub(crate) fn disconnected(&self, link_id: u64, connection: &Connection) {
         let mut state = self.lock();
+        if state.link_id != link_id {
+            return;
+        }
         let current = state
             .connection
             .as_ref()
@@ -258,8 +290,11 @@ impl Shared {
 
     /// The terminal to reattach after a reconnect, started afresh: the host replays its
     /// catch-up.
-    pub(crate) fn reopen(&self) -> Option<Open> {
+    pub(crate) fn reopen(&self, link_id: u64) -> Option<Open> {
         let mut state = self.lock();
+        if state.link_id != link_id {
+            return None;
+        }
         let open = state.open.clone()?;
         state.terminal = Some(Terminal::new(open.cols, open.rows));
         state.ended = false;
@@ -267,10 +302,30 @@ impl Shared {
         Some(open)
     }
 
+    /// Marks the open session ended when reattaching reports it is no longer live.
+    pub(crate) fn mark_ended(&self, link_id: u64, session: &str) {
+        let mut state = self.lock();
+        if state.link_id != link_id {
+            return;
+        }
+        if state
+            .open
+            .as_ref()
+            .is_some_and(|open| open.session == session)
+        {
+            state.ended = true;
+            drop(state);
+            self.changed();
+        }
+    }
+
     /// Takes in a response from the host. Changes update the mirror. Anything else is the
     /// answer to the oldest request.
-    pub(crate) fn take_in(&self, response: Response) -> Taken {
+    pub(crate) fn take_in(&self, link_id: u64, response: Response) -> Taken {
         let mut state = self.lock();
+        if state.link_id != link_id {
+            return Taken::Change;
+        }
         match response {
             Response::SessionChanged { session } => {
                 // A reply that arrives while the owner watches it is read right away, as
@@ -328,11 +383,16 @@ impl Shared {
     }
 
     /// Feeds output to the open terminal. Returns its replies.
-    pub(crate) fn output(&self, bytes: &[u8]) -> Vec<u8> {
-        let replies = match self.lock().terminal.as_mut() {
+    pub(crate) fn output(&self, link_id: u64, bytes: &[u8]) -> Vec<u8> {
+        let mut state = self.lock();
+        if state.link_id != link_id {
+            return Vec::new();
+        }
+        let replies = match state.terminal.as_mut() {
             Some(terminal) => terminal.feed(bytes),
             None => Vec::new(),
         };
+        drop(state);
         self.changed();
         replies
     }
@@ -347,10 +407,17 @@ pub fn new_phone_key() -> Vec<u8> {
 
 #[derive(uniffi::Object)]
 pub struct Phone {
-    runtime: tokio::runtime::Runtime,
+    // Dropped before `runtime` so active links abort cleanly while the runtime still lives.
+    link: Mutex<Option<Link>>,
     shared: Arc<Shared>,
     key: SecretKey,
-    link: Mutex<Option<Link>>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Drop for Phone {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
 }
 
 impl Phone {
@@ -452,13 +519,14 @@ impl Phone {
             .build()
             .map_err(failed)?;
         Ok(Arc::new(Phone {
-            runtime,
+            link: Mutex::new(None),
             shared: Arc::new(Shared {
                 folder,
                 version: AtomicU64::new(0),
                 moved: (Mutex::new(()), Condvar::new()),
                 state: Mutex::new(State {
                     computers,
+                    link_id: 0,
                     link,
                     mirror: mirror::Mirror::default(),
                     current_at: None,
@@ -473,7 +541,7 @@ impl Phone {
                 }),
             }),
             key: SecretKey::from_bytes(&bytes),
-            link: Mutex::new(None),
+            runtime,
         }))
     }
 
@@ -562,8 +630,17 @@ impl Phone {
         let code = PairingCode::parse(&code).map_err(|_| MobileError::Refused {
             reason: "This isn't a Headquarter pairing code.".into(),
         })?;
+        let had_selected = self.shared.lock().computers.selected.is_some();
         self.disconnect();
-        let (host, relay) = self.runtime.block_on(pair_once(&self.key, &code, name))?;
+        let (host, relay) = match self.runtime.block_on(pair_once(&self.key, &code, name)) {
+            Ok(paired) => paired,
+            Err(error) => {
+                if had_selected {
+                    self.connect();
+                }
+                return Err(error);
+            }
+        };
         let now = hq_signals::now_ms();
         let computer = Computer {
             id: code.host.to_string(),
@@ -573,13 +650,14 @@ impl Phone {
             paired_at: now,
             last_seen_at: Some(now),
         };
-        {
+        let snapshot = {
             let mut state = self.shared.lock();
             state.computers.upsert(computer.clone());
-            state.computers.save(&self.shared.folder).map_err(failed)?;
             state.mirror = mirror::Mirror::default();
             state.link = LinkStatus::Off;
-        }
+            state.computers.clone()
+        };
+        snapshot.save(&self.shared.folder).map_err(failed)?;
         self.shared.changed();
         self.connect();
         Ok(ComputerInfo {
@@ -595,15 +673,16 @@ impl Phone {
     /// Shows another computer: disconnects from the current one and connects to it.
     pub fn select(&self, id: String) -> Result<(), MobileError> {
         self.disconnect();
-        {
+        let snapshot = {
             let mut state = self.shared.lock();
             if !state.computers.select(&id) {
                 return Err(failed("this computer is not paired"));
             }
-            state.computers.save(&self.shared.folder).map_err(failed)?;
             state.mirror = mirror::Mirror::default();
             state.current_at = None;
-        }
+            state.computers.clone()
+        };
+        snapshot.save(&self.shared.folder).map_err(failed)?;
         self.shared.changed();
         self.connect();
         Ok(())
@@ -613,7 +692,10 @@ impl Phone {
     /// to the screen).
     pub fn connect(&self) {
         let Some(id) = self.shared.lock().computers.selected.clone() else {
-            self.shared.set_link(LinkStatus::NoComputer);
+            let mut state = self.shared.lock();
+            state.link = LinkStatus::NoComputer;
+            drop(state);
+            self.shared.changed();
             return;
         };
         let mut link = self
@@ -631,11 +713,17 @@ impl Phone {
             return;
         }
         let connected = status == LinkStatus::Connected;
+        let link_id = {
+            let mut state = self.shared.lock();
+            state.link_id = state.link_id.wrapping_add(1);
+            state.link_id
+        };
         let started = Link::start(
             &self.runtime,
             Arc::clone(&self.shared),
             self.key.clone(),
             id,
+            link_id,
         );
         if let Some(previous) = link.replace(started) {
             previous.stop(&self.runtime, connected);
@@ -649,42 +737,56 @@ impl Phone {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let connected = self.shared.lock().link == LinkStatus::Connected;
+        let connected = {
+            let mut state = self.shared.lock();
+            let was_connected = state.link == LinkStatus::Connected;
+            state.link_id = state.link_id.wrapping_add(1);
+            state.connection = None;
+            state.link = match state.computers.selected() {
+                Some(_) => LinkStatus::Off,
+                None => LinkStatus::NoComputer,
+            };
+            was_connected
+        };
         if let Some(link) = link {
             link.stop(&self.runtime, connected);
         }
-        let mut state = self.shared.lock();
-        state.connection = None;
-        state.link = match state.computers.selected() {
-            Some(_) => LinkStatus::Off,
-            None => LinkStatus::NoComputer,
-        };
-        drop(state);
         self.shared.changed();
     }
 
     /// Unpairs a computer (D5): removes this phone there when it is connected, then
     /// forgets it here. Returns whether the computer removed the phone.
     pub fn unpair(&self, id: String) -> Result<bool, MobileError> {
-        let connected = {
+        let (was_selected, connected) = {
             let state = self.shared.lock();
-            state.computers.selected.as_deref() == Some(id.as_str())
-                && state.link == LinkStatus::Connected
+            let selected = state.computers.selected.as_deref() == Some(id.as_str());
+            (selected, selected && state.link == LinkStatus::Connected)
         };
         let removed = connected && matches!(self.ask(Request::Unpair {}), Ok(Response::Unpaired));
-        self.disconnect();
-        {
+        if was_selected {
+            self.disconnect();
+        }
+        let (snapshot, reconnect) = {
             let mut state = self.shared.lock();
             state.computers.remove(&id);
-            state.computers.save(&self.shared.folder).map_err(failed)?;
-            state.mirror = mirror::Mirror::default();
-            state.current_at = None;
-            state.link = match state.computers.selected() {
-                Some(_) => LinkStatus::Off,
-                None => LinkStatus::NoComputer,
-            };
-        }
+            if was_selected {
+                state.mirror = mirror::Mirror::default();
+                state.current_at = None;
+                state.link = match state.computers.selected() {
+                    Some(_) => LinkStatus::Off,
+                    None => LinkStatus::NoComputer,
+                };
+            }
+            (
+                state.computers.clone(),
+                was_selected && state.computers.selected().is_some(),
+            )
+        };
+        snapshot.save(&self.shared.folder).map_err(failed)?;
         self.shared.changed();
+        if reconnect {
+            self.connect();
+        }
         Ok(removed)
     }
 
@@ -693,8 +795,8 @@ impl Phone {
         self.open_terminal(Open {
             session: id,
             shell: false,
-            cols,
-            rows,
+            cols: cols.max(1),
+            rows: rows.max(1),
         })
     }
 
@@ -703,8 +805,8 @@ impl Phone {
         self.open_terminal(Open {
             session: id,
             shell: true,
-            cols,
-            rows,
+            cols: cols.max(1),
+            rows: rows.max(1),
         })
     }
 
@@ -767,6 +869,7 @@ impl Phone {
 
     /// A new grid for the open terminal, such as after a pinch.
     pub fn resize(&self, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(1), rows.max(1));
         let resized = {
             let mut state = self.shared.lock();
             let Some(terminal) = state.terminal.as_mut() else {
@@ -815,10 +918,8 @@ impl Phone {
         if bytes.is_empty() {
             return Ok(());
         }
-        let tx = self.link_tx()?;
         self.follow_output();
-        tx.send(Command::Input(bytes))
-            .map_err(|_| MobileError::NotConnected)
+        self.send_input(bytes)
     }
 
     /// Sends an image to the computer for the open session, on a stream of its own, then
@@ -826,37 +927,56 @@ impl Phone {
     /// pastes it (add-image-upload D5, D6). Progress shows through `sending`. The image is
     /// held only in memory.
     pub fn send_image(&self, image: Vec<u8>) -> Result<(), MobileError> {
+        let total = image.len() as u64;
         let (session, connection) = {
-            let state = self.shared.lock();
-            let session = state
+            let mut state = self.shared.lock();
+            if state.sending.is_some() {
+                return Err(failed("another image is already being sent"));
+            }
+            let open = state
                 .open
                 .as_ref()
-                .map(|open| open.session.clone())
+                .filter(|open| !open.shell)
                 .ok_or_else(|| failed("no session is open"))?;
+            let session = open.session.clone();
             let connection = state.connection.clone().ok_or(MobileError::NotConnected)?;
+            state.sending = Some(Sending { sent: 0, total });
             (session, connection)
         };
-        let total = image.len() as u64;
-        self.shared.set_sending(Some(Sending { sent: 0, total }));
+        self.shared.changed();
+        struct SendingGuard(Arc<Shared>);
+        impl Drop for SendingGuard {
+            fn drop(&mut self) {
+                self.0.set_sending(None);
+            }
+        }
+        let _guard = SendingGuard(Arc::clone(&self.shared));
         let shared = Arc::clone(&self.shared);
         let saved = self
             .runtime
             .block_on(link::upload(&connection, &session, &image, |sent| {
                 shared.set_sending(Some(Sending { sent, total }));
             }));
-        self.shared.set_sending(None);
+        drop(_guard);
         let path = saved?;
-        let bracketed = self
-            .shared
-            .lock()
-            .terminal
-            .as_ref()
-            .is_some_and(Terminal::bracketed_paste);
+        let bracketed = {
+            let state = self.shared.lock();
+            let same_session = state
+                .open
+                .as_ref()
+                .is_some_and(|open| open.session == session && !open.shell)
+                && !state.ended;
+            if !same_session {
+                return Ok(());
+            }
+            state
+                .terminal
+                .as_ref()
+                .is_some_and(Terminal::bracketed_paste)
+        };
         let bytes = hq_protocol::paste::paste(&hq_protocol::paste::typed_paths(&[path]), bracketed);
-        let tx = self.link_tx()?;
         self.follow_output();
-        tx.send(Command::Input(bytes))
-            .map_err(|_| MobileError::NotConnected)
+        self.send_input(bytes)
     }
 
     /// Moves the agent's cursor to a tapped cell on its own row with arrow presses
@@ -878,9 +998,7 @@ impl Phone {
         };
         if steps != 0 {
             let arrow = if steps < 0 { left } else { right };
-            self.link_tx()?
-                .send(Command::Input(arrow.repeat(steps.unsigned_abs() as usize)))
-                .map_err(|_| MobileError::NotConnected)?;
+            self.send_input(arrow.repeat(steps.unsigned_abs() as usize))?;
         }
         Ok(true)
     }
@@ -901,9 +1019,7 @@ impl Phone {
             None => return Err(failed("no terminal is open")),
         };
         self.follow_output();
-        self.link_tx()?
-            .send(Command::Input(bytes))
-            .map_err(|_| MobileError::NotConnected)
+        self.send_input(bytes)
     }
 
     /// The owner came back to the open terminal: it takes the phone's size again.
@@ -926,9 +1042,30 @@ impl Phone {
 impl Phone {
     /// Typing returns the view to the latest output.
     fn follow_output(&self) {
-        if let Some(terminal) = self.shared.lock().terminal.as_mut() {
-            terminal.scroll_to_bottom();
+        let moved = self
+            .shared
+            .lock()
+            .terminal
+            .as_mut()
+            .is_some_and(Terminal::scroll_to_bottom);
+        if moved {
+            self.shared.changed();
         }
+    }
+
+    /// Sends input in bounded chunks so large pastes never exceed `MAX_PAYLOAD`.
+    fn send_input(&self, bytes: Vec<u8>) -> Result<(), MobileError> {
+        let tx = self.link_tx()?;
+        if bytes.len() <= INPUT_CHUNK {
+            return tx
+                .send(Command::Input(bytes))
+                .map_err(|_| MobileError::NotConnected);
+        }
+        for chunk in bytes.chunks(INPUT_CHUNK) {
+            tx.send(Command::Input(chunk.to_vec()))
+                .map_err(|_| MobileError::NotConnected)?;
+        }
+        Ok(())
     }
 }
 
@@ -945,34 +1082,47 @@ async fn pair_once(
         .map_err(|reason| MobileError::Failed {
             reason: format!("Couldn't reach the computer: {reason}"),
         })?;
-    let pair = Request::Pair {
-        secret: code.secret.clone(),
-        name,
-        kind: hq_protocol::DeviceKind::Phone,
-    };
-    hq_remote::write_frame(&mut send, &Frame::request(&pair))
-        .await
-        .map_err(failed)?;
-    let mut paired = false;
-    let outcome = loop {
-        let frame = tokio::time::timeout(ANSWER_WAIT, hq_remote::read_frame(&mut recv))
-            .await
-            .map_err(|_| failed("the computer did not answer in time"))?;
-        let Ok(Some(Frame::Control(bytes))) = frame else {
-            break Err(failed("the computer closed the connection"));
-        };
-        match Response::parse(&bytes).map_err(failed)? {
-            Response::Paired { .. } => paired = true,
-            Response::RemoteWelcome { host, relay, .. } if paired => break Ok((host, relay)),
-            Response::Error { message, .. } => {
-                break Err(MobileError::Refused { reason: message });
-            }
-            _ => continue,
-        }
-    };
+    let outcome = pair_exchange(&mut send, &mut recv, &code.secret, name).await;
     connection.close(0u32.into(), b"paired");
     endpoint.close().await;
     outcome
+}
+
+async fn pair_exchange(
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+    secret: &str,
+    name: String,
+) -> Result<(String, Option<String>), MobileError> {
+    let pair = Request::Pair {
+        secret: secret.to_owned(),
+        name,
+        kind: hq_protocol::DeviceKind::Phone,
+    };
+    tokio::time::timeout(
+        ANSWER_WAIT,
+        hq_remote::write_frame(send, &Frame::request(&pair)),
+    )
+    .await
+    .map_err(|_| failed("the computer did not answer in time"))?
+    .map_err(failed)?;
+    let mut paired = false;
+    loop {
+        let frame = tokio::time::timeout(ANSWER_WAIT, hq_remote::read_frame(recv))
+            .await
+            .map_err(|_| failed("the computer did not answer in time"))?;
+        let Ok(Some(Frame::Control(bytes))) = frame else {
+            return Err(failed("the computer closed the connection"));
+        };
+        match Response::parse(&bytes).map_err(failed)? {
+            Response::Paired { .. } => paired = true,
+            Response::RemoteWelcome { host, relay, .. } if paired => return Ok((host, relay)),
+            Response::Error { message, .. } => {
+                return Err(MobileError::Refused { reason: message });
+            }
+            _ => continue,
+        }
+    }
 }
 
 /// Sends a scroll batch, then a request the computer answers in order behind the output it
@@ -1069,17 +1219,32 @@ mod tests {
         let phone = Phone::new(new_phone_key(), folder.to_string_lossy().into_owned()).unwrap();
         phone.shared.lock().computers = computers;
         phone.shared.welcomed(
+            0,
             "host",
             "MacBook".into(),
             Some("https://new.example.com./".into()),
         );
         // No relay in a welcome keeps the one known.
-        phone.shared.welcomed("host", "MacBook".into(), None);
+        phone.shared.welcomed(0, "host", "MacBook".into(), None);
         let saved = Computers::load(&folder).unwrap();
         let computer = saved.selected().unwrap();
         assert_eq!(computer.name, "MacBook");
         assert_eq!(computer.relay.as_deref(), Some("https://new.example.com./"));
         assert!(computer.last_seen_at.is_some());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn stale_link_callbacks_are_ignored() {
+        let folder = std::env::temp_dir().join(format!("hq-mobile-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let phone = Phone::new(new_phone_key(), folder.to_string_lossy().into_owned()).unwrap();
+        phone.shared.lock().link_id = 5;
+        phone.shared.set_link(4, LinkStatus::Connecting);
+        assert_eq!(phone.status(), LinkStatus::NoComputer);
+        phone.shared.set_link(5, LinkStatus::Connecting);
+        assert_eq!(phone.status(), LinkStatus::Connecting);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -1103,7 +1268,7 @@ mod tests {
 
         // Nothing open: nothing to cover.
         assert!(matches!(
-            phone.shared.take_in(in_use(Holder::Computer)),
+            phone.shared.take_in(0, in_use(Holder::Computer)),
             Taken::Change
         ));
         assert_eq!(phone.in_use_elsewhere(), None);
@@ -1117,18 +1282,21 @@ mod tests {
         assert_eq!(phone.in_use_elsewhere(), None, "before the host says");
         // A notice is never taken for the answer to a request.
         assert!(matches!(
-            phone.shared.take_in(in_use(Holder::Computer)),
+            phone.shared.take_in(0, in_use(Holder::Computer)),
             Taken::Change
         ));
         assert_eq!(phone.in_use_elsewhere().as_deref(), Some("MacBook"));
-        phone.shared.take_in(in_use(Holder::Phone {
-            name: "Pixel 8".into(),
-        }));
+        phone.shared.take_in(
+            0,
+            in_use(Holder::Phone {
+                name: "Pixel 8".into(),
+            }),
+        );
         assert_eq!(phone.in_use_elsewhere().as_deref(), Some("Pixel 8"));
-        phone.shared.take_in(in_use(Holder::Here));
+        phone.shared.take_in(0, in_use(Holder::Here));
         assert_eq!(phone.in_use_elsewhere(), None);
 
-        phone.shared.take_in(in_use(Holder::Computer));
+        phone.shared.take_in(0, in_use(Holder::Computer));
         phone.close_terminal();
         assert_eq!(phone.in_use_elsewhere(), None, "closing forgets it");
         std::fs::remove_dir_all(folder).unwrap();

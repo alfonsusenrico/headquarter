@@ -34,10 +34,23 @@ impl Host {
     pub(super) fn details_loop(self: Arc<Self>) {
         loop {
             thread::sleep(DETAILS_INTERVAL);
-            for session in self.followed_sessions() {
+            let followed = self.followed_sessions();
+            self.prune_details(&followed);
+            for session in followed {
                 self.send_details(&session, false);
             }
         }
+    }
+
+    /// Evicts cached details and Codex rollout handles for sessions that are neither live
+    /// nor followed by any client, so inactive sessions do not accumulate over uptime.
+    fn prune_details(&self, followed: &[String]) {
+        let live = lock(&self.live);
+        let mut book = lock(&self.details);
+        let keep = |id: &String| live.contains_key(id) || followed.contains(id);
+        book.reported.retain(|id, _| keep(id));
+        book.rollouts.retain(|id, _| keep(id));
+        book.sent.retain(|id, _| keep(id));
     }
 
     /// Details an agent reported for a hosted session (Claude's status line); checked
@@ -72,11 +85,16 @@ impl Host {
     /// A client now shows `session` (or nothing): it gets that session's details at
     /// once and whenever they change.
     pub(super) fn follow_details(&self, connection: u64, session: Option<String>) {
+        let mut followed = Vec::new();
         for subscriber in lock(&self.subscribers).iter_mut() {
             if subscriber.connection == connection {
                 subscriber.follows.clone_from(&session);
             }
+            if let Some(id) = &subscriber.follows {
+                followed.push(id.clone());
+            }
         }
+        self.prune_details(&followed);
         if let Some(session) = session {
             self.send_details(&session, true);
         }

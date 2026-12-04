@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.alfonsusenrico.headquarter.Core
 import com.alfonsusenrico.headquarter.R
+import kotlinx.coroutines.launch
 import uniffi.hq_mobile.MobileException
 
 /** Past conversations the computer knows, to put in the sidebar. New sessions start only there. */
@@ -131,8 +132,11 @@ fun AddScreen(
                                         try {
                                             core.phone.add(conversation.id)
                                         } catch (error: MobileException) {
-                                            added -= conversation.id
-                                            problem = error.ownerText()
+                                            val message = error.ownerText()
+                                            core.scope.launch {
+                                                added -= conversation.id
+                                                problem = message
+                                            }
                                         }
                                     }
                                 }

@@ -174,7 +174,7 @@ fn text_frame(text: &str, mask: [u8; 4]) -> Vec<u8> {
 fn server_frame(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     let second = *bytes.get(1)?;
     let masked = second & 0x80 != 0;
-    let (length, mut offset) = match second & 0x7F {
+    let (length, mut offset): (usize, usize) = match second & 0x7F {
         126 => (
             u16::from_be_bytes([*bytes.get(2)?, *bytes.get(3)?]) as usize,
             4,
@@ -186,13 +186,15 @@ fn server_frame(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         length => (length as usize, 2),
     };
     let mask = if masked {
-        let key: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
-        offset += 4;
+        let mask_end = offset.checked_add(4)?;
+        let key: [u8; 4] = bytes.get(offset..mask_end)?.try_into().ok()?;
+        offset = mask_end;
         Some(key)
     } else {
         None
     };
-    let payload = bytes.get(offset..offset + length)?;
+    let end = offset.checked_add(length)?;
+    let payload = bytes.get(offset..end)?;
     let payload = match mask {
         Some(key) => payload
             .iter()
@@ -201,7 +203,7 @@ fn server_frame(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
             .collect(),
         None => payload.to_vec(),
     };
-    Some((payload, offset + length))
+    Some((payload, end))
 }
 
 #[cfg(test)]
@@ -259,5 +261,12 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn huge_frame_length_does_not_overflow() {
+        let mut frame = vec![0x81, 127];
+        frame.extend(u64::MAX.to_be_bytes());
+        assert_eq!(server_frame(&frame), None);
     }
 }

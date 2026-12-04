@@ -40,6 +40,10 @@ async fn main() {
         ),
         other => panic!("not paired: {other:?}"),
     }
+    match next(&mut recv).await {
+        Some(Response::RemoteWelcome { .. }) => {}
+        other => panic!("expected RemoteWelcome: {other:?}"),
+    }
     hq_remote::write_frame(
         &mut send,
         &request(&Request::Hello {

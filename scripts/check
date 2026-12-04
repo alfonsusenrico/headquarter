@@ -1,8 +1,8 @@
 #!/bin/sh
 # The project's CI: Rust format, lint, tests and dependency policy, the Android app
 # (core build, Kotlin format and lint, Android Lint, unit tests, debug APK, unsigned release
-# APK with R8), then OpenSpec validation. Run it before every push; there is no hosted CI
-# (AGENTS.md, Overrides).
+# APK with R8), then OpenSpec validation. Run it before every push; hosted CI builds the
+# Windows client on pull requests (`windows.yml`, AGENTS.md).
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -13,9 +13,10 @@ if [ -f Cargo.toml ]; then
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
     if cargo deny --version > /dev/null 2>&1; then
-        cargo deny check
+        cargo deny --locked check
     else
-        echo "check: cargo-deny is not installed; skipping dependency policy." >&2
+        echo "check: cargo-deny is not installed, so dependency policy cannot be checked." >&2
+        exit 1
     fi
 else
     echo "check: no Cargo.toml yet; skipping Rust checks."
@@ -51,5 +52,6 @@ fi
 if command -v openspec > /dev/null 2>&1; then
     openspec validate --all --strict
 else
-    echo "check: openspec is not installed; skipping OpenSpec validation." >&2
+    echo "check: openspec is not installed, so OpenSpec specs cannot be validated." >&2
+    exit 1
 fi

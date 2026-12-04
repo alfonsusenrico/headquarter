@@ -208,6 +208,12 @@ pub fn settings_path() -> Option<PathBuf> {
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            cfg!(windows)
+                .then(|| std::env::var_os("USERPROFILE"))
+                .flatten()
+                .filter(|value| !value.is_empty())
+        })
         .map(PathBuf::from)
 }
 

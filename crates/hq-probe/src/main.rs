@@ -53,6 +53,8 @@ enum Command {
     /// own status line command.
     HookStatusline {
         #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
         chain: Option<String>,
     },
     /// Print each provider's usage windows.
@@ -100,10 +102,9 @@ fn main() -> ExitCode {
             hq_signals::helpers::hook_forward(&socket, &agent, payload);
             ExitCode::SUCCESS
         }
-        Command::HookStatusline { chain } => ExitCode::from(hq_signals::helpers::hook_status_line(
-            chain.as_deref(),
-            None,
-        )),
+        Command::HookStatusline { socket, chain } => ExitCode::from(
+            hq_signals::helpers::hook_status_line(chain.as_deref(), socket.as_deref()),
+        ),
         Command::Quota => {
             report::quota();
             ExitCode::SUCCESS

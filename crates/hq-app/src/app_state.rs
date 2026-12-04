@@ -5,6 +5,7 @@
 //! offers (add-folder-sessions D4), and the host the usage footer shows (fix-usage-host D3).
 //! Other keys in the file are kept as they are, so later state can join it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -230,14 +231,49 @@ pub fn save_shell_share(path: &Path, share: f32) -> std::io::Result<()> {
     save_entry(path, "shell_share", json!(share))
 }
 
+/// The time of the latest start failure the owner was told about per host (Unix
+/// milliseconds), so each host's failures are told once (add-inactive-sessions D6).
+/// Migrates the legacy scalar `"start_failures_told"` into `"local"` when the per-host
+/// map is absent.
+pub fn load_start_failures_told_by_host(path: &Path) -> HashMap<String, u64> {
+    let Some(state) = read(path) else {
+        return HashMap::new();
+    };
+    if let Some(map) = state
+        .get("start_failures_told_by_host")
+        .and_then(Value::as_object)
+    {
+        return map
+            .iter()
+            .filter_map(|(host, at)| Some((host.clone(), at.as_u64()?)))
+            .collect();
+    }
+    let mut out = HashMap::new();
+    if let Some(legacy) = state.get("start_failures_told").and_then(Value::as_u64)
+        && legacy > 0
+    {
+        out.insert("local".to_owned(), legacy);
+    }
+    out
+}
+
+pub fn save_start_failures_told_by_host(
+    path: &Path,
+    by_host: &HashMap<String, u64>,
+) -> std::io::Result<()> {
+    save_entry(path, "start_failures_told_by_host", json!(by_host))
+}
+
 /// The time of the latest start failure the owner was told about (Unix milliseconds),
 /// so a failure is told once (add-inactive-sessions D6).
+#[cfg(test)]
 pub fn load_start_failures_told(path: &Path) -> u64 {
     read(path)
         .and_then(|state| state.get("start_failures_told")?.as_u64())
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 pub fn save_start_failures_told(path: &Path, at: u64) -> std::io::Result<()> {
     save_entry(path, "start_failures_told", json!(at))
 }
@@ -550,5 +586,18 @@ mod tests {
         std::fs::write(&path, "[1]").unwrap();
         save_sidebar(&path, SidebarState::default()).unwrap();
         assert_eq!(load_sidebar(&path), SidebarState::default());
+    }
+
+    #[test]
+    fn start_failures_told_migrates_scalar_and_tracks_per_host() {
+        let path = file("start-failures-hosts");
+        save_start_failures_told(&path, 4_200).unwrap();
+        assert_eq!(
+            load_start_failures_told_by_host(&path),
+            HashMap::from([("local".to_owned(), 4_200)])
+        );
+        let both = HashMap::from([("local".to_owned(), 4_200), ("srv".to_owned(), 1_900)]);
+        save_start_failures_told_by_host(&path, &both).unwrap();
+        assert_eq!(load_start_failures_told_by_host(&path), both);
     }
 }

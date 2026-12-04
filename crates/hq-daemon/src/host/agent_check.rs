@@ -104,17 +104,18 @@ impl Host {
         })
     }
 
-    /// Records `check` in place of the agent's earlier one.
+    /// Records `check` in place of the agent's earlier one, serialized under `self.checks`.
     fn record_check(&self, check: &AgentCheck) {
-        let mut checks = self.recorded_checks();
+        let mut book = lock(&self.checks);
+        let checks = book.recorded.get_or_insert_with(|| self.read_checks_file());
         checks.retain(|recorded| recorded.agent != check.agent);
         checks.push(check.clone());
         checks.sort_by_key(|recorded| recorded.agent.id());
         let file = self.checks_file();
-        let written = serde_json::to_vec_pretty(&checks)
+        let written = serde_json::to_vec_pretty(checks)
             .map_err(std::io::Error::other)
             .and_then(|bytes| {
-                let partial = file.with_extension("json.partial");
+                let partial = file.with_extension(format!("json.{}.partial", std::process::id()));
                 std::fs::write(&partial, bytes)?;
                 std::fs::rename(&partial, &file)
             });
@@ -122,7 +123,6 @@ impl Host {
             self.log
                 .line(&format!("agent checks not saved error={error}"));
         }
-        lock(&self.checks).recorded = Some(checks);
     }
 
     /// The recorded check of `agent` when one of its checks failed (D3).
@@ -413,7 +413,7 @@ fn watch_start(mut reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Sen
             let _ = chunks_tx.send(buffer[..count].to_vec());
         }
     });
-    let mut screen = Screen::new();
+    let mut screen = Screen::with_size(COLUMNS, ROWS);
     let mut scanner = Scanner::new();
     let mut deadline = Instant::now() + START_WAIT;
     let mut trust_asked = false;

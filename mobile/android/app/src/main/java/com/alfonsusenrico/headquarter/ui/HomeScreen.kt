@@ -1,6 +1,9 @@
 package com.alfonsusenrico.headquarter.ui
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -29,8 +32,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
@@ -148,7 +153,7 @@ fun HomeScreen(
             ComputerRow(current?.name ?: "", status, onSwitch = { sheet = true }, onSettings = { go(Route.Settings) })
             newer?.let { release ->
                 Banner("Headquarter v${release.version} is available", info = true, action = "Download") {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, release.page.toUri()))
+                    openBrowser(context, release.page)
                 }
             }
             when (status) {
@@ -167,7 +172,7 @@ fun HomeScreen(
                             "Download the new version from the release page.",
                     ) {
                         HqButton("Open the release page", onClick = {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, LATEST_RELEASE.toUri()))
+                            openBrowser(context, LATEST_RELEASE)
                         }, primary = true)
                     }
                 }
@@ -636,6 +641,18 @@ private fun Message(
     }
 }
 
+private fun openBrowser(
+    context: android.content.Context,
+    url: String,
+) {
+    if (!url.startsWith("https://")) return
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, "No browser app found", Toast.LENGTH_SHORT).show()
+    }
+}
+
 @Composable
 private fun ComputersSheet(
     computers: List<ComputerInfo>,
@@ -644,6 +661,7 @@ private fun ComputersSheet(
     onDismiss: () -> Unit,
 ) {
     val tokens = LocalTokens.current
+    BackHandler(onBack = onDismiss)
     Box(
         Modifier
             .fillMaxSize()
@@ -657,6 +675,7 @@ private fun ComputersSheet(
                 .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                 .background(tokens.page)
                 .clickable(enabled = false) {}
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {

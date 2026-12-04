@@ -60,6 +60,9 @@ jobs:
           "file=$file" >> $env:GITHUB_OUTPUT
       - name: Setup with Inno Setup
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app }}
+          FILE_VERSION: ${{ steps.version.outputs.file }}
         run: |
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
           if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
@@ -69,7 +72,7 @@ jobs:
           }
           $out = Join-Path $PWD 'windows-release'
           $exe = Join-Path $PWD 'target\dist\headquarter-app.exe'
-          & $iscc "/DAppVersion=${{ steps.version.outputs.app }}" "/DFileVersion=${{ steps.version.outputs.file }}" "/DSourceExe=$exe" "/DOutputDir=$out" packaging\windows\headquarter.iss
+          & $iscc "/DAppVersion=$env:APP_VERSION" "/DFileVersion=$env:FILE_VERSION" "/DSourceExe=$exe" "/DOutputDir=$out" packaging\windows\headquarter.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Checksum
         shell: pwsh

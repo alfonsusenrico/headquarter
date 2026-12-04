@@ -277,8 +277,8 @@ pub struct Workspace {
     sidebar_pointer: bool,
     /// The rows last shown, by [`model::row_key`], for holding them still.
     shown_rows: RefCell<Vec<String>>,
-    /// The latest start failure already notified (Unix milliseconds).
-    start_failures_told: u64,
+    /// The latest start failure already notified per host (Unix milliseconds).
+    start_failures_told: HashMap<String, u64>,
     /// The sidebar, drawn as a view GPUI keeps between frames (fix-terminal-redraw-cost).
     sidebar_view: Entity<sidebar_view::SidebarView>,
     /// Steps sidebar motion while any is on screen (fix-sidebar-motion-redraw).
@@ -288,6 +288,8 @@ pub struct Workspace {
     rename: Option<Rename>,
     hover: HoverSlide,
     message: Option<String>,
+    /// Persistent startup notice (e.g. bare macOS binary outside an app bundle).
+    bundle_note: Option<String>,
     theme: Theme,
     options: PaneOptions,
     system_mode: Mode,
@@ -355,8 +357,8 @@ impl Workspace {
         .detach();
         // The host scans for outside sessions less often while nobody can see them.
         cx.observe_window_visibility(window, |this, visibility, _, _| {
-            for control in this.hosts.controls.values_mut() {
-                let _ = control.set_visible(visibility.is_visible());
+            for control in this.hosts.controls.values() {
+                control.set_visible(visibility.is_visible());
             }
         })
         .detach();
@@ -444,12 +446,14 @@ impl Workspace {
             sidebar_pointer: false,
             shown_rows: RefCell::new(Vec::new()),
             start_failures_told: crate::app_state::path()
-                .map_or(0, |path| crate::app_state::load_start_failures_told(&path)),
+                .map(|path| crate::app_state::load_start_failures_told_by_host(&path))
+                .unwrap_or_default(),
             motion: None,
             motion_epoch: Instant::now(),
             rename: None,
             hover: HoverSlide::default(),
             message: None,
+            bundle_note: None,
             theme: Theme::light(),
             options: PaneOptions::default(),
             system_mode: system_mode(window.appearance()),
@@ -495,7 +499,7 @@ impl Workspace {
         workspace.follow_every_host(window, cx);
         // Outside an app bundle macOS shows none of the app's notifications (D5).
         if cfg!(target_os = "macos") && cx.app_path().is_err() {
-            workspace.message =
+            workspace.bundle_note =
                 Some("Notifications show only in the installed Headquarter.app.".to_owned());
         }
         workspace.apply_settings(window, cx);
@@ -529,6 +533,11 @@ impl Workspace {
         else {
             return;
         };
+        self.modal = None;
+        self.remote_window = None;
+        self.connect_window = None;
+        self.host_menu_open = false;
+        self.usage_open = None;
         self.open(&id, window, cx);
         if let Pane::Terminal { view, .. } = &self.pane {
             window.focus(&view.focus_handle(cx), cx);
@@ -595,30 +604,47 @@ impl Workspace {
         });
     }
 
-    /// Notifies each session the host could not start with itself, once.
+    /// Notifies each session a host could not start with itself, once per host.
     fn tell_start_failures(&mut self, cx: &mut Context<Self>) {
-        let failures = notifications::start_failures(&self.sessions, self.start_failures_told);
-        if failures.is_empty() {
-            return;
+        let mut by_host: HashMap<String, Vec<SessionInfo>> = HashMap::new();
+        for session in &self.sessions {
+            let key = several::usage_host_key(&self.host_of(&session.id));
+            by_host.entry(key).or_default().push(session.clone());
         }
-        for notice in failures {
-            let host = crate::hosts::label(&self.host_of(&notice.tag));
-            let notice = notice.on_host(host.as_deref());
-            cx.show_system_notification(SystemNotification {
-                tag: notice.tag.into(),
-                title: notice.title.into(),
-                body: notice.body.into(),
-                actions: Vec::new(),
-            });
+        let mut changed = false;
+        for (host_key, sessions) in by_host {
+            let told = self
+                .start_failures_told
+                .get(&host_key)
+                .copied()
+                .unwrap_or(0);
+            let failures = notifications::start_failures(&sessions, told);
+            if failures.is_empty() {
+                continue;
+            }
+            for notice in failures {
+                let host = crate::hosts::label(&self.host_of(&notice.tag));
+                let notice = notice.on_host(host.as_deref());
+                cx.show_system_notification(SystemNotification {
+                    tag: notice.tag.into(),
+                    title: notice.title.into(),
+                    body: notice.body.into(),
+                    actions: Vec::new(),
+                });
+            }
+            let newest = sessions
+                .iter()
+                .filter_map(|session| session.start_error.as_ref().map(|error| error.at))
+                .fold(told, u64::max);
+            self.start_failures_told.insert(host_key, newest);
+            changed = true;
         }
-        self.start_failures_told = self
-            .sessions
-            .iter()
-            .filter_map(|session| session.start_error.as_ref().map(|error| error.at))
-            .fold(self.start_failures_told, u64::max);
-        if let Some(path) = crate::app_state::path() {
+        if changed && let Some(path) = crate::app_state::path() {
             // A lost write only means a failure may be told again after a restart.
-            let _ = crate::app_state::save_start_failures_told(&path, self.start_failures_told);
+            let _ = crate::app_state::save_start_failures_told_by_host(
+                &path,
+                &self.start_failures_told,
+            );
         }
     }
 
@@ -836,10 +862,11 @@ impl Workspace {
                 self.upsert(session, window, cx);
             }
             ListEvent::Groups(groups) => self.take_host_groups(&host, groups),
-            ListEvent::Control(mut control) => {
+            ListEvent::Control(control) => {
+                let control = several::HostControl::spawn(control);
                 // A new connection counts as visible until told otherwise.
                 if !window.is_visible() {
-                    let _ = control.set_visible(false);
+                    control.set_visible(false);
                 }
                 self.hosts.controls.insert(host.clone(), control);
                 // Follow the shown session again on the new connection.
@@ -863,6 +890,7 @@ impl Workspace {
                     self.forget_sessions_of(&host, window, cx);
                 }
                 self.hosts.failed.insert(host, trouble);
+                self.show_kept_session(window, cx);
             }
             ListEvent::Reconnecting(reason) => {
                 self.hosts.away.insert(host, reason);
@@ -875,15 +903,21 @@ impl Workspace {
         if let Some(Modal::Open { view: window, .. }) = &self.modal {
             let sessions = self.sessions.clone();
             let session_hosts = self.hosts.session_hosts.clone();
+            let homes = self
+                .hosts
+                .homes
+                .iter()
+                .map(|(host, home)| (host.clone(), PathBuf::from(home)))
+                .collect();
             let loaded = self.listed;
             window.update(cx, |window, cx| {
-                window.set_hosts(session_hosts);
+                window.set_hosts(session_hosts, homes);
                 window.set_loaded(loaded, cx);
                 window.update_sessions(sessions, cx);
             });
         }
         if let Some(Modal::New { view: window, .. }) = &self.modal {
-            let sessions = self.sessions.clone();
+            let sessions = self.sessions_on_host(&self.hosts.new_on);
             window.update(cx, |window, cx| window.set_sessions(sessions, cx));
         }
         cx.notify();
@@ -1056,6 +1090,7 @@ impl Workspace {
         let Some(info) = self.session(id).cloned() else {
             return;
         };
+        self.pending_shown = None;
         self.leave_whats_new();
         self.selected = Some(info.id.clone());
         if let Some(path) = crate::app_state::path() {
@@ -1124,13 +1159,18 @@ impl Workspace {
 
     /// Shows the session the window showed when the app last closed: attached when its
     /// agent runs, otherwise its details, without restarting it (add-session-restore D3).
+    /// Keeps waiting across hosts until the session arrives or every host has answered.
     fn show_kept_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.pending_shown.take() else {
+        let Some(id) = self.pending_shown.clone() else {
             return;
         };
         let Some(info) = model::kept_session(&self.sessions, &id).cloned() else {
+            if self.all_hosts_settled() {
+                self.pending_shown = None;
+            }
             return;
         };
+        self.pending_shown = None;
         if (info.live || info.starting) && info.phone.is_none() {
             // Starting with the host: the session the window shows starts first. One a
             // phone has stays there until the owner opens it (refine-in-use-elsewhere D3).
@@ -1286,10 +1326,14 @@ impl Workspace {
             self.render_usage_strip(cx)
                 .map(IntoElement::into_any_element)
         };
-        let notes: Vec<String> = [self.message.clone(), self.settings_note.clone()]
-            .into_iter()
-            .flatten()
-            .collect();
+        let notes: Vec<String> = [
+            self.message.clone(),
+            self.bundle_note.clone(),
+            self.settings_note.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         div()
             .id("sidebar")
             .track_focus(&self.sidebar_focus)
@@ -1586,16 +1630,32 @@ impl Workspace {
             return;
         }
         let sessions = self.sessions.clone();
+        let session_hosts = self.hosts.session_hosts.clone();
+        let homes = self
+            .hosts
+            .homes
+            .iter()
+            .map(|(host, home)| (host.clone(), PathBuf::from(home)))
+            .collect();
         let agents = self.enabled_agents();
         let home = self.home_folder();
         let chrome = self.theme.chrome;
         let marks = self.marks.clone();
-        let open =
-            cx.new(|cx| OpenSessions::new(sessions, agents, home, chrome, marks, window, cx));
+        let open = cx.new(|cx| {
+            OpenSessions::new(
+                sessions,
+                session_hosts,
+                homes,
+                agents,
+                home,
+                chrome,
+                marks,
+                window,
+                cx,
+            )
+        });
         let loaded = self.listed;
-        let session_hosts = self.hosts.session_hosts.clone();
         open.update(cx, |open, cx| {
-            open.set_hosts(session_hosts);
             open.set_loaded(loaded, cx);
         });
         let events =
@@ -1677,7 +1737,7 @@ impl Workspace {
                 cx,
             )
         });
-        let sessions = self.sessions.clone();
+        let sessions = self.sessions_on_host(&self.hosts.new_on);
         let not_asked = crate::app_state::path()
             .map(|path| crate::app_state::load_not_asked(&path))
             .unwrap_or_default();

@@ -56,6 +56,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "headquarter-app.exe"; Flags: ignoreversion
+Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\crates\hq-app\themes\NOTICE.md"; DestDir: "{app}"; DestName: "THEMES-NOTICE.md"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Headquarter"; Filename: "{app}\headquarter-app.exe"

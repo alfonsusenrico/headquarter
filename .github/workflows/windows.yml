@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain
       # Saved from main only: pull requests restore it, and their own copies would only
@@ -27,6 +29,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
-        run: cargo clippy -p hq-app -p hq-client -p hq-links -p hq-remote -p hq-protocol --all-targets -- -D warnings
+        run: cargo clippy --locked -p hq-app -p hq-client -p hq-config -p hq-links -p hq-remote -p hq-protocol --all-targets -- -D warnings
+      - name: Clippy (release features)
+        run: cargo clippy --locked -p hq-app --no-default-features -- -D warnings
       - name: Tests
-        run: cargo test -p hq-app -p hq-client -p hq-links -p hq-remote -p hq-protocol
+        run: cargo test --locked -p hq-app -p hq-client -p hq-config -p hq-links -p hq-remote -p hq-protocol

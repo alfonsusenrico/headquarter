@@ -102,7 +102,10 @@ impl PendingReplies {
             self.quiet_since.remove(&current.id);
             return;
         }
-        let busy = sidebar::beside(current) == Some(Beside::Background);
+        let busy = matches!(
+            sidebar::beside(current),
+            Some(Beside::Background | Beside::Review)
+        );
         let quiet = (!busy).then_some(now);
         let new_reply = previous.is_some_and(|previous| previous.status != Status::DoneUnread);
         if new_reply && settings.replied {
@@ -480,6 +483,18 @@ mod tests {
             }]
         );
         assert!(start_failures(&sessions, 2_000).is_empty(), "told already");
+    }
+
+    #[test]
+    fn a_plan_review_holds_the_reply_quiet() {
+        let mut review = session(Status::DoneUnread);
+        review.agent = Agent::Agy;
+        review.review = true;
+        let (mut pending, start) = pending_after(&[(session(Status::Working), 0), (review, 1)]);
+        assert!(
+            pending.due(at(start, 60)).is_empty(),
+            "agent-status spec: agy review does not notify"
+        );
     }
 
     #[test]

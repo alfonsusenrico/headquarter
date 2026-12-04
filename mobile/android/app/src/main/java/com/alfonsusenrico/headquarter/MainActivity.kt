@@ -96,6 +96,7 @@ private fun App(
     unlock: (Core) -> Unit,
 ) {
     var theme by remember { mutableStateOf(core.settings.theme) }
+    var stack by remember { mutableStateOf(listOf<Route>(Route.Home)) }
     val version by core.version.collectAsStateWithLifecycle()
     val locked by core.locked.collectAsStateWithLifecycle()
     HeadquarterTheme(theme) {
@@ -104,7 +105,6 @@ private fun App(
                 LockScreen(onUnlock = { unlock(core) })
                 return@Box
             }
-            var stack by remember { mutableStateOf(listOf<Route>(Route.Home)) }
             val status = remember(version) { core.phone.status() }
             val go: (Route) -> Unit = { stack = stack + it }
             val back: () -> Unit = { if (stack.size > 1) stack = stack.dropLast(1) }

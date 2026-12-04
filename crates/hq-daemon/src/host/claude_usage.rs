@@ -64,23 +64,33 @@ pub(super) fn read_usage_screen(claude: &Path, folder: &Path) -> Result<Vec<Quot
         .spawn_command(command)
         .map_err(|error| format!("cannot start Claude Code: {error}"))?;
     drop(pair.slave);
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|error| format!("pty reader: {error}"))?;
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|error| format!("pty writer: {error}"))?;
+    let (reader, writer) = match (pair.master.try_clone_reader(), pair.master.take_writer()) {
+        (Ok(reader), Ok(writer)) => (reader, writer),
+        (Err(error), _) => {
+            drop(pair.master);
+            reap_child(&mut child);
+            return Err(format!("pty reader: {error}"));
+        }
+        (_, Err(error)) => {
+            drop(pair.master);
+            reap_child(&mut child);
+            return Err(format!("pty writer: {error}"));
+        }
+    };
 
     let result = drive(reader, writer);
 
     // Hang Claude up; it saved nothing, so there is nothing to wait for.
+    reap_child(&mut child);
+    result
+}
+
+fn reap_child(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
     let _ = child.kill();
     let deadline = Instant::now() + EXIT_WAIT;
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
-            return result;
+            return;
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -88,7 +98,6 @@ pub(super) fn read_usage_screen(claude: &Path, folder: &Path) -> Result<Vec<Quot
         external::force_kill(pid);
     }
     let _ = child.wait();
-    result
 }
 
 fn drive(
@@ -177,6 +186,8 @@ pub(super) struct Screen {
     term: Term<Replies>,
     processor: Processor<StdSyncHandler>,
     replies: Arc<Mutex<Vec<u8>>>,
+    cols: u16,
+    rows: u16,
 }
 
 #[derive(Clone)]
@@ -193,29 +204,39 @@ impl EventListener for Replies {
     }
 }
 
-struct Size;
+struct Size {
+    cols: u16,
+    rows: u16,
+}
 
 impl Dimensions for Size {
     fn total_lines(&self) -> usize {
-        usize::from(ROWS)
+        usize::from(self.rows)
     }
 
     fn screen_lines(&self) -> usize {
-        usize::from(ROWS)
+        usize::from(self.rows)
     }
 
     fn columns(&self) -> usize {
-        usize::from(COLUMNS)
+        usize::from(self.cols)
     }
 }
 
 impl Screen {
     pub(super) fn new() -> Screen {
+        Screen::with_size(COLUMNS, ROWS)
+    }
+
+    pub(super) fn with_size(cols: u16, rows: u16) -> Screen {
         let replies = Arc::new(Mutex::new(Vec::new()));
+        let size = Size { cols, rows };
         Screen {
-            term: Term::new(Config::default(), &Size, Replies(Arc::clone(&replies))),
+            term: Term::new(Config::default(), &size, Replies(Arc::clone(&replies))),
             processor: Processor::new(),
             replies,
+            cols,
+            rows,
         }
     }
 
@@ -232,10 +253,10 @@ impl Screen {
 
     fn lines(&self) -> Vec<String> {
         let grid = self.term.grid();
-        (0..usize::from(ROWS))
+        (0..usize::from(self.rows))
             .map(|row| {
                 let line = &grid[Line(i32::try_from(row).unwrap_or(0))];
-                (0..usize::from(COLUMNS))
+                (0..usize::from(self.cols))
                     .map(|column| line[Column(column)].c)
                     .collect::<String>()
                     .trim_end()

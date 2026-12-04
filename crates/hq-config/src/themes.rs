@@ -30,7 +30,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::ColorSettings;
 use crate::appearance::imported_colors;
@@ -178,9 +178,19 @@ fn hex(text: &str) -> Option<u32> {
 /// opacity is in the companion because Alacritty rejects 8-digit colours.
 pub fn render_colours(theme: &ThemeFile, companion: &str) -> String {
     let colour = |value: u32| format!("\"#{value:06x}\"");
+    let clean_comment = |text: &str| {
+        text.chars()
+            .map(|ch| match ch {
+                '\r' | '\n' => ' ',
+                '"' => '\'',
+                other => other,
+            })
+            .collect::<String>()
+    };
     let mut out = format!(
-        "# Headquarter theme \"{}\": Alacritty can import this file.\n# Its interface colours are in {companion}.\n",
-        theme.name.replace('"', "'")
+        "# Headquarter theme \"{}\": Alacritty can import this file.\n# Its interface colours are in {}.\n",
+        clean_comment(&theme.name),
+        clean_comment(companion),
     );
     let colors = &theme.colors;
     let mut primary = String::new();
@@ -198,11 +208,14 @@ pub fn render_colours(theme: &ThemeFile, companion: &str) -> String {
     if let Some(cursor) = colors.cursor {
         out.push_str(&format!("\n[colors.cursor]\ncursor = {}\n", colour(cursor)));
     }
-    if let Some(selection) = colors.selection {
-        out.push_str(&format!(
-            "\n[colors.selection]\nbackground = {}\n",
-            colour(selection)
-        ));
+    if colors.selection.is_some() || colors.selection_text.is_some() {
+        out.push_str("\n[colors.selection]\n");
+        if let Some(selection) = colors.selection {
+            out.push_str(&format!("background = {}\n", colour(selection)));
+        }
+        if let Some(text) = colors.selection_text {
+            out.push_str(&format!("text = {}\n", colour(text)));
+        }
     }
     for (table, eight) in [("normal", &colors.normal), ("bright", &colors.bright)] {
         if eight.iter().any(Option::is_some) {
@@ -333,18 +346,39 @@ pub fn file_name_for(name: &str, taken: &[String]) -> String {
     file
 }
 
+fn valid_file_name(file: &str) -> io::Result<()> {
+    let mut components = Path::new(file).components();
+    let single_normal =
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+    if single_normal
+        && !file.starts_with('.')
+        && file.ends_with(".toml")
+        && !file.ends_with(COMPANION)
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid theme file name `{file}`"),
+        ))
+    }
+}
+
 /// Writes the theme's colour file and companion, each whole (a temporary file, then a
 /// rename). `replacing` keeps an edited theme's file name; a new theme gets one from its
 /// name. Returns the colour file's name.
 pub fn save(dir: &Path, theme: &ThemeFile, replacing: Option<&str>) -> io::Result<String> {
-    std::fs::create_dir_all(dir)?;
     let file = match replacing {
-        Some(file) => file.to_owned(),
+        Some(file) => {
+            valid_file_name(file)?;
+            file.to_owned()
+        }
         None => {
             let taken: Vec<String> = list(dir).into_iter().map(|listed| listed.file).collect();
             file_name_for(&theme.name, &taken)
         }
     };
+    std::fs::create_dir_all(dir)?;
     let companion = companion_of(&file);
     write_whole(dir, &file, &render_colours(theme, &companion))?;
     write_whole(dir, &companion, &render_companion(theme))?;
@@ -359,6 +393,7 @@ fn write_whole(dir: &Path, file: &str, text: &str) -> io::Result<()> {
 
 /// Removes a theme's colour file and its companion, if it has one.
 pub fn delete(dir: &Path, file: &str) -> io::Result<()> {
+    valid_file_name(file)?;
     std::fs::remove_file(dir.join(file))?;
     match std::fs::remove_file(dir.join(companion_of(file))) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -516,5 +551,31 @@ mod tests {
     #[test]
     fn a_missing_folder_lists_nothing() {
         assert!(list(Path::new("/nonexistent/hq/themes")).is_empty());
+    }
+
+    #[test]
+    fn theme_header_sanitizes_newlines_and_paths_reject_traversal() {
+        let mut theme = sample();
+        theme.name = "Evil\n[colors.primary]\nbackground = \"#000000\"".to_owned();
+        theme.colors.selection = Some(0x112233);
+        theme.colors.selection_text = Some(0x445566);
+        let rendered = render_colours(&theme, "evil.headquarter.toml");
+        assert!(
+            rendered
+                .lines()
+                .next()
+                .unwrap()
+                .starts_with("# Headquarter theme")
+        );
+        let parsed = parse(&rendered).unwrap();
+        assert_eq!(parsed.colors.selection, Some(0x112233));
+        assert_eq!(parsed.colors.selection_text, Some(0x445566));
+
+        let dir = scratch("traversal");
+        assert!(save(&dir, &theme, Some("../escape.toml")).is_err());
+        assert!(delete(&dir, "../escape.toml").is_err());
+        assert!(delete(&dir, "sub/file.toml").is_err());
+        assert!(delete(&dir, ".hidden.toml").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

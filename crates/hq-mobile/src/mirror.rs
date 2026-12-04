@@ -179,7 +179,11 @@ impl Mirror {
                 Some(UsageMeter {
                     agent: agent.agent.id().to_owned(),
                     window: usage::window_name(window),
-                    percent: window.used_percent.clamp(0.0, 100.0),
+                    percent: if window.used_percent.is_finite() {
+                        window.used_percent.clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    },
                 })
             })
             .collect();

@@ -118,6 +118,24 @@ enum WriterKind {
     Remote(hq_remote::client::Writer),
 }
 
+impl Write for WriterKind {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            WriterKind::Local(stream) => stream.write(buf),
+            WriterKind::Remote(writer) => writer.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            WriterKind::Local(stream) => stream.flush(),
+            WriterKind::Remote(writer) => writer.flush(),
+        }
+    }
+}
+
 /// The sending side of a connection; clones share it.
 #[derive(Clone)]
 pub struct Writer(Arc<Mutex<WriterKind>>);
@@ -134,6 +152,12 @@ impl Writer {
         Ok(self.clone())
     }
 
+    /// Writes a whole frame atomically under one lock so cloned writers never interleave.
+    pub fn write_frame(&self, frame: &Frame) -> Result<(), hq_protocol::FrameError> {
+        let mut guard = self.lock();
+        write_frame(&mut *guard, frame)
+    }
+
     /// Ends the connection both ways, so a reader blocked on it returns.
     pub fn shutdown(&self) {
         match &mut *self.lock() {
@@ -148,19 +172,11 @@ impl Writer {
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match &mut *self.lock() {
-            #[cfg(unix)]
-            WriterKind::Local(stream) => stream.write(buf),
-            WriterKind::Remote(writer) => writer.write(buf),
-        }
+        self.lock().write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match &mut *self.lock() {
-            #[cfg(unix)]
-            WriterKind::Local(stream) => stream.flush(),
-            WriterKind::Remote(writer) => writer.flush(),
-        }
+        self.lock().flush()
     }
 }
 
@@ -197,8 +213,9 @@ impl Client {
         start_host()?;
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
-            match Client::connect(paths) {
-                Ok(client) => return Ok(client),
+            match Client::greet(paths, PROTOCOL_VERSION) {
+                Ok(Greeting::Welcome(client)) => return Ok(client),
+                Ok(Greeting::OtherVersion { message, .. }) => bail!(message),
                 Err(error) if Instant::now() >= deadline => {
                     return Err(error).context("the Headquarter host did not start");
                 }
@@ -250,7 +267,9 @@ impl Client {
     }
 
     pub fn send(&mut self, request: &Request) -> Result<()> {
-        write_frame(&mut self.writer, &Frame::request(request)).map_err(|error| anyhow!(error))
+        self.writer
+            .write_frame(&Frame::request(request))
+            .map_err(|error| anyhow!(error))
     }
 
     /// Sends a request and returns the next control response.
@@ -339,7 +358,9 @@ impl FeedControl {
     }
 
     fn send(&mut self, request: &Request) -> Result<()> {
-        write_frame(&mut self.writer, &Frame::request(request)).map_err(|error| anyhow!(error))
+        self.writer
+            .write_frame(&Frame::request(request))
+            .map_err(|error| anyhow!(error))
     }
 }
 
@@ -745,7 +766,9 @@ pub fn upload_image(
     }
     let mut done = 0u64;
     for chunk in image.chunks(UPLOAD_CHUNK) {
-        write_frame(&mut client.writer, &Frame::Input(chunk.to_vec()))
+        client
+            .writer
+            .write_frame(&Frame::Input(chunk.to_vec()))
             .map_err(|error| anyhow!(error))?;
         done += chunk.len() as u64;
         sent(done);

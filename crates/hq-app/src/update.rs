@@ -412,11 +412,20 @@ pub struct Run {
 /// publishes for it, and starts it in a process group of its own writing to a file, so
 /// quitting the app does not cut it off (D3).
 pub fn start_install(version: Version, installed: &Installed) -> Result<Run> {
-    let folder = std::env::temp_dir().join(format!(
+    let base = hq_signals::paths::data_dir()
+        .map(|dir| dir.join("updates"))
+        .unwrap_or_else(std::env::temp_dir);
+    let folder = base.join(format!(
         "headquarter-update-{}-{version}",
         std::process::id()
     ));
     std::fs::create_dir_all(&folder).context("cannot make a folder for the download")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+            .context("cannot restrict permissions on the update folder")?;
+    }
     let started = run_installer(&folder, version, installed);
     if started.is_err() {
         // Nothing ran; the download is of no further use.
@@ -511,7 +520,17 @@ pub fn read_log(path: &Path) -> String {
 }
 
 fn curl(args: &[&str]) -> Result<Vec<u8>> {
-    let output = crate::process::quiet("curl")
+    let mut command = crate::process::quiet("curl");
+    command.args(["--connect-timeout", "10", "--max-time", "60"]);
+    // Production downloads talk to GitHub over HTTPS only; tests override `HQ_UPDATE_BASE`
+    // with a local loopback HTTP server.
+    if std::env::var("HQ_UPDATE_BASE")
+        .ok()
+        .is_none_or(|base| base.is_empty())
+    {
+        command.args(["--proto", "=https", "--proto-redir", "=https"]);
+    }
+    let output = command
         .args(args)
         .stdin(Stdio::null())
         .output()

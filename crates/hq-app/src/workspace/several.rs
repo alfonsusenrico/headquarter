@@ -3,6 +3,7 @@
 //! session's host kept for routing and its row.
 
 use std::collections::HashMap;
+use std::sync::mpsc;
 
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
@@ -15,6 +16,45 @@ use crate::hosts::{self, HostId};
 use crate::merged::{self, DisplayIds, MergedGroups};
 use crate::sidebar::model::RowHost;
 use crate::trouble::HostTrouble;
+
+enum ControlOp {
+    Follow(Option<String>),
+    Visible(bool),
+}
+
+/// Non-blocking wrapper around `FeedControl` so visibility and follow updates never stall
+/// the GPUI UI thread when a remote host link slows down.
+pub(super) struct HostControl {
+    tx: mpsc::SyncSender<ControlOp>,
+}
+
+impl HostControl {
+    pub(super) fn spawn(mut control: FeedControl) -> HostControl {
+        let (tx, rx) = mpsc::sync_channel::<ControlOp>(64);
+        std::thread::spawn(move || {
+            while let Ok(op) = rx.recv() {
+                let outcome = match op {
+                    ControlOp::Follow(session) => control.follow(session.as_deref()),
+                    ControlOp::Visible(visible) => control.set_visible(visible),
+                };
+                if outcome.is_err() {
+                    break;
+                }
+            }
+        });
+        HostControl { tx }
+    }
+
+    pub(super) fn follow(&self, session: Option<&str>) -> bool {
+        self.tx
+            .try_send(ControlOp::Follow(session.map(str::to_owned)))
+            .is_ok()
+    }
+
+    pub(super) fn set_visible(&self, visible: bool) -> bool {
+        self.tx.try_send(ControlOp::Visible(visible)).is_ok()
+    }
+}
 
 /// What the workspace knows per host.
 #[derive(Default)]
@@ -30,7 +70,7 @@ pub(super) struct Hosts {
     pub homes: HashMap<HostId, String>,
     pub usage: HashMap<HostId, Vec<AgentUsage>>,
     /// The handle telling each host what the window shows.
-    pub controls: HashMap<HostId, FeedControl>,
+    pub controls: HashMap<HostId, HostControl>,
     /// Hosts being reached again, and why.
     pub away: HashMap<HostId, String>,
     /// Hosts the owner has to act on, and why: removed there, versions differ, not readable.
@@ -130,6 +170,23 @@ impl Workspace {
         });
         self.message = None;
         self.hosts.feeds.insert(host, task);
+    }
+
+    /// Whether every followed host has either listed or failed.
+    pub(super) fn all_hosts_settled(&self) -> bool {
+        self.hosts
+            .feeds
+            .keys()
+            .all(|host| self.hosts.listed.contains(host) || self.hosts.failed.contains_key(host))
+    }
+
+    /// Sessions belonging to `host`.
+    pub(super) fn sessions_on_host(&self, host: &HostId) -> Vec<SessionInfo> {
+        self.sessions
+            .iter()
+            .filter(|session| &self.host_of(&session.id) == host)
+            .cloned()
+            .collect()
     }
 
     /// A host just paired: its sessions join the list.
@@ -253,11 +310,10 @@ impl Workspace {
 
     /// This computer's sessions: the only ones quitting or updating may stop.
     pub(super) fn local_sessions(&self) -> Vec<SessionInfo> {
-        self.sessions
-            .iter()
-            .filter(|session| self.host_of(&session.id) == HostId::Local)
-            .cloned()
-            .collect()
+        if !hosts::has_local_host() {
+            return Vec::new();
+        }
+        self.sessions_on_host(&HostId::Local)
     }
 
     /// The usage the footer shows.

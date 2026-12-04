@@ -153,7 +153,10 @@ pub fn run(options: HostOptions) -> Result<(), HostError> {
         checks: Mutex::new(agent_check::CheckBook::default()),
         store: Mutex::new(store),
         live: Mutex::new(HashMap::new()),
+        resuming: Mutex::new(HashSet::new()),
         shells: Mutex::new(HashMap::new()),
+        starting_shells: Mutex::new(HashSet::new()),
+        shells_changed: Condvar::new(),
         starts: starting::Starts::default(),
         subscribers: Mutex::new(Vec::new()),
         usage: Mutex::new(usage::UsageBook::default()),
@@ -327,8 +330,13 @@ struct Host {
     checks: Mutex<agent_check::CheckBook>,
     store: Mutex<Store>,
     live: Mutex<HashMap<String, Arc<Hosted>>>,
+    /// Session ids currently being resumed, preventing concurrent duplicate spawns.
+    resuming: Mutex<HashSet<String>>,
     /// Each session's shell, by session id; in memory only (add-session-shell-panel).
     shells: Mutex<HashMap<String, Arc<Hosted>>>,
+    /// Session ids currently spawning a shell, preventing duplicate shells.
+    starting_shells: Mutex<HashSet<String>>,
+    shells_changed: Condvar,
     /// Sessions starting with the host, and why any could not (add-inactive-sessions).
     starts: starting::Starts,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -399,10 +407,55 @@ impl Drop for ClientGuard<'_> {
     }
 }
 
+struct Reservation<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    id: String,
+    wake: Option<&'a Condvar>,
+}
+
+impl<'a> Reservation<'a> {
+    fn new(set: &'a Mutex<HashSet<String>>, id: String, wake: Option<&'a Condvar>) -> Self {
+        Reservation { set, id, wake }
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        lock(self.set).remove(&self.id);
+        if let Some(wake) = self.wake {
+            wake.notify_all();
+        }
+    }
+}
+
 struct Spawned {
     hosted: Arc<Hosted>,
     reader: Box<dyn Read + Send>,
     child: Box<dyn Child + Send + Sync>,
+}
+
+impl Spawned {
+    fn reap(self) {
+        self.hosted.kill();
+        drop(self.hosted);
+        drop(self.reader);
+        reap_child(self.child);
+    }
+}
+
+fn reap_child(mut child: Box<dyn Child + Send + Sync>) {
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if let Some(pid) = child.process_id() {
+        external::force_kill(pid);
+    }
+    let _ = child.wait();
 }
 
 struct SpawnPlan<'a> {
@@ -936,7 +989,7 @@ impl Host {
             interrupted_at: None,
         };
         if let Err(error) = lock(&self.store).insert(&row) {
-            spawned.hosted.kill();
+            spawned.reap();
             return Err(storage_error(error));
         }
         self.start(spawned);
@@ -950,12 +1003,18 @@ impl Host {
     fn resume(self: &Arc<Self>, reference: &str, term: Option<String>) -> OpResult<SessionInfo> {
         self.refuse_while_stopping()?;
         let row = self.resolve(reference)?;
-        if lock(&self.live).contains_key(&row.id) {
-            return Err(fail(
-                ErrorCode::AlreadyLive,
-                format!("session `{}` is already running; attach to it", row.name),
-            ));
-        }
+        let _reserved = {
+            let live = lock(&self.live);
+            let mut resuming = lock(&self.resuming);
+            if live.contains_key(&row.id) || resuming.contains(&row.id) {
+                return Err(fail(
+                    ErrorCode::AlreadyLive,
+                    format!("session `{}` is already running; attach to it", row.name),
+                ));
+            }
+            resuming.insert(row.id.clone());
+            Reservation::new(&self.resuming, row.id.clone(), None)
+        };
         let folder = canonical_folder(&row.cwd)?;
         let program = self.resolve_agent(row.agent)?;
         let row = self.follow_continuation(row);
@@ -998,10 +1057,11 @@ impl Host {
                 .and_then(|()| store.add_to_sidebar(std::slice::from_ref(&row.id), now))
         };
         if let Err(error) = stored {
-            spawned.hosted.kill();
+            spawned.reap();
             return Err(storage_error(error));
         }
         self.start(spawned);
+        drop(_reserved);
         self.clear_start_error(&row.id);
         self.log.line(&format!(
             "session started id={} agent={} resume=true known_conversation={} saved={saved}",
@@ -1581,7 +1641,7 @@ impl Host {
                 helper_exe: &self.helper_exe,
                 hook_socket: &self.paths.hook_socket,
                 conversation: plan.conversation,
-                background: hq_signals::background::read(),
+                background: hq_signals::background::read_in(&self.paths.dir),
             },
             &owner,
         );
@@ -1611,14 +1671,23 @@ impl Host {
             .spawn_command(command)
             .map_err(|error| failed(&format!("cannot start {}", plan.agent), &error))?;
         drop(pair.slave);
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|error| failed("pty reader", &error))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|error| failed("pty writer", &error))?;
+        let reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(error) => {
+                drop(pair.master);
+                reap_child(child);
+                return Err(failed("pty reader", &error));
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(error) => {
+                drop(reader);
+                drop(pair.master);
+                reap_child(child);
+                return Err(failed("pty writer", &error));
+            }
+        };
         let now = now_ms();
         let hosted = Arc::new(Hosted::new(HostedParts {
             log: self.log.clone(),
@@ -1712,7 +1781,22 @@ impl Host {
     fn on_exit(&self, hosted: &Arc<Hosted>, exit_code: Option<u32>) {
         let now = now_ms();
         hosted.apply(EventKind::Ended, now, "process");
-        lock(&self.live).remove(&hosted.id);
+        let removed = {
+            let mut live = lock(&self.live);
+            if live
+                .get(&hosted.id)
+                .is_some_and(|current| Arc::ptr_eq(current, hosted))
+            {
+                live.remove(&hosted.id);
+                true
+            } else {
+                false
+            }
+        };
+        if !removed {
+            hosted.end_viewers(exit_code);
+            return;
+        }
         self.forget_details(&hosted.id);
         if let Err(error) = lock(&self.store).end(&hosted.id, now) {
             self.log.line(&format!(
@@ -1779,10 +1863,25 @@ impl Host {
     /// The session's shell, started first when none runs: the owner's login shell in
     /// the session's folder (add-session-shell-panel D1). Also returns the session's id.
     fn shell_for(self: &Arc<Self>, reference: &str) -> OpResult<(Arc<Hosted>, String)> {
+        self.refuse_while_stopping()?;
         let row = self.resolve(reference)?;
-        if let Some(shell) = lock(&self.shells).get(&row.id) {
-            return Ok((Arc::clone(shell), row.id));
-        }
+        let _reserved = loop {
+            let mut starting = lock(&self.starting_shells);
+            if let Some(shell) = lock(&self.shells).get(&row.id) {
+                return Ok((Arc::clone(shell), row.id));
+            }
+            if starting.insert(row.id.clone()) {
+                break Reservation::new(
+                    &self.starting_shells,
+                    row.id.clone(),
+                    Some(&self.shells_changed),
+                );
+            }
+            let _guard = self
+                .shells_changed
+                .wait(starting)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        };
         if !Path::new(&row.cwd).is_dir() {
             return Err(fail(
                 ErrorCode::FolderNotFound,
@@ -1819,14 +1918,23 @@ impl Host {
             .spawn_command(command)
             .map_err(|error| failed(&format!("cannot start {program}"), &error))?;
         drop(pair.slave);
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|error| failed("pty reader", &error))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|error| failed("pty writer", &error))?;
+        let reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(error) => {
+                drop(pair.master);
+                reap_child(child);
+                return Err(failed("pty reader", &error));
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(error) => {
+                drop(reader);
+                drop(pair.master);
+                reap_child(child);
+                return Err(failed("pty writer", &error));
+            }
+        };
         let now = now_ms();
         let shell = Arc::new(Hosted::new(HostedParts {
             log: self.log.clone(),
@@ -1844,6 +1952,7 @@ impl Host {
             shell: true,
         }));
         lock(&self.shells).insert(row.id.clone(), Arc::clone(&shell));
+        drop(_reserved);
         self.log.line(&format!("shell started session={}", row.id));
         let pump = Arc::clone(&shell);
         thread::spawn(move || {
@@ -2028,25 +2137,31 @@ impl Host {
             return;
         };
         let record = match hook::normalize_value(agent, &raw, now) {
-            Ok(Some(record)) => record,
-            Ok(None) => return,
+            Ok(record) => record,
             Err(error) => {
                 self.log.line(&format!("hook payload rejected: {error}"));
                 return;
             }
         };
+        let hook_name = raw["hook_event_name"].as_str();
+        // `PostToolUseFailure` carries no status transition of its own, yet `WorkTracker`
+        // still needs it to clear any pending background Bash/Monitor entry.
+        let work_only =
+            record.is_none() && agent == Agent::Claude && hook_name == Some("PostToolUseFailure");
+        if record.is_none() && !work_only {
+            return;
+        }
+        let session_id = record
+            .as_ref()
+            .and_then(|record| record.session_id.as_deref())
+            .or_else(|| raw["session_id"].as_str().filter(|id| !id.is_empty()));
         let hosted = {
             let live = lock(&self.live);
             payload
                 .session
                 .as_deref()
                 .and_then(|id| live.get(id).cloned())
-                .or_else(|| {
-                    record
-                        .session_id
-                        .as_deref()
-                        .and_then(|id| live.get(id).cloned())
-                })
+                .or_else(|| session_id.and_then(|id| live.get(id).cloned()))
         };
         let Some(hosted) = hosted else {
             self.log.line("hook payload for no running session");
@@ -2062,22 +2177,27 @@ impl Host {
             }
             return;
         }
-        if let Some(conversation) = record.session_id.as_deref() {
-            let start = (record.event == EventKind::Started)
+        if let Some(conversation) = session_id {
+            let start = record
+                .as_ref()
+                .is_some_and(|record| record.event == EventKind::Started)
                 .then(|| raw["source"].as_str().unwrap_or_default());
             if !self.own_report(&hosted, conversation, start, now) {
                 return;
             }
         }
-        // normalize accepted only known hook names from this same payload.
-        let Some(name) = raw["hook_event_name"].as_str() else {
+        let Some(name) = hook_name else {
             return;
         };
-        hosted.apply_hook(record.event, now, &format!("hook:{name}"));
-        if agent == Agent::Claude && hosted.work_hook(&raw) {
+        if let Some(record) = record {
+            hosted.apply_hook(record.event, now, &format!("hook:{name}"));
+            if agent == Agent::Claude && hosted.work_hook(&raw) {
+                self.broadcast(&hosted.id);
+            }
+            self.refresh(&hosted);
+        } else if agent == Agent::Claude && hosted.work_hook(&raw) {
             self.broadcast(&hosted.id);
         }
-        self.refresh(&hosted);
     }
 
     /// Whether a report from `conversation` is `hosted`'s own, recording a conversation it

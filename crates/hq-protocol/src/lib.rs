@@ -89,23 +89,32 @@ pub fn write_frame(out: &mut impl Write, frame: &Frame) -> Result<(), FrameError
 
 /// Reads one frame; `Ok(None)` when the peer closed the connection between frames.
 pub fn read_frame(input: &mut impl Read) -> Result<Option<Frame>, FrameError> {
-    let mut header = [0u8; 5];
-    match input.read_exact(&mut header) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(FrameError::Io(error)),
+    let mut first = [0u8; 1];
+    loop {
+        match input.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FrameError::Io(error)),
+        }
     }
-    let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    let mut len_bytes = [0u8; 4];
+    input.read_exact(&mut len_bytes).map_err(FrameError::Io)?;
+    let kind = first[0];
+    if !matches!(kind, 0..=2) {
+        return Err(FrameError::UnknownKind(kind));
+    }
+    let length = u32::from_be_bytes(len_bytes) as usize;
     if length > MAX_PAYLOAD {
         return Err(FrameError::TooLarge(length));
     }
     let mut payload = vec![0u8; length];
     input.read_exact(&mut payload).map_err(FrameError::Io)?;
-    match header[0] {
+    match kind {
         0 => Ok(Some(Frame::Control(payload))),
         1 => Ok(Some(Frame::Output(payload))),
         2 => Ok(Some(Frame::Input(payload))),
-        kind => Err(FrameError::UnknownKind(kind)),
+        other => Err(FrameError::UnknownKind(other)),
     }
 }
 
@@ -1047,6 +1056,11 @@ mod tests {
         assert!(matches!(
             read_frame(&mut unknown),
             Err(FrameError::UnknownKind(9))
+        ));
+        let mut truncated_header: &[u8] = &[0, 0, 0];
+        assert!(matches!(
+            read_frame(&mut truncated_header),
+            Err(FrameError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
         ));
         let mut truncated: &[u8] = &[0, 0, 0, 0, 5, b'{'];
         assert!(matches!(read_frame(&mut truncated), Err(FrameError::Io(_))));

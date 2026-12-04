@@ -33,6 +33,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -59,6 +60,7 @@ import uniffi.hq_mobile.Paint
 import uniffi.hq_mobile.Screen
 import uniffi.hq_mobile.Span
 import kotlin.math.floor
+import kotlin.math.pow
 
 private val Padding = 8.dp
 
@@ -262,24 +264,89 @@ fun rowText(
 ): AnnotatedString? {
     if (row.any { it.text.codePointCount(0, it.text.length) != it.cells.toInt() }) return null
     return buildAnnotatedString {
+        var col = 0
         row.forEach { span ->
-            while (length < span.col.toInt()) append(' ')
+            while (col < span.col.toInt()) {
+                append(' ')
+                col++
+            }
             withStyle(styleOf(span)) { append(span.text) }
+            col += span.cells.toInt()
         }
     }
 }
+
+private const val MIN_CONTRAST = 4.5
 
 fun spanStyle(
     span: Span,
     tokens: Tokens,
 ): SpanStyle {
-    val fg = color(span.fg, tokens)
+    val bg = color(span.bg, tokens)
+    val base = color(span.fg, tokens)
+    val blended = if (span.dim) lerp(bg, base, 0.6f) else base
+    val fg =
+        if (span.text.isNotBlank() && (span.fg is Paint.Rgb || span.dim || span.bg != Paint.Background)) {
+            readable(blended, bg, MIN_CONTRAST)
+        } else {
+            blended
+        }
     return SpanStyle(
-        color = if (span.dim) fg.copy(alpha = 0.6f) else fg,
+        color = fg,
         fontWeight = if (span.bold) FontWeight.Bold else FontWeight.Normal,
         fontStyle = if (span.italic) FontStyle.Italic else FontStyle.Normal,
         textDecoration = if (span.underline) TextDecoration.Underline else null,
     )
+}
+
+/** WCAG 2.x relative luminance, matching desktop `theme::luminance`. */
+fun luminance(color: Color): Double {
+    fun channel(value: Float): Double {
+        val v = value.toDouble()
+        return if (v <= 0.03928) v / 12.92 else ((v + 0.055) / 1.055).pow(2.4)
+    }
+    return 0.2126 * channel(color.red) + 0.7152 * channel(color.green) + 0.0722 * channel(color.blue)
+}
+
+/** WCAG 2.x contrast ratio between two opaque colours. */
+fun contrast(
+    a: Color,
+    b: Color,
+): Double {
+    val la = luminance(a)
+    val lb = luminance(b)
+    val high = maxOf(la, lb)
+    val low = minOf(la, lb)
+    return (high + 0.05) / (low + 0.05)
+}
+
+/**
+ * Moves [text] toward black or white, whichever needs the smaller step, until it meets [minimum]
+ * contrast against [background], matching desktop `theme::readable` (fix-light-theme-contrast D3).
+ */
+fun readable(
+    text: Color,
+    background: Color,
+    minimum: Double = MIN_CONTRAST,
+): Color {
+    if (minimum <= 1.0 || contrast(text, background) >= minimum) return text
+
+    fun firstStep(toward: Color): Pair<Int, Color>? {
+        for (step in 1..50) {
+            val moved = lerp(text, toward, step / 50f)
+            if (contrast(moved, background) >= minimum) return step to moved
+        }
+        return null
+    }
+    val dark = firstStep(Color.Black)
+    val light = firstStep(Color.White)
+    return when {
+        dark != null && light != null -> if (dark.first <= light.first) dark.second else light.second
+        dark != null -> dark.second
+        light != null -> light.second
+        contrast(Color.Black, background) >= contrast(Color.White, background) -> Color.Black
+        else -> Color.White
+    }
 }
 
 fun color(
