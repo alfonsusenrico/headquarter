@@ -277,6 +277,8 @@ pub struct Workspace {
     /// The pointer is over the sidebar or the rail: rows hold their places
     /// (add-working-sessions-first D2).
     sidebar_pointer: bool,
+    /// Whether the compact "Replied" strip above groups is folded (Option A).
+    replied_collapsed: bool,
     /// The rows last shown, by [`model::row_key`], for holding them still.
     shown_rows: RefCell<Vec<String>>,
     /// The latest start failure already notified per host (Unix milliseconds).
@@ -446,6 +448,7 @@ impl Workspace {
             resume_failed: None,
             pane_focus: cx.focus_handle(),
             sidebar_pointer: false,
+            replied_collapsed: false,
             shown_rows: RefCell::new(Vec::new()),
             start_failures_told: crate::app_state::path()
                 .map(|path| crate::app_state::load_start_failures_told_by_host(&path))
@@ -1306,6 +1309,12 @@ impl Workspace {
         }
     }
 
+    fn jump_to_next_replied(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = model::next_replied(&self.sessions, self.shown_id()) {
+            self.open(&id, window, cx);
+        }
+    }
+
     /// The sidebar's elements: header, rows or rail, usage and notes. Built for
     /// [`sidebar_view::SidebarView`], which GPUI keeps between frames, so a busy
     /// terminal does not lay the sidebar out again on every frame it causes.
@@ -1519,6 +1528,7 @@ impl Workspace {
             &self.groups,
             self.home.as_deref(),
             &self.row_hosts(),
+            self.replied_collapsed,
             hq_signals::now_ms(),
         );
         let shown = if self.sidebar_pointer || cx.has_active_drag() {
@@ -2188,6 +2198,7 @@ impl Workspace {
             Shortcut::NewSession => self.show_new_session(window, cx),
             Shortcut::OpenSessions => self.show_open_sessions(window, cx),
             Shortcut::NextNeedingYou => self.jump_to_next_needing(window, cx),
+            Shortcut::NextReplied => self.jump_to_next_replied(window, cx),
             Shortcut::ToggleRail => self.toggle_rail(cx),
             Shortcut::ThemeSwitcher => self.toggle_theme_switcher(window, cx),
             Shortcut::Quit => self.request_quit(window, cx),
@@ -2267,11 +2278,53 @@ impl Workspace {
                         .child(count.to_string()),
                 )
                 .into_any_element(),
+            Item::RepliedHeader { count, collapsed } => {
+                let mut hover = hsla(chrome.selected);
+                hover.a = 0.55;
+                div()
+                    .id("replied-header")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .mt(px(4.))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .text_size(px(13.))
+                    .child(groups::unread_dot(chrome))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hsla(chrome.accent))
+                            .child("Replied"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(hsla(chrome.muted))
+                            .child(count.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(hsla(chrome.muted))
+                            .child(if *collapsed { "▸" } else { "▾" }),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.replied_collapsed = !this.replied_collapsed;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
             Item::GroupHeader {
                 id,
                 name,
                 total,
                 needing,
+                unread,
                 collapsed,
                 color,
                 picked,
@@ -2280,7 +2333,7 @@ impl Workspace {
                 *id,
                 name,
                 (*total, beside_note.as_deref()),
-                *needing,
+                (*needing, *unread),
                 *collapsed,
                 (*color, *picked),
                 cx,
@@ -2429,7 +2482,7 @@ impl Workspace {
                 .iter()
                 .find(|group| group.id == id)
                 .map(|group| self.theme.group_color(group.shown_color())),
-            model::Section::Pinned | model::Section::Ungrouped => None,
+            model::Section::Pinned | model::Section::Replied | model::Section::Ungrouped => None,
         };
         match group_color {
             Some(color) => div()
