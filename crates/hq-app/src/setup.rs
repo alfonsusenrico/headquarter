@@ -731,10 +731,15 @@ impl Setup {
                 )
                 .child(what)
         };
-        let (new, add, next) = if cfg!(target_os = "macos") {
-            ("⌘N", "⌘O", "⌘J")
+        let (new, add, next, shell) = if cfg!(target_os = "macos") {
+            ("⌘N", "⌘O", "⌘J", "⌘T")
         } else {
-            ("Ctrl-Shift-N", "Ctrl-Shift-O", "Ctrl-Shift-J")
+            (
+                "Ctrl-Shift-N",
+                "Ctrl-Shift-O",
+                "Ctrl-Shift-J",
+                "Ctrl-Shift-T",
+            )
         };
         div()
             .flex()
@@ -743,6 +748,7 @@ impl Setup {
             .child(key(new, "New session"))
             .child(key(add, "Add sessions"))
             .child(key(next, "Next one that needs you"))
+            .child(key(shell, "Built-in shell panel (also >_ in the header)"))
             .into_any_element()
     }
 }
