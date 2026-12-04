@@ -19,6 +19,9 @@ use crate::{LinkStatus, MobileError, Shared, Taken};
 const DIAL_WAIT: Duration = Duration::from_secs(15);
 /// How long handshake and setup frames may take before timing out.
 const ANSWER_WAIT: Duration = Duration::from_secs(15);
+/// Shorter timeout for the first stored-relay dial when a multi-relay fallback is available,
+/// so a host whose n0 relay moved is reached well within 15 seconds (fix-phone-scroll-latency D3).
+const STORED_RELAY_DIAL_WAIT: Duration = Duration::from_secs(8);
 /// The longest wait between reconnects (D6).
 const MAX_DELAY: Duration = Duration::from_secs(15);
 
@@ -209,6 +212,22 @@ pub(crate) fn address(computer: &Computer) -> Option<EndpointAddr> {
     Some(addr)
 }
 
+/// Fallback relays and address when the stored relay did not reach `computer`
+/// (fix-phone-scroll-latency D3): all of n0's default relays when the stored relay is one of
+/// n0's, and `None` when the stored relay is the owner's own or relays are disabled.
+pub(crate) fn fallback_target(computer: &Computer) -> Option<(Relays, EndpointAddr)> {
+    let relays = hq_remote::fallback_relays(computer.relay.as_deref())?;
+    let host: PublicKey = computer.id.parse().ok()?;
+    let mut addr = EndpointAddr::new(host);
+    for relay in relays {
+        addr = addr.with_relay_url(relay);
+    }
+    for ip in computer.addrs.iter().filter_map(|ip| ip.parse().ok()) {
+        addr = addr.with_ip_addr(ip);
+    }
+    Some((Relays::Default, addr))
+}
+
 /// Binds and dials, then opens the one stream the gateway serves. Closes the endpoint
 /// cleanly on any failure so no relay sockets leak.
 pub(crate) async fn dial(
@@ -216,19 +235,28 @@ pub(crate) async fn dial(
     relays: &Relays,
     addr: EndpointAddr,
 ) -> Result<(Endpoint, Connection, SendStream, RecvStream), String> {
+    dial_within(key, relays, addr, DIAL_WAIT).await
+}
+
+async fn dial_within(
+    key: &SecretKey,
+    relays: &Relays,
+    addr: EndpointAddr,
+    wait: Duration,
+) -> Result<(Endpoint, Connection, SendStream, RecvStream), String> {
     let endpoint = hq_remote::bind(key.clone(), relays, &[]).await?;
-    let connected =
-        match tokio::time::timeout(DIAL_WAIT, endpoint.connect(addr, hq_remote::ALPN)).await {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(error)) => {
-                endpoint.close().await;
-                return Err(error.to_string());
-            }
-            Err(_) => {
-                endpoint.close().await;
-                return Err("the computer did not answer".to_owned());
-            }
-        };
+    let connected = match tokio::time::timeout(wait, endpoint.connect(addr, hq_remote::ALPN)).await
+    {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => {
+            endpoint.close().await;
+            return Err(error.to_string());
+        }
+        Err(_) => {
+            endpoint.close().await;
+            return Err("the computer did not answer".to_owned());
+        }
+    };
     let (send, recv) = match tokio::time::timeout(ANSWER_WAIT, connected.open_bi()).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
@@ -360,9 +388,24 @@ async fn connect(
         return Ending::Final(LinkStatus::NotKnown);
     };
     let relays = relays_for(computer.relay.as_deref());
-    let (endpoint, connection, send, recv) = match dial(key, &relays, addr).await {
+    let fallback = fallback_target(computer);
+    let first_wait = if fallback.is_some() {
+        STORED_RELAY_DIAL_WAIT
+    } else {
+        DIAL_WAIT
+    };
+    let (endpoint, connection, send, recv) = match dial_within(key, &relays, addr, first_wait).await
+    {
         Ok(dialled) => dialled,
-        Err(error) => return lost(false, format!("dial: {error}")),
+        Err(first_error) => match fallback {
+            Some((fallback_relays, fallback_addr)) => {
+                match dial_within(key, &fallback_relays, fallback_addr, DIAL_WAIT).await {
+                    Ok(dialled) => dialled,
+                    Err(error) => return lost(false, format!("dial: {error}")),
+                }
+            }
+            None => return lost(false, format!("dial: {first_error}")),
+        },
     };
     let ending = serve_connection(shared, link_id, computer, &connection, send, recv, rx).await;
     shared.disconnected(link_id, &connection);
@@ -679,7 +722,7 @@ fn final_reason(status: &LinkStatus) -> &'static str {
 }
 
 /// Whether the connection runs through a relay or directly.
-fn path_kind(connection: &Connection) -> &'static str {
+pub(crate) fn path_kind(connection: &Connection) -> &'static str {
     let paths = connection.paths();
     match paths.iter().find(|path| path.is_selected()) {
         Some(path) if path.is_relay() => "relayed",
@@ -791,5 +834,31 @@ mod tests {
             ..computer
         };
         assert!(address(&unknown).is_none());
+    }
+
+    #[test]
+    fn fallback_dial_uses_all_n0_relays_for_n0_hosts_and_none_for_own_relays() {
+        let host = SecretKey::generate().public();
+        let n0_computer = Computer {
+            id: host.to_string(),
+            name: "MacBook".into(),
+            relay: Some("https://euc1-1.relay.n0.iroh.link./".into()),
+            addrs: Vec::new(),
+            paired_at: 1,
+            last_seen_at: None,
+        };
+        if std::env::var("HQ_REMOTE_RELAYS").as_deref() != Ok("none") {
+            let (relays, addr) = fallback_target(&n0_computer).expect("n0 fallback");
+            assert_eq!(relays, Relays::Default);
+            assert_eq!(
+                addr.relay_urls().count(),
+                hq_remote::default_n0_relays().len()
+            );
+        }
+        let own_computer = Computer {
+            relay: Some("https://relay.example.com./".into()),
+            ..n0_computer
+        };
+        assert!(fallback_target(&own_computer).is_none());
     }
 }

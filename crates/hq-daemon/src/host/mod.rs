@@ -521,6 +521,7 @@ impl Host {
         let mut upload: Option<images::Upload> = None;
         // The paired phone behind this connection, when the remote gateway names one.
         let mut device: Option<String> = None;
+        let mut subscribed_usage = false;
         let mut stop_requested = false;
         loop {
             if !greeted {
@@ -766,6 +767,9 @@ impl Host {
                                 .unwrap_or_else(|error| *error),
                         ),
                         Request::Subscribe { usage } => {
+                            if usage {
+                                subscribed_usage = true;
+                            }
                             lock(&self.subscribers).push(Subscriber {
                                 connection,
                                 tx: tx.clone(),
@@ -793,7 +797,7 @@ impl Host {
                             send(Response::Done);
                         }
                         Request::Usage {} => send(Response::Usage {
-                            agents: self.usage(),
+                            agents: self.usage(subscribed_usage),
                         }),
                         Request::RefreshUsage {} => {
                             self.refresh_usage();

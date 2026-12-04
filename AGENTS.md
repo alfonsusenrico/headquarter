@@ -95,7 +95,7 @@ Each crate and folder: [`docs/architecture.md`](docs/architecture.md).
   in the terminal (owner, 2026-10-28).
 - The phone app keeps no session content: only its key (Keystore-wrapped, backups off), the
   paired computers' names, keys and relays, and its settings. Its logs carry connection
-  events only. Kotlin formats with ktlint, and Android Lint runs with warnings as errors.
+  events and link timings only. Kotlin formats with ktlint, and Android Lint runs with warnings as errors.
 - GPUI comes from the `gpui-pre` snapshot crates, pinned with `=`; upgrade them together and
   re-run the app. `gpui-pre-macos` is patched in `vendor/` (see its `README-HEADQUARTER.md`).
 

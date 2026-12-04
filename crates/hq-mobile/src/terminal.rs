@@ -3,6 +3,7 @@
 //! Colours stay symbolic for the 16 theme colours and the defaults, so the app's light
 //! and dark tokens decide them.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,28 +25,52 @@ const BATCH_STALE: Duration = Duration::from_secs(2);
 /// The most drag lines kept waiting for the next batch: one batch, so a drag that outruns the
 /// link scrolls in bigger steps and stops one answer after the finger.
 const SCROLL_KEPT: i32 = SCROLL_REPORTS as i32;
+/// Maximum unanswered scroll batches in flight while output stays under [`SCROLL_OUTPUT_BUDGET`]
+/// (fix-phone-scroll-latency D1).
+const MAX_IN_FLIGHT: usize = 3;
+/// Output budget since the oldest unanswered batch before falling back to one batch at a time
+/// (fix-phone-scroll-latency D1).
+const SCROLL_OUTPUT_BUDGET: usize = 16 * 1024;
 
-/// What a drag on the terminal did (fix-phone-scroll-link D5).
+/// A batch of scroll wheel reports or arrows ready to send to the agent.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OutgoingBatch {
+    pub id: u64,
+    pub bytes: Vec<u8>,
+    /// Number of unanswered batches now in flight, including this one.
+    pub depth: usize,
+}
+
+/// What a drag on the terminal did (fix-phone-scroll-link D5, fix-phone-scroll-latency D1).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Dragged {
     /// The phone's own history scrolled.
     Local,
-    /// The lines wait for the batch on its way to be answered.
+    /// The lines wait for an earlier batch to be answered.
     Waiting,
     /// A batch for the agent to send now.
-    Send(Vec<u8>),
+    Send(OutgoingBatch),
 }
 
-/// Drag lines for a full-screen agent, sent one batch at a time: the next batch waits until
-/// the computer has answered after the last one, so a slow link never queues repaints
-/// (fix-phone-scroll-link D5).
+#[derive(Debug)]
+struct InFlight {
+    id: u64,
+    sent_at: Instant,
+    /// Output bytes received from the agent since this batch was sent.
+    output_bytes: usize,
+}
+
+/// Drag lines for a full-screen agent: up to [`MAX_IN_FLIGHT`] batches in flight while the
+/// agent's output since the oldest unanswered batch stays under [`SCROLL_OUTPUT_BUDGET`], and
+/// one at a time otherwise (fix-phone-scroll-latency D1).
 #[derive(Debug, Default)]
 struct ScrollBatch {
     pending: i32,
     row: u16,
     col: u16,
-    /// When the batch on its way was sent.
-    out_since: Option<Instant>,
+    next_id: u64,
+    /// Unanswered batches, oldest first.
+    in_flight: VecDeque<InFlight>,
 }
 
 impl ScrollBatch {
@@ -58,23 +83,57 @@ impl ScrollBatch {
         self.col = col;
     }
 
-    /// The lines to send now, at most one batch: none while a batch is on its way.
-    fn take(&mut self, now: Instant) -> Option<(i32, u16, u16)> {
-        let waiting = self
-            .out_since
-            .is_some_and(|since| now.duration_since(since) < BATCH_STALE);
-        if waiting || self.pending == 0 {
+    fn observe_output(&mut self, bytes: usize) {
+        for batch in &mut self.in_flight {
+            batch.output_bytes = batch.output_bytes.saturating_add(bytes);
+        }
+    }
+
+    fn prune_stale(&mut self, now: Instant) {
+        while self
+            .in_flight
+            .front()
+            .is_some_and(|batch| now.duration_since(batch.sent_at) >= BATCH_STALE)
+        {
+            self.in_flight.pop_front();
+        }
+    }
+
+    /// The lines to send now, if within the in-flight depth and output budget.
+    fn take(&mut self, now: Instant) -> Option<(u64, i32, u16, u16, usize)> {
+        self.prune_stale(now);
+        if self.pending == 0 {
+            return None;
+        }
+        let allowed = match self.in_flight.front() {
+            None => true,
+            Some(oldest) => {
+                self.in_flight.len() < MAX_IN_FLIGHT && oldest.output_bytes < SCROLL_OUTPUT_BUDGET
+            }
+        };
+        if !allowed {
             return None;
         }
         let most = SCROLL_REPORTS as i32;
         let lines = self.pending.clamp(-most, most);
         self.pending -= lines;
-        self.out_since = Some(now);
-        Some((lines, self.row, self.col))
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.in_flight.push_back(InFlight {
+            id,
+            sent_at: now,
+            output_bytes: 0,
+        });
+        let depth = self.in_flight.len();
+        Some((id, lines, self.row, self.col, depth))
     }
 
-    fn answered(&mut self) {
-        self.out_since = None;
+    /// Records the answer to batch `id`; ignores stale or already-expired ids. Returns the
+    /// round-trip duration for link timing stats (D4).
+    fn answered(&mut self, id: u64, now: Instant) -> Option<Duration> {
+        let pos = self.in_flight.iter().position(|batch| batch.id == id)?;
+        let batch = self.in_flight.remove(pos)?;
+        Some(now.duration_since(batch.sent_at))
     }
 }
 
@@ -221,16 +280,25 @@ impl Terminal {
         self.next_batch(now).map_or(Dragged::Waiting, Dragged::Send)
     }
 
-    /// The computer answered after the last batch: the lines waiting since may go.
-    pub fn batch_answered(&mut self, now: Instant) -> Option<Vec<u8>> {
-        self.batch.answered();
-        self.next_batch(now)
+    /// The computer answered batch `id`: returns the batch's round-trip duration (if it was
+    /// still tracked) and the next batch to send if lines were waiting.
+    pub fn batch_answered(
+        &mut self,
+        id: u64,
+        now: Instant,
+    ) -> (Option<Duration>, Option<OutgoingBatch>) {
+        let elapsed = self.batch.answered(id, now);
+        (elapsed, self.next_batch(now))
     }
 
-    fn next_batch(&mut self, now: Instant) -> Option<Vec<u8>> {
-        let (lines, row, col) = self.batch.take(now)?;
+    fn next_batch(&mut self, now: Instant) -> Option<OutgoingBatch> {
+        let (id, lines, row, col, depth) = self.batch.take(now)?;
         let bytes = self.scroll(lines, row, col);
-        (!bytes.is_empty()).then_some(bytes)
+        if bytes.is_empty() {
+            self.batch.answered(id, now);
+            return None;
+        }
+        Some(OutgoingBatch { id, bytes, depth })
     }
 
     /// Whether a drag goes to the agent (wheel reports or arrows) rather than the history.
@@ -242,6 +310,7 @@ impl Terminal {
 
     /// Feeds agent output. Returns the replies the terminal owes the agent.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.batch.observe_output(bytes.len());
         self.processor.advance(&mut self.term, bytes);
         std::mem::take(
             &mut *self
@@ -527,20 +596,85 @@ mod tests {
     }
 
     #[test]
-    fn one_scroll_batch_is_on_its_way_at_a_time() {
+    fn up_to_three_scroll_batches_are_in_flight_while_output_stays_under_budget() {
         let mut terminal = full_screen();
         let start = Instant::now();
         let Dragged::Send(first) = terminal.drag(2, 5, 5, start) else {
-            panic!("the first drag goes at once");
+            panic!("first batch goes at once");
         };
-        assert_eq!(reports(&first), 2);
+        assert_eq!(reports(&first.bytes), 2);
+        assert_eq!(first.depth, 1);
+
+        // Small output (like Claude Code's ~274 B/batch) allows up to three in flight.
+        terminal.feed(&vec![b'a'; 300]);
+        let Dragged::Send(second) = terminal.drag(3, 5, 5, start + Duration::from_millis(10))
+        else {
+            panic!("second batch goes while under budget");
+        };
+        assert_eq!(reports(&second.bytes), 3);
+        assert_eq!(second.depth, 2);
+
+        terminal.feed(&vec![b'b'; 300]);
+        let Dragged::Send(third) = terminal.drag(4, 5, 5, start + Duration::from_millis(20)) else {
+            panic!("third batch goes while under budget");
+        };
+        assert_eq!(reports(&third.bytes), 4);
+        assert_eq!(third.depth, 3);
+
+        // Fourth waits while three are in flight, coalescing kept drags.
+        assert_eq!(
+            terminal.drag(2, 5, 5, start + Duration::from_millis(25)),
+            Dragged::Waiting
+        );
+        assert_eq!(
+            terminal.drag(3, 5, 5, start + Duration::from_millis(30)),
+            Dragged::Waiting
+        );
+
+        // Oldest batch answered -> queued drags go as one batch.
+        let (rtt, next) = terminal.batch_answered(first.id, start + Duration::from_millis(80));
+        assert_eq!(rtt, Some(Duration::from_millis(80)));
+        let fourth = next.expect("waiting lines leave when a slot opens");
+        assert_eq!(reports(&fourth.bytes), 5);
+        assert_eq!(fourth.depth, 3);
+
+        // Draining the rest leaves nothing waiting.
+        assert_eq!(
+            terminal
+                .batch_answered(second.id, start + Duration::from_millis(90))
+                .1,
+            None
+        );
+        assert_eq!(
+            terminal
+                .batch_answered(third.id, start + Duration::from_millis(100))
+                .1,
+            None
+        );
+        assert_eq!(
+            terminal
+                .batch_answered(fourth.id, start + Duration::from_millis(110))
+                .1,
+            None
+        );
+    }
+
+    #[test]
+    fn heavy_output_falls_back_to_one_batch_at_a_time() {
+        let mut terminal = full_screen();
+        let start = Instant::now();
+        let Dragged::Send(first) = terminal.drag(2, 5, 5, start) else {
+            panic!("first batch");
+        };
+        // 16 KB of output since the oldest unanswered batch holds back the next batch.
+        terminal.feed(&vec![b'x'; SCROLL_OUTPUT_BUDGET]);
         assert_eq!(terminal.drag(3, 5, 5, start), Dragged::Waiting);
         assert_eq!(terminal.drag(4, 5, 5, start), Dragged::Waiting);
-        let next = terminal
-            .batch_answered(start)
-            .expect("the waiting lines go");
-        assert_eq!(reports(&next), 7, "both drags in one batch");
-        assert_eq!(terminal.batch_answered(start), None, "nothing waits");
+
+        let (_, next) = terminal.batch_answered(first.id, start + Duration::from_millis(50));
+        let second = next.expect("waited lines go once oldest batch is answered");
+        assert_eq!(reports(&second.bytes), 7);
+        assert_eq!(second.depth, 1);
     }
 
     #[test]
@@ -550,42 +684,71 @@ mod tests {
         let Dragged::Send(first) = terminal.drag(1, 5, 5, start) else {
             panic!("sent");
         };
-        assert_eq!(reports(&first), 1);
+        assert_eq!(reports(&first.bytes), 1);
+        let Dragged::Send(second) = terminal.drag(1, 5, 5, start) else {
+            panic!("second");
+        };
+        let Dragged::Send(third) = terminal.drag(1, 5, 5, start) else {
+            panic!("third");
+        };
         for _ in 0..50 {
-            terminal.drag(1, 5, 5, start);
+            assert_eq!(terminal.drag(1, 5, 5, start), Dragged::Waiting);
         }
-        let second = terminal.batch_answered(start).unwrap();
-        assert_eq!(reports(&second), 10, "one batch is ten reports, kept");
+        let (_, fourth) = terminal.batch_answered(first.id, start);
+        let fourth = fourth.unwrap();
+        assert_eq!(reports(&fourth.bytes), 10, "one batch is ten reports, kept");
         assert_eq!(
-            terminal.batch_answered(start),
+            terminal.batch_answered(second.id, start).1,
             None,
             "the rest of a fast drag is dropped"
         );
+        assert_eq!(terminal.batch_answered(third.id, start).1, None);
+        assert_eq!(terminal.batch_answered(fourth.id, start).1, None);
     }
 
     #[test]
-    fn an_unanswered_batch_stops_holding_after_two_seconds() {
+    fn an_unanswered_batch_stops_holding_after_two_seconds_and_ignores_stale_answer() {
         let mut terminal = full_screen();
         let start = Instant::now();
-        assert!(matches!(terminal.drag(1, 5, 5, start), Dragged::Send(_)));
+        let Dragged::Send(first) = terminal.drag(1, 5, 5, start) else {
+            panic!("first");
+        };
+        terminal.feed(&vec![b'x'; SCROLL_OUTPUT_BUDGET]);
         assert_eq!(
             terminal.drag(1, 5, 5, start + Duration::from_secs(1)),
             Dragged::Waiting
         );
-        assert!(matches!(
-            terminal.drag(1, 5, 5, start + Duration::from_secs(3)),
-            Dragged::Send(_)
-        ));
+        let Dragged::Send(second) = terminal.drag(1, 5, 5, start + Duration::from_secs(3)) else {
+            panic!("stale batch cleared after 2 s");
+        };
+        assert_eq!(second.depth, 1);
+        // A late answer for the expired first batch does not clear the newer second batch.
+        terminal.feed(&vec![b'y'; SCROLL_OUTPUT_BUDGET]);
+        assert_eq!(
+            terminal.batch_answered(first.id, start + Duration::from_millis(3100)),
+            (None, None)
+        );
+        assert_eq!(
+            terminal.drag(1, 5, 5, start + Duration::from_millis(3200)),
+            Dragged::Waiting
+        );
     }
 
     #[test]
     fn opposite_drags_cancel_out_and_history_scrolls_at_once() {
         let mut terminal = full_screen();
         let start = Instant::now();
-        assert!(matches!(terminal.drag(3, 5, 5, start), Dragged::Send(_)));
+        let Dragged::Send(first) = terminal.drag(3, 5, 5, start) else {
+            panic!("first");
+        };
+        terminal.feed(&vec![b'x'; SCROLL_OUTPUT_BUDGET]);
         terminal.drag(2, 5, 5, start);
         terminal.drag(-2, 5, 5, start);
-        assert_eq!(terminal.batch_answered(start), None, "they cancelled");
+        assert_eq!(
+            terminal.batch_answered(first.id, start).1,
+            None,
+            "they cancelled"
+        );
         let mut inline = Terminal::new(40, 10);
         assert_eq!(inline.drag(3, 5, 5, start), Dragged::Local);
     }

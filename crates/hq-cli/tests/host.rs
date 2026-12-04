@@ -5787,3 +5787,49 @@ fn one_endpoint_links_two_hosts_at_once() {
     assert!(hq_client::usage(&mac_host).is_ok());
     assert!(to_mac.connected() && to_server.connected());
 }
+
+/// A subscribed client (phone scroll pacing or desktop) must never block on a slow Codex
+/// usage read when sending `Request::Usage {}`.
+#[test]
+fn subscribed_usage_request_does_not_block_on_slow_codex_read() {
+    let mut env = TestEnv::new("fastusage");
+    env.stub("codex", "sleep 4\nexit 1\n");
+    env.stub("claude", "exit 1");
+    env.stub("agy", "exit 1");
+    env.start_daemon();
+
+    let mut conn = env.connect();
+    assert!(matches!(
+        conn.request(&Request::Subscribe { usage: true }),
+        Response::Done
+    ));
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        conn.request(&Request::Usage {}),
+        Response::Usage { .. }
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "subscribed Usage blocked for {:?}",
+        started.elapsed()
+    );
+}
+
+/// Own relays skip measuring n0's relays, so no `remote relay url=` choice line appears in the
+/// host log (fix-phone-scroll-latency D2).
+#[test]
+fn own_relays_skip_n0_measurement() {
+    let mut env = TestEnv::new("ownrelay");
+    env.settings(
+        r#"[remote]
+relays = ["https://relay.example.com/"]
+"#,
+    );
+    env.start_daemon();
+    let (_shower, _code) = env.remote_on_and_pair();
+    let log = env.log();
+    assert!(
+        !log.contains("remote relay url="),
+        "own relays must not measure n0's: {log}"
+    );
+}

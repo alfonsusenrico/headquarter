@@ -24,7 +24,7 @@ mod terminal;
 use computers::{Computer, Computers};
 use link::{Command, Link};
 pub use mirror::{GroupRows, Home, PastConversation, Row, RowStatus, UsageMeter};
-use terminal::{Dragged, Terminal};
+use terminal::{Dragged, OutgoingBatch, Terminal};
 pub use terminal::{Key, Paint, Screen, Span};
 
 uniffi::setup_scaffolding!();
@@ -113,6 +113,60 @@ struct Open {
     rows: u16,
 }
 
+/// Quiet time after the last scroll batch before logging a drag's timing summary
+/// (fix-phone-scroll-latency D4).
+const SCROLL_LOG_IDLE: Duration = Duration::from_secs(1);
+
+/// Timings collected during one drag on a full-screen agent, logged once the drag settles
+/// without any session name, input or output (fix-phone-scroll-latency D4).
+#[derive(Debug, Default)]
+struct DragStats {
+    batches: usize,
+    answers_ms: Vec<u64>,
+    deepest: usize,
+    path: &'static str,
+}
+
+impl DragStats {
+    fn record_sent(&mut self, depth: usize, path: &'static str) {
+        self.batches += 1;
+        self.deepest = self.deepest.max(depth);
+        self.path = path;
+    }
+
+    fn record_answer(&mut self, rtt: Duration) {
+        self.answers_ms.push(rtt.as_millis() as u64);
+    }
+
+    fn format_line(&self) -> Option<String> {
+        if self.batches == 0 {
+            return None;
+        }
+        let mut sorted = self.answers_ms.clone();
+        sorted.sort_unstable();
+        let median = if sorted.is_empty() {
+            0
+        } else {
+            let mid = sorted.len() / 2;
+            if sorted.len() % 2 == 1 {
+                sorted[mid]
+            } else {
+                (sorted[mid - 1] + sorted[mid]) / 2
+            }
+        };
+        let max = sorted.last().copied().unwrap_or(0);
+        let path = if self.path.is_empty() {
+            "unknown"
+        } else {
+            self.path
+        };
+        Some(format!(
+            "scroll batches={} answer_ms median={median} max={max} deepest={} path={path}",
+            self.batches, self.deepest
+        ))
+    }
+}
+
 struct State {
     computers: Computers,
     /// Monotonic id of the active `Link`, fencing stale callbacks from stopping links.
@@ -123,6 +177,9 @@ struct State {
     current_at: Option<u64>,
     connection: Option<Connection>,
     open: Option<Open>,
+    /// Incremented on every open/reopen/close so stale scroll tasks never touch a newer
+    /// terminal.
+    open_gen: u64,
     terminal: Option<Terminal>,
     /// The open session's agent exited.
     ended: bool,
@@ -133,9 +190,14 @@ struct State {
     watching: bool,
     /// An image on its way to the computer (add-image-upload D6).
     sending: Option<Sending>,
-    /// Connection events for the app's log, oldest first, until the app takes them
-    /// (fix-phone-scroll-link D1).
+    /// Connection events and link timings for the app's log, oldest first, until the app takes
+    /// them (fix-phone-scroll-link D1, fix-phone-scroll-latency D4).
     link_log: std::collections::VecDeque<String>,
+    /// Scroll timing summary for the active drag (D4).
+    drag_stats: DragStats,
+    /// Generation of the active drag flush timer so only one 1 s sleep runs at a time.
+    drag_timer_gen: u64,
+    drag_timer: Option<tokio::task::AbortHandle>,
 }
 
 /// The connection events kept while the app is away; older ones are dropped.
@@ -267,6 +329,22 @@ impl Shared {
         self.changed();
     }
 
+    /// Flushes any accumulated scroll timing summary into `link_log` (D4).
+    pub(crate) fn flush_drag_stats(&self) {
+        let mut state = self.lock();
+        if let Some(handle) = state.drag_timer.take() {
+            handle.abort();
+        }
+        let line = state.drag_stats.format_line();
+        state.drag_stats = DragStats::default();
+        if let Some(line) = line {
+            if state.link_log.len() == LINK_LOG_KEPT {
+                state.link_log.pop_front();
+            }
+            state.link_log.push_back(line);
+        }
+    }
+
     /// `connection` ended. A link stopping while a newer one connects leaves the newer alone.
     pub(crate) fn disconnected(&self, link_id: u64, connection: &Connection) {
         let mut state = self.lock();
@@ -279,6 +357,17 @@ impl Shared {
             .is_some_and(|known| known.stable_id() == connection.stable_id());
         if !current {
             return;
+        }
+        if let Some(handle) = state.drag_timer.take() {
+            handle.abort();
+        }
+        let drag_line = state.drag_stats.format_line();
+        state.drag_stats = DragStats::default();
+        if let Some(line) = drag_line {
+            if state.link_log.len() == LINK_LOG_KEPT {
+                state.link_log.pop_front();
+            }
+            state.link_log.push_back(line);
         }
         state.connection = None;
         if state.link == LinkStatus::Connected {
@@ -296,6 +385,7 @@ impl Shared {
             return None;
         }
         let open = state.open.clone()?;
+        state.open_gen = state.open_gen.wrapping_add(1);
         state.terminal = Some(Terminal::new(open.cols, open.rows));
         state.ended = false;
         state.holder = None;
@@ -469,6 +559,7 @@ impl Phone {
         };
         {
             let mut state = self.shared.lock();
+            state.open_gen = state.open_gen.wrapping_add(1);
             state.terminal = Some(Terminal::new(open.cols, open.rows));
             state.open = Some(open.clone());
             state.ended = false;
@@ -532,12 +623,16 @@ impl Phone {
                     current_at: None,
                     connection: None,
                     open: None,
+                    open_gen: 0,
                     terminal: None,
                     ended: false,
                     holder: None,
                     watching: false,
                     sending: None,
                     link_log: std::collections::VecDeque::new(),
+                    drag_stats: DragStats::default(),
+                    drag_timer_gen: 0,
+                    drag_timer: None,
                 }),
             }),
             key: SecretKey::from_bytes(&bytes),
@@ -826,8 +921,10 @@ impl Phone {
     }
 
     pub fn close_terminal(&self) {
+        self.shared.flush_drag_stats();
         let was_open = {
             let mut state = self.shared.lock();
+            state.open_gen = state.open_gen.wrapping_add(1);
             state.terminal = None;
             state.ended = false;
             state.holder = None;
@@ -895,17 +992,36 @@ impl Phone {
     /// A full-screen agent scrolls itself, so it is sent wheel reports or arrows; other
     /// output scrolls the phone's history (fix-phone-scroll D1).
     pub fn scroll(&self, lines: i32, row: u16, col: u16) {
-        let dragged = match self.shared.lock().terminal.as_mut() {
-            Some(terminal) => terminal.drag(lines, row, col, Instant::now()),
-            None => return,
+        let Ok(tx) = self.link_tx() else {
+            let mut state = self.shared.lock();
+            if let Some(terminal) = state.terminal.as_mut()
+                && terminal.drag(lines, row, col, Instant::now()) == Dragged::Local
+            {
+                drop(state);
+                self.shared.changed();
+            }
+            return;
+        };
+        let (dragged, open_gen) = {
+            let mut state = self.shared.lock();
+            let open_gen = state.open_gen;
+            let dragged = match state.terminal.as_mut() {
+                Some(terminal) => terminal.drag(lines, row, col, Instant::now()),
+                None => return,
+            };
+            (dragged, open_gen)
         };
         match dragged {
             Dragged::Local => self.shared.changed(),
             Dragged::Waiting => {}
             Dragged::Send(batch) => {
-                if let Ok(tx) = self.link_tx() {
-                    send_scroll_batch(self.runtime.handle(), Arc::clone(&self.shared), tx, batch);
-                }
+                send_scroll_batch(
+                    self.runtime.handle(),
+                    Arc::clone(&self.shared),
+                    tx,
+                    open_gen,
+                    batch,
+                );
             }
         }
     }
@@ -1126,16 +1242,16 @@ async fn pair_exchange(
 }
 
 /// Sends a scroll batch, then a request the computer answers in order behind the output it
-/// has queued: `Usage`, the cheapest one every computer answers without side effects of its
-/// own. Its answer means the output from before this batch has arrived, and the lines dragged
-/// meanwhile go as the next batch (fix-phone-scroll-link D5).
+/// has queued (`Usage`). Its answer records link timing stats (D4) and releases the next
+/// waiting batch when `open_gen` still matches (fix-phone-scroll-latency D1).
 fn send_scroll_batch(
     runtime: &tokio::runtime::Handle,
     shared: Arc<Shared>,
     tx: tokio::sync::mpsc::UnboundedSender<Command>,
-    batch: Vec<u8>,
+    open_gen: u64,
+    batch: OutgoingBatch,
 ) {
-    if tx.send(Command::Input(batch)).is_err() {
+    if tx.send(Command::Input(batch.bytes)).is_err() {
         return;
     }
     let (answer, answered) = oneshot::channel();
@@ -1148,17 +1264,58 @@ fn send_scroll_batch(
     {
         return;
     }
+    {
+        let mut state = shared.lock();
+        if state.open_gen == open_gen {
+            let path = state.connection.as_ref().map_or("unknown", link::path_kind);
+            state.drag_stats.record_sent(batch.depth, path);
+            state.drag_timer_gen = state.drag_timer_gen.wrapping_add(1);
+            let timer_gen = state.drag_timer_gen;
+            if let Some(prev) = state.drag_timer.take() {
+                prev.abort();
+            }
+            let shared_timer = Arc::clone(&shared);
+            let handle = runtime.spawn(async move {
+                tokio::time::sleep(SCROLL_LOG_IDLE).await;
+                let mut state = shared_timer.lock();
+                if state.drag_timer_gen != timer_gen {
+                    return;
+                }
+                state.drag_timer = None;
+                let line = state.drag_stats.format_line();
+                state.drag_stats = DragStats::default();
+                if let Some(line) = line {
+                    if state.link_log.len() == LINK_LOG_KEPT {
+                        state.link_log.pop_front();
+                    }
+                    state.link_log.push_back(line);
+                }
+            });
+            state.drag_timer = Some(handle.abort_handle());
+        }
+    }
+    let batch_id = batch.id;
     let next_runtime = runtime.clone();
     runtime.spawn(async move {
         // A lost link drops the answer at once; the batch's own timeout covers the rest.
-        let _ = answered.await;
-        let next = shared
-            .lock()
-            .terminal
-            .as_mut()
-            .and_then(|terminal| terminal.batch_answered(Instant::now()));
+        let got_answer = answered.await.is_ok();
+        let next = {
+            let mut state = shared.lock();
+            if state.open_gen != open_gen {
+                None
+            } else {
+                let (elapsed, next) = match state.terminal.as_mut() {
+                    Some(terminal) => terminal.batch_answered(batch_id, Instant::now()),
+                    None => (None, None),
+                };
+                if got_answer && let Some(rtt) = elapsed {
+                    state.drag_stats.record_answer(rtt);
+                }
+                next
+            }
+        };
         if let Some(next) = next {
-            send_scroll_batch(&next_runtime, shared, tx, next);
+            send_scroll_batch(&next_runtime, shared, tx, open_gen, next);
         }
     });
 }
@@ -1300,5 +1457,21 @@ mod tests {
         phone.close_terminal();
         assert_eq!(phone.in_use_elsewhere(), None, "closing forgets it");
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn drag_stats_logs_timings_only_without_content() {
+        let mut stats = DragStats::default();
+        assert_eq!(stats.format_line(), None);
+        stats.record_sent(1, "relayed");
+        stats.record_sent(2, "relayed");
+        stats.record_sent(3, "relayed");
+        stats.record_answer(Duration::from_millis(120));
+        stats.record_answer(Duration::from_millis(80));
+        stats.record_answer(Duration::from_millis(95));
+        assert_eq!(
+            stats.format_line().as_deref(),
+            Some("scroll batches=3 answer_ms median=95 max=120 deepest=3 path=relayed")
+        );
     }
 }
