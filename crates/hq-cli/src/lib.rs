@@ -4,6 +4,7 @@
 
 mod agents;
 mod attach;
+mod backup;
 mod remote;
 mod render;
 
@@ -111,6 +112,13 @@ enum Command {
         #[command(subcommand)]
         action: remote::RemoteCommand,
     },
+    /// Export or import Headquarter's workspace index, settings, and custom themes.
+    Backup {
+        #[command(subcommand)]
+        action: backup::BackupCommand,
+    },
+    /// Check host status, database integrity, PATH, and installed agent contracts.
+    Doctor,
     /// End every session and stop the host.
     Stop {
         /// Do not ask for confirmation.
@@ -258,6 +266,8 @@ fn run(command: Command) -> Result<ExitCode> {
         }
         Command::Stop { yes } => stop(&paths, yes),
         Command::Remote { action } => remote::run(&paths, action),
+        Command::Backup { action } => backup::run_backup(&paths, action),
+        Command::Doctor => backup::run_doctor(&paths),
         Command::Agents { json, check: true } => check_agents(&paths, json),
         Command::Daemon
         | Command::Agents { check: false, .. }
