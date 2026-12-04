@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Read-only provider update watch and zero-token contract checker.
+
+Compares upstream npm / GitHub releases and locally installed CLI versions + `--help`
+flags against `docs/provider-contracts.json`, and writes a dated triage report to
+`research/evidence/provider-watch/YYYY-MM-DD.md` without storing prompts or secrets.
+
+Usage:
+  scripts/provider-watch [--offline] [--check-local] [--write-report] [--self-test]
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from typing import Any
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+CONTRACTS_PATH = REPO / "docs" / "provider-contracts.json"
+USER_AGENT = "headquarter-provider-watch/1.0"
+
+
+def load_contracts(path: pathlib.Path = CONTRACTS_PATH) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def parse_version(raw: str) -> str | None:
+    for token in raw.split():
+        cleaned = token.lstrip("v").rstrip(",;)")
+        if cleaned and cleaned[0].isdigit() and "." in cleaned:
+            return cleaned
+    return None
+
+
+def version_key(ver: str) -> tuple[int, ...]:
+    nums = [int(part) for part in re.findall(r"\d+", ver.split("-", 1)[0])]
+    return tuple(nums) if nums else (0,)
+
+
+def is_newer(candidate: str | None, baseline: str | None) -> bool:
+    if not candidate or not baseline:
+        return False
+    return version_key(candidate) > version_key(baseline)
+
+
+def match_keywords(text: str, keywords: list[str]) -> list[str]:
+    lower = text.lower()
+    hits = [kw for kw in keywords if kw.lower() in lower]
+    return sorted(set(hits))
+
+
+def run_capture(args: list[str], timeout: float = 8.0) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or "")
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return 127, str(err)
+
+
+def check_local_provider(provider_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+    binary = spec["binary"]
+    resolved = shutil.which(binary)
+    if not resolved:
+        return {
+            "id": provider_id,
+            "installed": False,
+            "path": None,
+            "version": None,
+            "missing_flags": [],
+            "status": "not-installed",
+        }
+    _, ver_out = run_capture([resolved, "--version"])
+    version = parse_version(ver_out)
+    _, help_out = run_capture([resolved, "--help"])
+    missing = [flag for flag in spec.get("required_help_flags", []) if flag not in help_out]
+    return {
+        "id": provider_id,
+        "installed": True,
+        "path": resolved,
+        "version": version,
+        "missing_flags": missing,
+        "status": "ok" if not missing else "contract-drift",
+    }
+
+
+def fetch_json(url: str, timeout: float = 10.0) -> Any | None:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return None
+
+
+def fetch_upstream(spec: dict[str, Any], keywords: list[str]) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "latest_npm": None,
+        "latest_github": None,
+        "flagged_releases": [],
+    }
+    pkg = spec.get("npm_package")
+    if pkg:
+        data = fetch_json(f"https://registry.npmjs.org/{pkg}/latest")
+        if isinstance(data, dict) and isinstance(data.get("version"), str):
+            result["latest_npm"] = data["version"]
+
+    repo = spec.get("github_repo")
+    if repo:
+        releases = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=5")
+        if isinstance(releases, list):
+            for rel in releases:
+                if not isinstance(rel, dict):
+                    continue
+                tag = str(rel.get("tag_name") or "").lstrip("v")
+                if not result["latest_github"] and tag:
+                    result["latest_github"] = tag
+                body = f"{rel.get('name', '')}\n{rel.get('body', '')}"
+                hits = match_keywords(body, keywords)
+                if hits:
+                    result["flagged_releases"].append(
+                        {
+                            "tag": tag or str(rel.get("name", "unknown")),
+                            "keywords": hits,
+                        }
+                    )
+    return result
+
+
+def render_report(
+    day: str,
+    contracts: dict[str, Any],
+    local_rows: list[dict[str, Any]],
+    upstream_map: dict[str, dict[str, Any]],
+) -> str:
+    lines = [
+        f"# Provider watch report ({day})",
+        "",
+        f"Baseline: `docs/provider-contracts.json` (updated {contracts.get('updated', 'unknown')}).",
+        "",
+        "| Provider | Baseline | Local | Upstream | Flags check | Notes |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    providers = contracts["providers"]
+    for row in local_rows:
+        pid = row["id"]
+        spec = providers[pid]
+        up = upstream_map.get(pid, {})
+        upstream_ver = up.get("latest_npm") or up.get("latest_github") or "-"
+        local_ver = row["version"] or ("missing" if not row["installed"] else "unknown")
+        notes = []
+        if row["missing_flags"]:
+            notes.append("missing flags: " + ", ".join(row["missing_flags"]))
+        if is_newer(upstream_ver if upstream_ver != "-" else None, spec.get("observed_version")):
+            notes.append("upstream ahead of baseline")
+        if is_newer(row["version"], spec.get("observed_version")):
+            notes.append("local ahead of baseline")
+        flagged = up.get("flagged_releases") or []
+        if flagged:
+            tags = ", ".join(f"{r['tag']} ({'/'.join(r['keywords'][:3])})" for r in flagged[:3])
+            notes.append(f"changelog hits: {tags}")
+        lines.append(
+            f"| {spec['name']} | `{spec.get('observed_version', '-')}` | `{local_ver}` "
+            f"| `{upstream_ver}` | `{row['status']}` | {'; '.join(notes) or 'aligned'} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_self_test() -> int:
+    contracts = load_contracts()
+    assert contracts["schema_version"] == 1
+    for pid in ("claude", "codex", "agy"):
+        assert pid in contracts["providers"], f"missing provider {pid}"
+        assert contracts["providers"][pid]["binary"] == pid
+    assert parse_version("2.1.317 (Claude Code)") == "2.1.317"
+    assert parse_version("codex-cli 0.166.0") == "0.166.0"
+    assert parse_version("agy v1.5.0-beta.1") == "1.5.0-beta.1"
+    assert is_newer("0.170.0", "0.166.0")
+    assert not is_newer("0.166.0", "0.166.0")
+    assert match_keywords("Added OSC 7501 status and hook retry", contracts["watch_keywords"]) == [
+        "7501",
+        "hook",
+        "osc 7501",
+        "status",
+    ]
+    print("provider-watch self-test: ok (3 providers, schema v1)")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Watch upstream provider updates and verify local CLI contracts.")
+    parser.add_argument("--offline", action="store_true", help="Skip network lookups.")
+    parser.add_argument("--check-local", action="store_true", help="Fail if any installed provider fails --help flag contracts.")
+    parser.add_argument("--write-report", action="store_true", help="Write report to research/evidence/provider-watch/YYYY-MM-DD.md.")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in unit tests and exit.")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    contracts = load_contracts()
+    keywords = contracts.get("watch_keywords", [])
+    local_rows: list[dict[str, Any]] = []
+    upstream_map: dict[str, dict[str, Any]] = {}
+
+    for pid, spec in contracts["providers"].items():
+        local_rows.append(check_local_provider(pid, spec))
+        if not args.offline:
+            upstream_map[pid] = fetch_upstream(spec, keywords)
+
+    day = dt.date.today().isoformat()
+    report = render_report(day, contracts, local_rows, upstream_map)
+    print(report)
+
+    if args.write_report:
+        out_path = REPO / "research" / "evidence" / "provider-watch" / f"{day}.md"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report, encoding="utf-8")
+        print(f"Report written: {out_path}")
+
+    if args.check_local and any(row["status"] == "contract-drift" for row in local_rows):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

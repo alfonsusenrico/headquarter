@@ -4,14 +4,17 @@
 # folders, and writes research/evidence/agent-checks/<date>.md. The owner's host, sessions
 # and sidebar are not touched.
 #
-#   scripts/agent-check [--folder DIR] [--turn] [--only AGENT]
+#   scripts/agent-check [--folder DIR] [--contracts] [--turn] [--capture] [--only AGENT]
 #
 # --folder DIR  the folder Claude Code and Codex start in; both must already trust it
 #               (default: the current folder). agy uses the host's own empty folder.
+# --contracts   also run zero-token CLI flag contract checks via scripts/provider-watch.
 # --turn        also run one real turn per agent ("Reply with just OK.") in DIR and check
 #               that its session goes working, then idle. This spends a little of each
 #               agent's usage and leaves the conversation in its history: owner's go only.
 #               Every agent must trust DIR; Headquarter never answers a trust question.
+# --capture     with --turn, record sanitized OSC/status transition counts into the report
+#               (never prompt text or agent output).
 # --only AGENT  the turn for this agent only (claude, codex or agy).
 #
 # Without --turn no prompt is sent. The report keeps versions and results, never what an
@@ -20,7 +23,9 @@ set -eu
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 folder=$(pwd)
+contracts=""
 turn=""
+capture=""
 turn_agents="claude codex agy"
 while [ $# -gt 0 ]; do
   case $1 in
@@ -28,8 +33,16 @@ while [ $# -gt 0 ]; do
       folder=$(cd "$2" && pwd)
       shift 2
       ;;
+    --contracts)
+      contracts=1
+      shift
+      ;;
     --turn)
       turn=1
+      shift
+      ;;
+    --capture)
+      capture=1
       shift
       ;;
     --only)
@@ -37,7 +50,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     *)
-      echo "agent-check: unknown option $1 (use --folder DIR, --turn, --only AGENT)" >&2
+      echo "agent-check: unknown option $1 (use --folder DIR, --contracts, --turn, --capture, --only AGENT)" >&2
       exit 2
       ;;
   esac
@@ -91,6 +104,18 @@ failed=$?
 set -e
 printf '%s\n' "$checks"
 
+contract_out=""
+if [ -n "$contracts" ]; then
+  set +e
+  contract_out=$(python3 "$repo/scripts/provider-watch" --offline --check-local)
+  contract_failed=$?
+  set -e
+  printf '%s\n' "$contract_out"
+  if [ "$contract_failed" -ne 0 ]; then
+    failed=$contract_failed
+  fi
+fi
+
 turns=""
 if [ -n "$turn" ]; then
   for agent in $turn_agents; do
@@ -100,9 +125,16 @@ if [ -n "$turn" ]; then
     esac
     worked=no
     result="did not finish within 120 s"
+    transitions=""
+    prev_state=""
     started=$(date +%s)
     while [ $(($(date +%s) - started)) -lt 120 ]; do
-      case $(status_of "$name") in
+      cur=$(status_of "$name")
+      if [ -n "$capture" ] && [ -n "$cur" ] && [ "$cur" != "$prev_state" ]; then
+        transitions="${transitions}${transitions:+ -> }${cur}"
+        prev_state=$cur
+      fi
+      case $cur in
         working) worked=yes ;;
         done | done-unread)
           if [ "$worked" = yes ]; then
@@ -118,7 +150,11 @@ if [ -n "$turn" ]; then
       sleep 1
     done
     "$hq" kill "$name" >/dev/null 2>&1 || true
-    line="$agent: working seen: $worked; $result"
+    if [ -n "$capture" ] && [ -n "$transitions" ]; then
+      line="$agent: working seen: $worked; $result; trace: $transitions"
+    else
+      line="$agent: working seen: $worked; $result"
+    fi
     printf '%s\n' "$line"
     turns="$turns- $line
 "
@@ -132,6 +168,9 @@ mkdir -p "$(dirname "$report")"
   printf '# Agent check, %s\n\n' "$(date '+%Y-%m-%d %H:%M %Z')"
   printf 'Headquarter %s, `scripts/agent-check`, folder for Claude Code and Codex: `%s`.\n\n' \
     "$("$hq" --version | sed 's/^hq //')" "$(basename "$folder")"
+  if [ -n "$contract_out" ]; then
+    printf '%s\n\n' "$contract_out"
+  fi
   printf '```\n%s\n```\n' "$checks"
   if [ -n "$turn" ]; then
     printf '\nOne real turn each ("Reply with just OK."):\n\n%s' "$turns"
