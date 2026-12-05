@@ -19,8 +19,13 @@ pub use hq_signals::resources::Footprint;
 use hq_signals::status::Status;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 pub const MAX_PAYLOAD: usize = 1 << 20;
+/// Maximum sessions returned inline in a single `Response::Sessions` frame before
+/// switching to streamed `Response::SessionsChunk` frames (`protocol-18`).
+pub const SESSIONS_INLINE_MAX: usize = 200;
+/// Target byte budget per `Response::SessionsChunk` frame (half of `MAX_PAYLOAD`).
+pub const SESSIONS_CHUNK_TARGET_BYTES: usize = MAX_PAYLOAD / 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
@@ -181,6 +186,9 @@ pub enum Request {
         session: String,
         #[serde(default)]
         term: Option<String>,
+        /// Optional relocated folder path when resuming a moved session (Codex / agy).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     /// Stop a Claude conversation running in Claude Code's background, then resume it in
     /// Headquarter (fix-claude-conversations D3).
@@ -420,6 +428,14 @@ pub enum Response {
         /// The owner's groups, in the owner's order.
         #[serde(default)]
         groups: Vec<GroupInfo>,
+    },
+    /// Streamed slice of a large session catalog so `Request::List` never exceeds
+    /// `MAX_PAYLOAD` (protocol 18). Clients collect chunks until `done` is true.
+    SessionsChunk {
+        sessions: Vec<SessionInfo>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        groups: Vec<GroupInfo>,
+        done: bool,
     },
     Created {
         session: SessionInfo,
@@ -711,56 +727,132 @@ pub struct SessionInfo {
     pub agent: Agent,
     pub cwd: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session_id: Option<String>,
     pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_reason: Option<NeedsReason>,
     /// Unix milliseconds.
     pub created_at: u64,
     pub last_activity_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
     /// Whether the agent is running in the host now.
     pub live: bool,
     pub origin: Origin,
     /// The agent's own title, read from its files for display; never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Set while the conversation's agent runs in another terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<External>,
     /// Whether the session is in the owner's sidebar.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub in_sidebar: bool,
     /// The owner's group holding the session; `None` when it is in no group.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<i64>,
     /// Whether the owner gave `name`; it is then shown instead of the agent's title.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub owner_named: bool,
     /// Whether the host is starting it with itself (add-inactive-sessions): waiting its
     /// turn, or started and not yet ready.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub starting: bool,
     /// Why the host could not start it with itself, until it starts or leaves the
     /// sidebar.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_error: Option<StartError>,
     /// Whether Add sessions offers it: false for a past conversation its agent no longer
     /// keeps, a run a program started, or one never used (offer-continuable-sessions).
     /// Hosts that predate it send nothing, which counts as offered.
-    #[serde(default = "offered_by_default")]
+    #[serde(default = "offered_by_default", skip_serializing_if = "is_true")]
     pub offered: bool,
     /// The paired phone in use for the session, by name, while a phone has it
     /// (refine-in-use-elsewhere D2).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
     /// Work the agent still runs in the background (add-background-work-status D5).
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "hq_signals::work::BackgroundWork::is_empty"
+    )]
     pub background: hq_signals::work::BackgroundWork,
     /// agy left a plan to review (add-background-work-status D7).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub review: bool,
+    /// Whether the session's folder currently exists on the host computer (protocol 18).
+    #[serde(default = "folder_exists_by_default", skip_serializing_if = "is_true")]
+    pub folder_exists: bool,
 }
 
 fn offered_by_default() -> bool {
     true
+}
+
+fn folder_exists_by_default() -> bool {
+    true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// Packs a session list and groups into either a single `Response::Sessions` (for small
+/// catalogs well under `MAX_PAYLOAD`) or sequential `Response::SessionsChunk` frames each
+/// bounded below `SESSIONS_CHUNK_TARGET_BYTES` ending with `done: true`.
+pub fn pack_session_chunks(sessions: Vec<SessionInfo>, groups: Vec<GroupInfo>) -> Vec<Response> {
+    if sessions.len() <= SESSIONS_INLINE_MAX {
+        let single = Response::Sessions { sessions, groups };
+        if serde_json::to_vec(&single).is_ok_and(|bytes| bytes.len() <= SESSIONS_CHUNK_TARGET_BYTES)
+        {
+            return vec![single];
+        }
+        let Response::Sessions { sessions, groups } = single else {
+            unreachable!()
+        };
+        return split_session_chunks(sessions, groups);
+    }
+    split_session_chunks(sessions, groups)
+}
+
+fn split_session_chunks(sessions: Vec<SessionInfo>, groups: Vec<GroupInfo>) -> Vec<Response> {
+    let mut chunks = Vec::new();
+    let mut pending_groups = Some(groups);
+    let mut current = Vec::new();
+    let mut current_bytes: usize = 128;
+
+    if let Some(ref g) = pending_groups {
+        current_bytes += serde_json::to_vec(g).map_or(0, |b| b.len());
+    }
+
+    for session in sessions {
+        let item_bytes = serde_json::to_vec(&session).map_or(512, |b| b.len()) + 2;
+        if !current.is_empty()
+            && (current.len() >= SESSIONS_INLINE_MAX
+                || current_bytes + item_bytes > SESSIONS_CHUNK_TARGET_BYTES)
+        {
+            chunks.push(Response::SessionsChunk {
+                sessions: std::mem::take(&mut current),
+                groups: pending_groups.take().unwrap_or_default(),
+                done: false,
+            });
+            current_bytes = 128;
+        }
+        current_bytes += item_bytes;
+        current.push(session);
+    }
+
+    chunks.push(Response::SessionsChunk {
+        sessions: current,
+        groups: pending_groups.take().unwrap_or_default(),
+        done: true,
+    });
+    chunks
 }
 
 /// A session the host could not start with itself.
@@ -1477,5 +1569,99 @@ mod tests {
         let labels = group_labels(&folders);
         assert_eq!(labels["/a/x/app"], "a/x/app");
         assert_eq!(labels["/b/x/app"], "b/x/app");
+    }
+
+    #[test]
+    fn protocol_18_compacts_session_info_and_chunks_5000_sessions_under_max_payload() {
+        let make = |i: usize| SessionInfo {
+            id: format!("sess-{i:05}"),
+            agent: Agent::Codex,
+            cwd: format!("/Users/owner/work/project-{i}"),
+            name: format!("codex-{i}"),
+            agent_session_id: None,
+            status: Status::Inactive,
+            needs_reason: None,
+            created_at: 1_700_000_000_000,
+            last_activity_at: 1_700_000_100_000,
+            ended_at: None,
+            live: false,
+            origin: Origin::History,
+            title: None,
+            external: None,
+            in_sidebar: false,
+            group: None,
+            owner_named: false,
+            starting: false,
+            start_error: None,
+            offered: true,
+            phone: None,
+            background: hq_signals::work::BackgroundWork::default(),
+            review: false,
+            folder_exists: !i.is_multiple_of(10),
+        };
+        let sample = make(1);
+        let json = serde_json::to_string(&sample).unwrap();
+        assert!(!json.contains("needs_reason"), "omits null fields: {json}");
+        assert!(
+            !json.contains("folder_exists"),
+            "omits default true: {json}"
+        );
+        assert!(
+            !json.contains("background"),
+            "omits empty background: {json}"
+        );
+        assert_eq!(serde_json::from_str::<SessionInfo>(&json).unwrap(), sample);
+
+        let moved = make(0);
+        let moved_json = serde_json::to_string(&moved).unwrap();
+        assert!(
+            moved_json.contains("\"folder_exists\":false"),
+            "{moved_json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionInfo>(&moved_json).unwrap(),
+            moved
+        );
+
+        let all: Vec<SessionInfo> = (0..5_000).map(make).collect();
+        let groups = vec![GroupInfo {
+            id: 1,
+            name: "Core".into(),
+            collapsed: false,
+            color: None,
+        }];
+        let frames = pack_session_chunks(all.clone(), groups.clone());
+        assert!(
+            frames.len() >= 25,
+            "expected chunked stream, got {}",
+            frames.len()
+        );
+        let mut collected = Vec::new();
+        let mut collected_groups = Vec::new();
+        for (idx, frame) in frames.iter().enumerate() {
+            let encoded = serde_json::to_vec(frame).unwrap();
+            assert!(
+                encoded.len() < MAX_PAYLOAD,
+                "chunk {idx} exceeded MAX_PAYLOAD: {}",
+                encoded.len()
+            );
+            let Response::SessionsChunk {
+                sessions,
+                groups,
+                done,
+            } = Response::parse(&encoded).unwrap()
+            else {
+                panic!("expected SessionsChunk");
+            };
+            assert_eq!(done, idx + 1 == frames.len());
+            collected.extend(sessions);
+            if !groups.is_empty() {
+                collected_groups.extend(groups);
+            }
+        }
+        assert_eq!(collected.len(), 5_000);
+        assert!(!collected[0].folder_exists);
+        assert!(collected[1].folder_exists);
+        assert_eq!(collected_groups, groups);
     }
 }

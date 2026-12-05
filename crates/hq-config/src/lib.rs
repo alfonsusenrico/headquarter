@@ -66,6 +66,8 @@ impl Default for Notifications {
 pub struct AgentSettings {
     pub enabled: bool,
     pub path: Option<PathBuf>,
+    /// Extra CLI arguments appended when Headquarter spawns or resumes this agent.
+    pub extra_args: Vec<String>,
 }
 
 impl Default for Settings {
@@ -90,6 +92,12 @@ impl Settings {
 
     pub fn agent_path(&self, id: &str) -> Option<&Path> {
         self.agents.get(id).and_then(|agent| agent.path.as_deref())
+    }
+
+    pub fn agent_extra_args(&self, id: &str) -> &[String] {
+        self.agents
+            .get(id)
+            .map_or(&[], |agent| agent.extra_args.as_slice())
     }
 }
 
@@ -159,6 +167,7 @@ struct RawSettings {
 struct RawAgent {
     enabled: Option<bool>,
     path: Option<toml::Spanned<String>>,
+    extra_args: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -318,6 +327,7 @@ pub fn parse(
             AgentSettings {
                 enabled: agent.enabled.unwrap_or(true),
                 path,
+                extra_args: agent.extra_args.unwrap_or_default(),
             },
         );
     }
@@ -581,5 +591,18 @@ mod tests {
         .unwrap();
         assert_eq!(background(&mut watcher), Some(0x1E1E2E));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_extra_args_parse_cleanly() {
+        let settings =
+            parse_text("[agents.codex]\nextra_args = [\"--search\", \"--model\", \"o3\"]\n")
+                .unwrap();
+        assert!(settings.warnings.is_empty());
+        assert_eq!(
+            settings.agent_extra_args("codex"),
+            ["--search", "--model", "o3"]
+        );
+        assert!(settings.agent_extra_args("claude").is_empty());
     }
 }

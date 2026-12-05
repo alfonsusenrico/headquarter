@@ -104,6 +104,7 @@ mod tests {
             phone: None,
             background: Default::default(),
             review: false,
+            folder_exists: true,
         }
     }
 

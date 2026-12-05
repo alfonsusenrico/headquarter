@@ -213,6 +213,7 @@ mod tests {
             phone: None,
             background: hq_signals::work::BackgroundWork::default(),
             review: false,
+            folder_exists: true,
         }
     }
 

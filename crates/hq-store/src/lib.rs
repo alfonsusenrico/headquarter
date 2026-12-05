@@ -305,6 +305,16 @@ impl Store {
         Ok(())
     }
 
+    /// Updates a session's stored working directory when relocating a moved folder
+    /// (protocol-18-chunked-list-and-moved-folders).
+    pub fn update_cwd(&self, id: &str, cwd: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET cwd = ?2 WHERE id = ?1",
+            params![id, cwd],
+        )?;
+        Ok(())
+    }
+
     /// Marks a session inactive because its agent ended.
     pub fn end(&self, id: &str, at: u64) -> Result<()> {
         // The last activity stays: an agent stopping (often with the host) is not work
@@ -1273,5 +1283,30 @@ mod tests {
         let store = Store { conn };
         assert_eq!(store.get("s").unwrap().unwrap().group_id, None);
         assert!(store.groups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_cwd_relocates_session_folder() {
+        let store = Store::open_in_memory().unwrap();
+        let row = SessionRow {
+            id: "moved-1".into(),
+            agent: Agent::Codex,
+            cwd: "/old/folder".into(),
+            name: "codex-1".into(),
+            agent_session_id: Some("conv-1".into()),
+            status: Status::Inactive,
+            needs_reason: None,
+            created_at: 1,
+            last_activity_at: 2,
+            ended_at: Some(2),
+            origin: Origin::Hosted,
+            sidebar_added_at: Some(1),
+            group_id: None,
+            owner_named: false,
+            interrupted_at: None,
+        };
+        store.insert(&row).unwrap();
+        store.update_cwd("moved-1", "/new/folder").unwrap();
+        assert_eq!(store.get("moved-1").unwrap().unwrap().cwd, "/new/folder");
     }
 }

@@ -604,7 +604,14 @@ impl Host {
                             // Right after the host starts, the list would miss the
                             // owner's past conversations; wait for the first import.
                             self.wait_for_first_import(history::FIRST_IMPORT_WAIT);
-                            send(self.list(device.as_deref()).unwrap_or_else(|error| *error));
+                            match self.list_frames(device.as_deref()) {
+                                Ok(frames) => {
+                                    for frame in frames {
+                                        send(frame);
+                                    }
+                                }
+                                Err(error) => send(*error),
+                            }
                         }
                         Request::New {
                             agent,
@@ -742,10 +749,10 @@ impl Host {
                                     .unwrap_or_else(|error| *error),
                             );
                         }
-                        Request::Resume { session, term } => {
+                        Request::Resume { session, term, cwd } => {
                             self.mark_interacted(&identity);
                             send(
-                                self.resume(&session, term)
+                                self.resume(&session, term, cwd.as_deref())
                                     .map(|session| Response::Created { session })
                                     .unwrap_or_else(|error| *error),
                             );
@@ -974,18 +981,16 @@ impl Host {
         });
     }
 
-    /// Every session, as the client on `device` sees them.
-    fn list(&self, device: Option<&str>) -> OpResult<Response> {
+    /// Every session, packed into either one `Response::Sessions` or sequential
+    /// `Response::SessionsChunk` frames below `MAX_PAYLOAD` (protocol 18).
+    fn list_frames(&self, device: Option<&str>) -> OpResult<Vec<Response>> {
         let rows = lock(&self.store).list().map_err(storage_error)?;
         let mut sessions: Vec<SessionInfo> = rows
             .into_iter()
             .map(|row| seen_from(self.describe(row), device))
             .collect();
         sessions.extend(lock(&self.outside).unlinked.iter().cloned());
-        Ok(Response::Sessions {
-            sessions,
-            groups: self.groups()?,
-        })
+        Ok(hq_protocol::pack_session_chunks(sessions, self.groups()?))
     }
 
     fn info(&self, id: &str) -> OpResult<SessionInfo> {
@@ -1021,6 +1026,7 @@ impl Host {
                 lock(&self.offered).contains(&(row.agent, conversation.clone()))
             }),
         };
+        let folder_exists = row.cwd.is_empty() || Path::new(&row.cwd).is_dir();
         SessionInfo {
             id: row.id,
             agent: row.agent,
@@ -1048,6 +1054,7 @@ impl Host {
             phone,
             background,
             review,
+            folder_exists,
         }
     }
 
@@ -1120,9 +1127,14 @@ impl Host {
         Ok(self.describe(row))
     }
 
-    fn resume(self: &Arc<Self>, reference: &str, term: Option<String>) -> OpResult<SessionInfo> {
+    fn resume(
+        self: &Arc<Self>,
+        reference: &str,
+        term: Option<String>,
+        relocated_cwd: Option<&str>,
+    ) -> OpResult<SessionInfo> {
         self.refuse_while_stopping()?;
-        let row = self.resolve(reference)?;
+        let mut row = self.resolve(reference)?;
         let _reserved = {
             let live = lock(&self.live);
             let mut resuming = lock(&self.resuming);
@@ -1135,6 +1147,21 @@ impl Host {
             resuming.insert(row.id.clone());
             Reservation::new(&self.resuming, row.id.clone(), None)
         };
+        if let Some(target_raw) = relocated_cwd {
+            let target = canonical_folder(target_raw)?;
+            if target != row.cwd {
+                if row.agent == Agent::Claude {
+                    return Err(fail(
+                        ErrorCode::BadRequest,
+                        "Claude Code ties conversations to their original folder. Move the folder back to resume it, or start a new session.",
+                    ));
+                }
+                lock(&self.store)
+                    .update_cwd(&row.id, &target)
+                    .map_err(storage_error)?;
+                row.cwd = target;
+            }
+        }
         let folder = canonical_folder(&row.cwd)?;
         let program = self.resolve_agent(row.agent)?;
         let row = self.follow_continuation(row);
@@ -1203,7 +1230,7 @@ impl Host {
         let row = self.follow_continuation(self.resolve(reference)?);
         let claude = self.resolve_agent(row.agent)?;
         let Some(conversation) = row.agent_session_id.clone() else {
-            return self.resume(reference, term);
+            return self.resume(reference, term, None);
         };
         *lock(&self.claude_running) = None;
         let running = external::claude_running(&claude)
@@ -1240,7 +1267,7 @@ impl Host {
             lock(&self.outside).linked.remove(&row.id);
         }
         *lock(&self.claude_running) = None;
-        self.resume(reference, term)
+        self.resume(reference, term, None)
     }
 
     /// Claude Code's running conversations, asked at most every few seconds: a host start
@@ -1765,6 +1792,12 @@ impl Host {
             },
             &owner,
         );
+        let configured_args = lock(&self.settings)
+            .current()
+            .ok()
+            .map(|settings| settings.agent_extra_args(plan.agent.id()).to_vec())
+            .unwrap_or_default();
+        spec.args.extend(configured_args);
         spec.args.extend(plan.extra_args);
 
         let pair = native_pty_system()

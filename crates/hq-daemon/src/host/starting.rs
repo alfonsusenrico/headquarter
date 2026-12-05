@@ -81,7 +81,7 @@ impl Host {
                 self.skip_start(id, "running in another terminal");
                 continue;
             }
-            match self.resume(id, None) {
+            match self.resume(id, None, None) {
                 Ok(_) => self.wait_until_ready(id),
                 Err(error) => {
                     let reason = match *error {
@@ -222,6 +222,7 @@ mod tests {
             phone: None,
             background: Default::default(),
             review: false,
+            folder_exists: true,
         }
     }
 

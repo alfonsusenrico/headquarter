@@ -504,6 +504,29 @@ async fn serve_connection(
             Some(Response::Sessions { sessions, groups }) => {
                 shared.listed(link_id, &computer.id, sessions, groups);
             }
+            Some(Response::SessionsChunk {
+                mut sessions,
+                mut groups,
+                mut done,
+            }) => {
+                while !done {
+                    match session.next_answer_now().await {
+                        Some(Response::SessionsChunk {
+                            sessions: more,
+                            groups: more_groups,
+                            done: chunk_done,
+                        }) => {
+                            sessions.extend(more);
+                            if groups.is_empty() && !more_groups.is_empty() {
+                                groups = more_groups;
+                            }
+                            done = chunk_done;
+                        }
+                        _ => return lost(false, "chunked list interrupted while setting up"),
+                    }
+                }
+                shared.listed(link_id, &computer.id, sessions, groups);
+            }
             Some(Response::Usage { agents }) => shared.usage(link_id, agents),
             Some(Response::Done) => {}
             _ => return lost(false, "no answer while setting up"),
@@ -596,30 +619,43 @@ impl Session<'_> {
     async fn ask_now(&mut self, request: Request) -> Option<Response> {
         tokio::time::timeout(ANSWER_WAIT, async {
             self.write(&Frame::request(&request)).await.ok()?;
-            loop {
-                match hq_remote::read_frame(self.recv.as_mut()?).await {
-                    Ok(Some(Frame::Control(bytes))) => {
-                        let response = Response::parse(&bytes).ok()?;
-                        if let Taken::Answer(answer) =
-                            self.shared
-                                .take_in(self.link_id, &self.computer_id, response)
-                        {
-                            return Some(*answer);
-                        }
-                    }
-                    Ok(Some(Frame::Output(bytes))) => {
-                        // Setup-time frames arrive before attach completes; feed local state
-                        // without echoing phantom DSR/DA replies back into the host.
-                        let _ = self.shared.output(self.link_id, &bytes);
-                    }
-                    Ok(Some(_)) => continue,
-                    _ => return None,
-                }
-            }
+            self.read_answer_inner().await
         })
         .await
         .ok()
         .flatten()
+    }
+
+    /// Reads the next setup answer frame (such as subsequent `SessionsChunk` frames)
+    /// within [`ANSWER_WAIT`].
+    async fn next_answer_now(&mut self) -> Option<Response> {
+        tokio::time::timeout(ANSWER_WAIT, self.read_answer_inner())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn read_answer_inner(&mut self) -> Option<Response> {
+        loop {
+            match hq_remote::read_frame(self.recv.as_mut()?).await {
+                Ok(Some(Frame::Control(bytes))) => {
+                    let response = Response::parse(&bytes).ok()?;
+                    if let Taken::Answer(answer) =
+                        self.shared
+                            .take_in(self.link_id, &self.computer_id, response)
+                    {
+                        return Some(*answer);
+                    }
+                }
+                Ok(Some(Frame::Output(bytes))) => {
+                    // Setup-time frames arrive before attach completes; feed local state
+                    // without echoing phantom DSR/DA replies back into the host.
+                    let _ = self.shared.output(self.link_id, &bytes);
+                }
+                Ok(Some(_)) => continue,
+                _ => return None,
+            }
+        }
     }
 
     async fn serve(&mut self, rx: &mut mpsc::UnboundedReceiver<Command>) -> Ending {

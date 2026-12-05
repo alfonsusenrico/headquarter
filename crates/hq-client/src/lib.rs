@@ -396,10 +396,7 @@ impl SessionFeed {
             Response::Done => {}
             other => bail!("unexpected answer to subscribe: {other:?}"),
         }
-        let (sessions, groups) = match feed.answer(&Request::List {})? {
-            Response::Sessions { sessions, groups } => (sessions, groups),
-            other => bail!("unexpected answer to list: {other:?}"),
-        };
+        let (sessions, groups) = feed.list_all()?;
         let usage_now = if usage {
             match feed.answer(&Request::Usage {})? {
                 Response::Usage { agents } => agents,
@@ -416,9 +413,45 @@ impl SessionFeed {
         Ok((feed, catalog))
     }
 
+    /// Sends `Request::List` and reassembles either a single `Sessions` response or
+    /// streamed `SessionsChunk` frames (protocol 18), preserving earlier change events.
+    fn list_all(&mut self) -> Result<(Vec<SessionInfo>, Vec<GroupInfo>)> {
+        match self.answer(&Request::List {})? {
+            Response::Sessions { sessions, groups } => Ok((sessions, groups)),
+            Response::SessionsChunk {
+                mut sessions,
+                mut groups,
+                mut done,
+            } => {
+                while !done {
+                    match self.next_answer()? {
+                        Response::SessionsChunk {
+                            sessions: more,
+                            groups: more_groups,
+                            done: chunk_done,
+                        } => {
+                            sessions.extend(more);
+                            if groups.is_empty() && !more_groups.is_empty() {
+                                groups = more_groups;
+                            }
+                            done = chunk_done;
+                        }
+                        other => bail!("unexpected answer during chunked list: {other:?}"),
+                    }
+                }
+                Ok((sessions, groups))
+            }
+            other => bail!("unexpected answer to list: {other:?}"),
+        }
+    }
+
     /// Sends `request` and returns its answer, keeping the changes that arrive first.
     fn answer(&mut self, request: &Request) -> Result<Response> {
         self.client.send(request)?;
+        self.next_answer()
+    }
+
+    fn next_answer(&mut self) -> Result<Response> {
         loop {
             match incoming(self.client.next_response()?) {
                 Incoming::Change(change) => self.early.push_back(change),
@@ -665,12 +698,62 @@ pub fn remove_conversation(host: &impl Connect, session: &str, way: RemoveWay) -
     )
 }
 
+/// Lists every session and group from `host`, transparently reassembling chunked
+/// `SessionsChunk` streams for large catalogs (protocol 18).
+pub fn list(host: &impl Connect) -> Result<(Vec<SessionInfo>, Vec<GroupInfo>)> {
+    let mut client = host.connect_or_start()?;
+    collect_list(&mut client)
+}
+
+/// Sends `Request::List` on an existing `Client` and collects `Sessions` or sequential
+/// `SessionsChunk` frames until `done` is true.
+pub fn collect_list(client: &mut Client) -> Result<(Vec<SessionInfo>, Vec<GroupInfo>)> {
+    match expect_ok(client.request(&Request::List {})?)? {
+        Response::Sessions { sessions, groups } => Ok((sessions, groups)),
+        Response::SessionsChunk {
+            mut sessions,
+            mut groups,
+            mut done,
+        } => {
+            while !done {
+                match expect_ok(client.next_response()?)? {
+                    Response::SessionsChunk {
+                        sessions: more,
+                        groups: more_groups,
+                        done: chunk_done,
+                    } => {
+                        sessions.extend(more);
+                        if groups.is_empty() && !more_groups.is_empty() {
+                            groups = more_groups;
+                        }
+                        done = chunk_done;
+                    }
+                    other => bail!("unexpected answer during chunked list: {other:?}"),
+                }
+            }
+            Ok((sessions, groups))
+        }
+        other => bail!("unexpected answer to list: {other:?}"),
+    }
+}
+
 /// Continues an ended session's conversation in Headquarter.
 pub fn resume(host: &impl Connect, session: &str) -> Result<SessionInfo> {
+    resume_in_folder(host, session, None)
+}
+
+/// Continues an ended session's conversation, optionally relocating it to `cwd`
+/// (Codex and Antigravity only; protocol 18).
+pub fn resume_in_folder(
+    host: &impl Connect,
+    session: &str,
+    cwd: Option<&Path>,
+) -> Result<SessionInfo> {
     let mut client = host.connect_or_start()?;
     let response = client.request(&Request::Resume {
         session: session.to_owned(),
         term: Some("xterm-256color".to_owned()),
+        cwd: cwd.map(|path| path.to_string_lossy().into_owned()),
     })?;
     match expect_ok(response)? {
         Response::Created { session } => Ok(session),
@@ -1010,6 +1093,7 @@ mod tests {
             phone: None,
             background: Default::default(),
             review: false,
+            folder_exists: true,
         }
     }
 

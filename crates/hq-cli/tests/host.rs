@@ -146,8 +146,29 @@ impl TestEnv {
     }
 
     fn all_sessions(&self) -> Vec<SessionInfo> {
-        match self.connect().request(&Request::List {}) {
+        let mut client = self.connect();
+        match client.request(&Request::List {}) {
             Response::Sessions { sessions, .. } => sessions,
+            Response::SessionsChunk {
+                mut sessions,
+                mut done,
+                ..
+            } => {
+                while !done {
+                    match client.next_response() {
+                        Response::SessionsChunk {
+                            sessions: more,
+                            done: chunk_done,
+                            ..
+                        } => {
+                            sessions.extend(more);
+                            done = chunk_done;
+                        }
+                        other => panic!("unexpected list chunk {other:?}"),
+                    }
+                }
+                sessions
+            }
             other => panic!("unexpected list answer {other:?}"),
         }
     }
@@ -1177,6 +1198,7 @@ fn resuming_keeps_the_age_through_the_agents_startup_report() {
     match env.connect().request(&Request::Resume {
         session: session.id.clone(),
         term: None,
+        cwd: None,
     }) {
         Response::Created { .. } => {}
         other => panic!("unexpected {other:?}"),
@@ -1362,7 +1384,8 @@ fn a_host_crash_restarts_what_ran_with_the_agent_resume() {
     assert!(matches!(
         env.connect().request(&Request::Resume {
             session: session.id.clone(),
-            term: None
+            term: None,
+            cwd: None,
         }),
         Response::Error {
             code: ErrorCode::AlreadyLive,
@@ -1802,6 +1825,7 @@ fn a_session_asked_for_starts_ahead_of_its_turn() {
     match env.connect().request(&Request::Resume {
         session: third.id.clone(),
         term: None,
+        cwd: None,
     }) {
         Response::Created { session } => assert!(session.live),
         other => panic!("unexpected resume answer {other:?}"),
@@ -2507,7 +2531,8 @@ fn a_resume_follows_the_conversation_claude_continued_in() {
     assert!(matches!(
         env.connect().request(&Request::Resume {
             session: session.id.clone(),
-            term: None
+            term: None,
+            cwd: None,
         }),
         Response::Created { .. }
     ));
@@ -2670,6 +2695,7 @@ fn a_conversation_running_in_claudes_background_is_not_resumed() {
     match env.connect().request(&Request::Resume {
         session: session.id.clone(),
         term: None,
+        cwd: None,
     }) {
         Response::Error { code, message, .. } => {
             assert_eq!(code, ErrorCode::RunningInBackground);
@@ -2798,6 +2824,7 @@ fn outside_sessions_are_linked_and_block_resume() {
     match env.connect().request(&Request::Resume {
         session: linked.id.clone(),
         term: None,
+        cwd: None,
     }) {
         Response::Error { code, message } => {
             assert_eq!(code, ErrorCode::ExternalLive);

@@ -388,6 +388,10 @@ fn unlinked_entry(session: &ExternalSession, external: External) -> SessionInfo 
         phone: None,
         background: Default::default(),
         review: false,
+        folder_exists: session
+            .cwd
+            .as_deref()
+            .is_none_or(|cwd| cwd.is_empty() || std::path::Path::new(cwd).is_dir()),
     }
 }
 
