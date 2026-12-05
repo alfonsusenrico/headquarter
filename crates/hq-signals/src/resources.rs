@@ -218,7 +218,7 @@ mod tests {
         for _ in 0..50 {
             sampler.refresh();
             tree = sampler.tree(&[pid]);
-            if tree.is_some_and(|tree| tree.processes >= 3) {
+            if tree.is_some_and(|tree| tree.processes >= 3 && tree.cpu.is_some()) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));

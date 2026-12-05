@@ -2,6 +2,42 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.6.0 (2026-12-05)
+
+Update your phone app, this computer and your servers together: this release moves to protocol 18
+for chunked session lists and moved-folder recovery.
+
+- **In-app coding-agent CLI updater**: Headquarter detects how your local `claude`, `codex` and
+  `agy` CLIs were installed (Homebrew, npm/pnpm/yarn/bun/volta/nvm/fnm/asdf/mise, native binary or
+  settings-pinned path) and checks daily for newer versions. A quiet dot on the Usage ring and an
+  Update button in Usage details open the updater modal with active-session warnings, a copyable
+  command, an interactive local runner on macOS and Linux and an automatic post-update contract
+  check.
+- **Unread visibility and pane controls**: a collapsible **Replied** strip above sidebar groups
+  surfaces unread replies, folded groups and the collapsed icon rail show steady unread dots, and
+  `⌘K` (`Ctrl+Shift+K` on Linux and Windows) jumps to the next replied session. The terminal pane
+  header now shows `>_` Shell and `?` Shortcuts buttons on macOS, Linux and Windows.
+- **Moved-folder recovery, custom agent args and scale**: hosts report when a session's folder no
+  longer exists. For Codex and `agy`, click **Locate folder…** in the pane (or run
+  `hq resume <session> --cwd <path>`) to relocate and resume it. For Claude Code, Headquarter
+  explains Claude's original-folder path lock without touching `~/.claude`. Configure persistent
+  per-agent flags with `[agents.<id>] extra_args` in `settings.toml`. Session lists now stream in
+  compact chunks so workspaces with thousands of sessions load cleanly under frame size limits.
+- **Workspace migration and diagnostics**: `hq backup export` and `hq backup import` move your
+  session index, settings, themes and sidebar state between machines with SHA-256 verification,
+  `--remap` folder rewriting, `--dry-run` previews and opt-in `--include-keys` (private keys stay
+  excluded by default). `hq doctor` checks host paths, SQLite integrity, `PATH` and discovered
+  agent contracts.
+- **Clean catch-up replay and lower idle CPU**: late-attaching desktops and phones receive a
+  compact host-side VT snapshot instead of raw spinner bursts, avoiding corrupted escape sequences
+  and phantom setup-time replies. Idle macOS windows stop the display link after 80 ms, hidden
+  windows pause periodic timers and sidebar animations, relative-age ticks align to exact minute
+  and hour rollovers and terminal rendering caches shaped rows and batches PTY reads.
+- **Reliability fixes**: hidden Claude usage probes tear down cleanly on hangup and wait for the
+  login shell `PATH` before reporting missing CLIs. Codex `/new` rebinds cleanly to the new
+  conversation. Pairing QR codes render cleanly in TrueColor and 256-color terminals, and the
+  Android app shows an offline notice after 45 seconds of failed reconnection.
+
 ## 0.5.0 (2026-12-04)
 
 Update your phone app, this computer and your servers together: this release moves to protocol 17
