@@ -287,8 +287,6 @@ pub struct Workspace {
     /// The pointer is over the sidebar or the rail: rows hold their places
     /// (add-working-sessions-first D2).
     sidebar_pointer: bool,
-    /// Whether the compact "Replied" strip above groups is folded (Option A).
-    replied_collapsed: bool,
     /// The rows last shown, by [`model::row_key`], for holding them still.
     shown_rows: RefCell<Vec<String>>,
     /// The latest start failure already notified per host (Unix milliseconds).
@@ -450,7 +448,6 @@ impl Workspace {
             resume_failed: None,
             pane_focus: cx.focus_handle(),
             sidebar_pointer: false,
-            replied_collapsed: false,
             shown_rows: RefCell::new(Vec::new()),
             start_failures_told: crate::app_state::path()
                 .map(|path| crate::app_state::load_start_failures_told_by_host(&path))
@@ -1451,8 +1448,112 @@ impl Workspace {
         }
     }
 
+    fn scroll_sidebar_to_y(&self, y: f32) {
+        let viewport_h = f32::from(self.rows_scroll.bounds().size.height);
+        let max_y = f32::from(self.rows_scroll.max_offset().y).max(0.0);
+        if viewport_h > 0.0 && max_y > 0.0 {
+            let target = (y - (viewport_h - ROW_HEIGHT) * 0.5).clamp(0.0, max_y);
+            self.rows_scroll
+                .set_offset(gpui::point(px(0.), px(-target)));
+        }
+    }
+
+    fn jump_to_replied_target(
+        &mut self,
+        target: model::RepliedTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            model::RepliedTarget::Session { id, y } => {
+                self.scroll_sidebar_to_y(y);
+                self.open(&id, window, cx);
+            }
+            model::RepliedTarget::CollapsedGroup { group_id, y } => {
+                let target_id = self
+                    .sessions
+                    .iter()
+                    .filter(|s| {
+                        s.in_sidebar
+                            && s.group == Some(group_id)
+                            && hq_protocol::sidebar::done_unread(s)
+                    })
+                    .max_by_key(|s| (s.last_activity_at, s.id.as_str()))
+                    .map(|s| s.id.clone());
+                self.set_group_collapsed(group_id, false, window, cx);
+                self.scroll_sidebar_to_y(y);
+                if let Some(id) = target_id {
+                    self.open(&id, window, cx);
+                }
+            }
+        }
+    }
+
+    fn render_replied_pill(
+        &self,
+        above: bool,
+        pill: model::OffscreenPill,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chrome = self.theme.chrome;
+        let hover_bg = hsla(chrome.track);
+        let arrow = if above { "↑" } else { "↓" };
+        let label = format!("{arrow} {} replied", pill.count);
+        let target = pill.target;
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .when(above, |wrap| wrap.top(px(8.)))
+            .when(!above, |wrap| wrap.bottom(px(8.)))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id(if above {
+                        "replied-pill-above"
+                    } else {
+                        "replied-pill-below"
+                    })
+                    .occlude()
+                    .cursor_pointer()
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded(px(999.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .bg(hsla(chrome.selected))
+                    .border_1()
+                    .border_color(hsla(chrome.sidebar_line))
+                    .shadow_md()
+                    .hover(move |style| style.bg(hover_bg))
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hsla(chrome.text))
+                    .child(groups::unread_dot(chrome))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.jump_to_replied_target(target.clone(), window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn jump_to_next_replied(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = model::next_replied(&self.sessions, self.shown_id()) {
+            if let Some(group_id) = self.session(&id).and_then(|session| session.group)
+                && self
+                    .groups
+                    .iter()
+                    .any(|group| group.id == group_id && group.collapsed)
+            {
+                self.set_group_collapsed(group_id, false, window, cx);
+            }
+            let items = self.items(cx);
+            if let Some(y) = model::session_y(&items, &id) {
+                self.scroll_sidebar_to_y(y);
+            }
             self.open(&id, window, cx);
         }
     }
@@ -1479,6 +1580,20 @@ impl Workspace {
         } else {
             self.render_items(&items, window, cx)
         };
+        let offscreen = if rail || empty {
+            model::OffscreenReplied::default()
+        } else {
+            let viewport_h = f32::from(self.rows_scroll.bounds().size.height);
+            let max_y = f32::from(self.rows_scroll.max_offset().y).max(0.0);
+            let scroll_top = (-f32::from(self.rows_scroll.offset().y)).clamp(0.0, max_y);
+            model::offscreen_replied(&items, scroll_top, viewport_h)
+        };
+        let pill_above = offscreen
+            .above
+            .map(|pill| self.render_replied_pill(true, pill, cx));
+        let pill_below = offscreen
+            .below
+            .map(|pill| self.render_replied_pill(false, pill, cx));
         let switcher = (!rail).then(|| self.render_host_switcher(cx));
         let header = (!rail).then(|| self.render_header(cx));
         // Each host being reached again, by name; its rows are greyed (add-merged-host-list D2).
@@ -1583,7 +1698,9 @@ impl Workspace {
                             .children(empty_state)
                             .children(rendered),
                     )
-                    .child(Scrollbar::vertical(&self.rows_scroll)),
+                    .child(Scrollbar::vertical(&self.rows_scroll))
+                    .children(pill_above)
+                    .children(pill_below),
             )
             .children(update_pill)
             .children(usage_strip)
@@ -1671,7 +1788,6 @@ impl Workspace {
             &self.groups,
             self.home.as_deref(),
             &self.row_hosts(),
-            self.replied_collapsed,
             hq_signals::now_ms(),
         );
         let shown = if self.sidebar_pointer || cx.has_active_drag() {
@@ -2564,47 +2680,6 @@ impl Workspace {
                         .child(count.to_string()),
                 )
                 .into_any_element(),
-            Item::RepliedHeader { count, collapsed } => {
-                let mut hover = hsla(chrome.selected);
-                hover.a = 0.55;
-                div()
-                    .id("replied-header")
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .mt(px(4.))
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .text_size(px(13.))
-                    .child(groups::unread_dot(chrome))
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(hsla(chrome.accent))
-                            .child("Replied"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(hsla(chrome.muted))
-                            .child(count.to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(hsla(chrome.muted))
-                            .child(if *collapsed { "▸" } else { "▾" }),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.replied_collapsed = !this.replied_collapsed;
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            }
             Item::GroupHeader {
                 id,
                 name,
@@ -2722,6 +2797,9 @@ impl Workspace {
             .when(row.glyph_cell(), |line| {
                 line.child(match row.beside {
                     Some(Beside::Review) => glyph::review(chrome),
+                    Some(Beside::Background) if row.glyph == model::Glyph::IdleUnread => {
+                        glyph::background_unread(chrome)
+                    }
                     Some(Beside::Background) => glyph::background(chrome),
                     None => glyph::status(row.glyph, chrome),
                 })
@@ -2768,7 +2846,7 @@ impl Workspace {
                 .iter()
                 .find(|group| group.id == id)
                 .map(|group| self.theme.group_color(group.shown_color())),
-            model::Section::Pinned | model::Section::Replied | model::Section::Ungrouped => None,
+            model::Section::Pinned | model::Section::Ungrouped => None,
         };
         match group_color {
             Some(color) => div()

@@ -50,12 +50,11 @@ impl Glyph {
     }
 }
 
-/// Where a row is listed. A session needing the owner or waiting to be read can be
-/// listed both in its top strip and in its group or the ungrouped list.
+/// Where a row is listed. A session needing the owner can be listed both in "Needs you"
+/// and in its group or the ungrouped list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     Pinned,
-    Replied,
     Group(i64),
     Ungrouped,
 }
@@ -65,7 +64,6 @@ impl Section {
     pub fn key(self) -> String {
         match self {
             Section::Pinned => "pinned".to_owned(),
-            Section::Replied => "replied".to_owned(),
             Section::Group(id) => format!("group{id}"),
             Section::Ungrouped => "ungrouped".to_owned(),
         }
@@ -174,11 +172,6 @@ pub enum Item {
     NeedsYouHeader {
         count: usize,
     },
-    /// Collapsible compact strip surfacing unread replies above groups (Option A).
-    RepliedHeader {
-        count: usize,
-        collapsed: bool,
-    },
     GroupHeader {
         id: i64,
         name: String,
@@ -212,17 +205,17 @@ impl Item {
             Item::NewGroup => Some(Target::NewGroup),
             Item::UngroupedHeader { .. } => Some(Target::Ungrouped),
             Item::Row(row) => match row.section {
-                Section::Pinned | Section::Replied => None,
+                Section::Pinned => None,
                 Section::Group(id) => Some(Target::Group(id)),
                 Section::Ungrouped => Some(Target::Ungrouped),
             },
-            Item::NeedsYouHeader { .. } | Item::RepliedHeader { .. } | Item::Divider => None,
+            Item::NeedsYouHeader { .. } | Item::Divider => None,
         }
     }
 }
 
 /// The sidebar's items from top to bottom. Rows of collapsed groups are left out;
-/// their sessions needing the owner or waiting to be read still show in the top sections.
+/// their sessions needing the owner still show in "Needs you".
 #[cfg(test)]
 pub fn items(
     sessions: &[SessionInfo],
@@ -230,7 +223,7 @@ pub fn items(
     home: Option<&str>,
     now_ms: u64,
 ) -> Vec<Item> {
-    items_on_hosts(sessions, groups, home, &HashMap::new(), false, now_ms)
+    items_on_hosts(sessions, groups, home, &HashMap::new(), now_ms)
 }
 
 /// The sidebar for sessions of several hosts: `hosts` gives each session's host as its row
@@ -240,7 +233,6 @@ pub fn items_on_hosts(
     groups: &[GroupInfo],
     home: Option<&str>,
     hosts: &HashMap<String, RowHost>,
-    replied_collapsed: bool,
     now_ms: u64,
 ) -> Vec<Item> {
     let layout = sidebar::layout(sessions, groups, home);
@@ -274,7 +266,7 @@ pub fn items_on_hosts(
     if anything_else {
         items.push(Item::NewGroup);
     }
-    let has_pinned = !layout.needs_you.is_empty() || !layout.replied.is_empty();
+    let has_pinned = !layout.needs_you.is_empty();
     if !layout.needs_you.is_empty() {
         items.push(Item::NeedsYouHeader {
             count: layout.needs_you.len(),
@@ -285,20 +277,6 @@ pub fn items_on_hosts(
                 .iter()
                 .map(|session| row(session, Section::Pinned)),
         );
-    }
-    if !layout.replied.is_empty() {
-        items.push(Item::RepliedHeader {
-            count: layout.replied.len(),
-            collapsed: replied_collapsed,
-        });
-        if !replied_collapsed {
-            items.extend(
-                layout
-                    .replied
-                    .iter()
-                    .map(|session| row(session, Section::Replied)),
-            );
-        }
     }
     if has_pinned && anything_else {
         items.push(Item::Divider);
@@ -374,10 +352,7 @@ pub fn rail_items(items: &[Item]) -> Vec<RailItem> {
     };
     for item in items {
         match item {
-            Item::Row(row) if row.section != Section::Replied => {
-                rail.push(RailItem::Session(row.clone()))
-            }
-            Item::Row(_) => {}
+            Item::Row(row) => rail.push(RailItem::Session(row.clone())),
             Item::GroupHeader {
                 id,
                 name,
@@ -402,7 +377,7 @@ pub fn rail_items(items: &[Item]) -> Vec<RailItem> {
                 }
             }
             Item::Divider | Item::UngroupedHeader { .. } => line(&mut rail),
-            Item::NeedsYouHeader { .. } | Item::RepliedHeader { .. } | Item::NewGroup => {}
+            Item::NeedsYouHeader { .. } | Item::NewGroup => {}
         }
     }
     if matches!(rail.last(), Some(RailItem::Line)) {
@@ -649,6 +624,152 @@ pub fn next_replied(sessions: &[SessionInfo], current: Option<&str>) -> Option<S
     next.map(|id| (*id).to_owned())
 }
 
+/// Destination jumped to when clicking a floating off-screen replied pill.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RepliedTarget {
+    Session { id: String, y: f32 },
+    CollapsedGroup { group_id: i64, y: f32 },
+}
+
+/// Summary for one floating off-screen pill (`↑ N replied` or `↓ N replied`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffscreenPill {
+    pub count: usize,
+    pub target: RepliedTarget,
+}
+
+/// Viewport-aware off-screen unread reply pills above and below the current scroll region.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OffscreenReplied {
+    pub above: Option<OffscreenPill>,
+    pub below: Option<OffscreenPill>,
+}
+
+/// Item vertical heights matching `#sidebar-rows` layout in `workspace.rs` / `groups.rs`.
+const ROW_H: f32 = 40.0;
+const NEW_GROUP_H: f32 = 34.0;
+const NEEDS_YOU_HEADER_H: f32 = 28.0;
+const GROUP_HEADER_H: f32 = 36.0;
+const UNGROUPED_HEADER_H: f32 = 36.0;
+const DIVIDER_H: f32 = 17.0;
+/// Pixels of slack before an unread row counts as scrolled off-screen.
+const VISIBILITY_MARGIN: f32 = 4.0;
+
+fn item_height(item: &Item) -> f32 {
+    match item {
+        Item::Row(_) => ROW_H,
+        Item::NewGroup => NEW_GROUP_H,
+        Item::NeedsYouHeader { .. } => NEEDS_YOU_HEADER_H,
+        Item::GroupHeader { .. } => GROUP_HEADER_H,
+        Item::UngroupedHeader { .. } => UNGROUPED_HEADER_H,
+        Item::Divider => DIVIDER_H,
+    }
+}
+
+/// Computes `[top, bottom)` Y coordinates for every item in `#sidebar-rows`, accounting
+/// for the 1 px top and bottom borders of each contiguous `drop_block`.
+fn item_y_spans(items: &[Item]) -> Vec<(f32, f32)> {
+    let mut spans = Vec::with_capacity(items.len());
+    let mut y = 0.0_f32;
+    let mut active_block: Option<Target> = None;
+    for item in items {
+        let target = item.target();
+        if target != active_block {
+            if active_block.is_some() {
+                y += 1.0;
+            }
+            if target.is_some() {
+                y += 1.0;
+            }
+            active_block = target;
+        }
+        let h = item_height(item);
+        spans.push((y, y + h));
+        y += h;
+    }
+    spans
+}
+
+/// Returns the Y coordinate of the first visible sidebar row matching `session_id`, if any.
+pub fn session_y(items: &[Item], session_id: &str) -> Option<f32> {
+    let spans = item_y_spans(items);
+    items
+        .iter()
+        .zip(spans)
+        .find_map(|(item, (top, _))| match item {
+            Item::Row(row) if row.id == session_id => Some(top),
+            _ => None,
+        })
+}
+
+/// Computes floating top/bottom pills for unread replies (and collapsed groups containing
+/// unread replies) that lie outside `[scroll_top, scroll_top + viewport_height]`.
+/// On-screen unread rows and visible collapsed-group headers never produce a pill.
+pub fn offscreen_replied(
+    items: &[Item],
+    scroll_top: f32,
+    viewport_height: f32,
+) -> OffscreenReplied {
+    if viewport_height <= 0.0 || items.is_empty() {
+        return OffscreenReplied::default();
+    }
+    let top_edge = scroll_top.max(0.0);
+    let bottom_edge = top_edge + viewport_height;
+    let spans = item_y_spans(items);
+
+    let mut above_count = 0usize;
+    let mut above_target: Option<RepliedTarget> = None;
+    let mut below_count = 0usize;
+    let mut below_target: Option<RepliedTarget> = None;
+
+    for (item, (y_top, y_bottom)) in items.iter().zip(spans) {
+        let (count, target) = match item {
+            Item::Row(row) if row.glyph == Glyph::IdleUnread => (
+                1,
+                RepliedTarget::Session {
+                    id: row.id.clone(),
+                    y: y_top,
+                },
+            ),
+            Item::GroupHeader {
+                id,
+                unread,
+                collapsed: true,
+                ..
+            } if *unread > 0 => (
+                *unread,
+                RepliedTarget::CollapsedGroup {
+                    group_id: *id,
+                    y: y_top,
+                },
+            ),
+            _ => continue,
+        };
+        if y_bottom <= top_edge + VISIBILITY_MARGIN {
+            above_count += count;
+            // Keep the last off-screen item above the viewport (nearest to scroll_top).
+            above_target = Some(target);
+        } else if y_top >= bottom_edge - VISIBILITY_MARGIN {
+            below_count += count;
+            // Keep the first off-screen item below the viewport (nearest to scroll_bottom).
+            if below_target.is_none() {
+                below_target = Some(target);
+            }
+        }
+    }
+
+    OffscreenReplied {
+        above: above_target.map(|target| OffscreenPill {
+            count: above_count,
+            target,
+        }),
+        below: below_target.map(|target| OffscreenPill {
+            count: below_count,
+            target,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use hq_protocol::{External, Origin};
@@ -888,7 +1009,7 @@ mod tests {
                 away: true,
             },
         )]);
-        let items = items_on_hosts(&sessions, &[], Some("/Users/me"), &hosts, false, NOW);
+        let items = items_on_hosts(&sessions, &[], Some("/Users/me"), &hosts, NOW);
         let mine = &rows(&items, "mine")[0];
         assert_eq!((mine.host.as_deref(), mine.away), (None, false));
         assert_eq!(mine.path, "~/app");
@@ -905,12 +1026,6 @@ mod tests {
             .iter()
             .map(|item| match item {
                 Item::NeedsYouHeader { count } => format!("needs {count}"),
-                Item::RepliedHeader { count, collapsed } => {
-                    format!(
-                        "replied {count}{}",
-                        if *collapsed { " (folded)" } else { "" }
-                    )
-                }
                 Item::GroupHeader {
                     name,
                     total,
@@ -931,8 +1046,6 @@ mod tests {
                 "needs 2",
                 "web-ask@pinned",
                 "api-ask@pinned",
-                "replied 1",
-                "api-done@replied",
                 "---",
                 "Backend 2/1/1",
                 "api-ask@group1",
@@ -980,13 +1093,8 @@ mod tests {
         assert!(ended.dimmed());
         assert_eq!(ended.status_word(), None, "inactive keeps its age");
         assert_eq!(ended.path, "/u/web", "the tooltip's full folder");
-        assert_eq!(items[7].target(), Some(Target::Group(1)));
+        assert_eq!(items[5].target(), Some(Target::Group(1)));
         assert_eq!(items[2].target(), None, "pinned rows are not a drop target");
-        assert_eq!(
-            items[5].target(),
-            None,
-            "replied rows are not a drop target"
-        );
     }
 
     #[test]
@@ -1278,7 +1386,62 @@ mod tests {
     }
 
     #[test]
-    fn replied_strip_folds_and_next_replied_cycles_newest_first() {
+    fn offscreen_replied_pills_show_only_when_unread_items_are_out_of_view() {
+        let mut sessions = Vec::new();
+        for idx in 0..10usize {
+            let status = if matches!(idx, 0 | 5 | 8 | 9) {
+                Status::DoneUnread
+            } else {
+                Status::Done
+            };
+            let mut s = session(&format!("s-{idx}"), "/u/a", status, (idx as u64) * 10_000);
+            s.group = Some(1);
+            // Make s-9 also have active background work (Option A: still counts as unread).
+            if idx == 9 {
+                s.background.agents = 1;
+            }
+            sessions.push(s);
+        }
+        let grps = [group(1, "Work", false)];
+        let list = items(&sessions, &grps, None, NOW);
+
+        // Verify Option A: s-9 stays bold + Beside::Background + Glyph::IdleUnread.
+        let bg_row = &rows(&list, "s-9")[0];
+        assert!(bg_row.bold());
+        assert_eq!(bg_row.beside, Some(sidebar::Beside::Background));
+        assert_eq!(bg_row.glyph, Glyph::IdleUnread);
+
+        // Unmeasured viewport produces no pills.
+        assert_eq!(
+            offscreen_replied(&list, 0.0, 0.0),
+            OffscreenReplied::default()
+        );
+
+        // Tall viewport showing every row produces no pills at all.
+        assert_eq!(
+            offscreen_replied(&list, 0.0, 2000.0),
+            OffscreenReplied::default()
+        );
+
+        // Mid-list viewport around row index ~5 (s-5 visible, s-9/s-0 above, s-8 below).
+        // Reminder: s-9 has background (band 1 -> top of group!), s-0..s-8 are band 2 newest-first.
+        let y_mid = session_y(&list, "s-5").unwrap();
+        let pills = offscreen_replied(&list, y_mid - 10.0, 80.0);
+        // s-9 (band 1) and s-0 (newest band 2) are above y_mid; s-8 (oldest band 2) is below.
+        assert_eq!(pills.above.as_ref().map(|p| p.count), Some(2));
+        assert!(matches!(
+            pills.above.as_ref().map(|p| &p.target),
+            Some(RepliedTarget::Session { id, .. }) if id == "s-0"
+        ));
+        assert_eq!(pills.below.as_ref().map(|p| p.count), Some(1));
+        assert!(matches!(
+            pills.below.as_ref().map(|p| &p.target),
+            Some(RepliedTarget::Session { id, .. }) if id == "s-8"
+        ));
+    }
+
+    #[test]
+    fn collapsed_group_unread_counts_in_offscreen_pill_and_next_replied() {
         let mut s1 = session("older-reply", "/u/a", Status::DoneUnread, 120_000);
         s1.group = Some(1);
         let mut s2 = session("newer-reply", "/u/b", Status::DoneUnread, 30_000);
@@ -1286,18 +1449,8 @@ mod tests {
         let grps = [group(1, "Backend", true)];
         let sessions = [s1, s2];
 
-        let folded = items_on_hosts(&sessions, &grps, None, &HashMap::new(), true, NOW);
-        assert!(folded.contains(&Item::RepliedHeader {
-            count: 2,
-            collapsed: true,
-        }));
-        assert!(
-            !folded
-                .iter()
-                .any(|item| matches!(item, Item::Row(r) if r.section == Section::Replied)),
-            "collapsed Replied strip hides its rows"
-        );
-        // Collapsed group carries unread=2 without triggering motion wakeups.
+        let folded = items_on_hosts(&sessions, &grps, None, &HashMap::new(), NOW);
+        // Collapsed group carries unread=2 without triggering motion wakeups or a Replied strip.
         assert_eq!(motion_rate(&folded), None);
         assert!(rail_items(&folded).iter().any(|item| matches!(
             item,
@@ -1308,6 +1461,18 @@ mod tests {
                 ..
             }
         )));
+        // When the collapsed group header is visible at scroll_top=0, no pill is needed.
+        assert_eq!(
+            offscreen_replied(&folded, 0.0, 200.0),
+            OffscreenReplied::default()
+        );
+        // When scrolled past the collapsed group header, the top pill counts both unread replies.
+        let scrolled_past = offscreen_replied(&folded, 200.0, 200.0);
+        assert_eq!(scrolled_past.above.as_ref().map(|p| p.count), Some(2));
+        assert!(matches!(
+            scrolled_past.above.as_ref().map(|p| &p.target),
+            Some(RepliedTarget::CollapsedGroup { group_id: 1, .. })
+        ));
 
         assert_eq!(
             next_replied(&sessions, None).as_deref(),
