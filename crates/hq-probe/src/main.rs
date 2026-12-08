@@ -49,13 +49,14 @@ enum Command {
         /// Payload given as an argument; otherwise read from stdin.
         payload: Option<String>,
     },
-    /// Claude Code status line wrapper: records rate limits, then runs the owner's
-    /// own status line command.
+    /// Status line wrapper: records telemetry, then runs the owner's own status line command.
     HookStatusline {
         #[arg(long)]
         socket: Option<PathBuf>,
         #[arg(long)]
         chain: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
     },
     /// Print each provider's usage windows.
     Quota,
@@ -102,9 +103,21 @@ fn main() -> ExitCode {
             hq_signals::helpers::hook_forward(&socket, &agent, payload);
             ExitCode::SUCCESS
         }
-        Command::HookStatusline { socket, chain } => ExitCode::from(
-            hq_signals::helpers::hook_status_line(chain.as_deref(), socket.as_deref()),
-        ),
+        Command::HookStatusline {
+            socket,
+            chain,
+            agent,
+        } => {
+            let agent = agent
+                .as_deref()
+                .and_then(Agent::from_id)
+                .unwrap_or(Agent::Claude);
+            ExitCode::from(hq_signals::helpers::hook_status_line_for(
+                agent,
+                chain.as_deref(),
+                socket.as_deref(),
+            ))
+        }
         Command::Quota => {
             report::quota();
             ExitCode::SUCCESS

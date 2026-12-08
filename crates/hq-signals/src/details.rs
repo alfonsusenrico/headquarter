@@ -130,6 +130,179 @@ pub fn from_claude_status_line(value: &Value) -> SessionDetails {
     .sanitized()
 }
 
+/// Sanitized telemetry extracted from Antigravity CLI (`agy 1.5+`) statusLine JSON.
+/// Privacy-bearing fields (`email`, `conversation_title`, `transcript_path`) are never read.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgyStatusReport {
+    #[serde(default)]
+    pub details: SessionDetails,
+    /// Non-empty conversation id once agy has created or resumed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    /// Running subagents (`subagents` entries with `status == "running"`).
+    #[serde(default)]
+    pub running_subagents: u16,
+    /// Display-only label for the newest running subagent (role or name). Never stored or logged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_title: Option<String>,
+    /// Running asynchronous background tasks (`task_count`).
+    #[serde(default)]
+    pub task_count: u16,
+    /// Live quota windows from `quota`, when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_windows: Vec<crate::quota::QuotaWindow>,
+    /// Subscription plan tier (e.g. "Google AI Ultra"), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_tier: Option<String>,
+}
+
+impl AgyStatusReport {
+    /// Validates every field again after crossing the hooks socket trust boundary.
+    pub fn sanitized(self) -> AgyStatusReport {
+        let quota_windows = self
+            .quota_windows
+            .into_iter()
+            .filter_map(|window| {
+                let used = percent(window.used_percent)?;
+                let model = window.model.as_deref().and_then(model_name);
+                Some(crate::quota::QuotaWindow {
+                    duration_mins: window.duration_mins.filter(|mins| *mins > 0),
+                    used_percent: used,
+                    resets_at: window.resets_at.filter(|secs| *secs > 0),
+                    model,
+                })
+            })
+            .collect();
+        AgyStatusReport {
+            details: self.details.sanitized(),
+            conversation_id: self
+                .conversation_id
+                .as_deref()
+                .and_then(conversation_id_text),
+            running_subagents: self.running_subagents,
+            subagent_title: (self.running_subagents > 0)
+                .then(|| self.subagent_title.as_deref().and_then(short_label))
+                .flatten(),
+            task_count: self.task_count,
+            quota_windows,
+            plan_tier: self.plan_tier.as_deref().and_then(model_name),
+        }
+    }
+}
+
+/// Extracts sanitized header details from agy's statusLine JSON. During startup
+/// (`authenticating`/`initializing`), agy emits `context_window_size: 0` alongside
+/// `remaining_percentage: 0`, so percentages are only read once the window size is positive.
+pub fn from_agy_status_line(value: &Value) -> SessionDetails {
+    let window_size =
+        count(value, &["context_window", "context_window_size"]).filter(|size| *size > 0);
+    let (context_used_percent, context_left_percent) = if window_size.is_some() {
+        (
+            number(value, &["context_window", "used_percentage"]),
+            number(value, &["context_window", "remaining_percentage"]),
+        )
+    } else {
+        (None, None)
+    };
+    let usage = |key| count(value, &["context_window", "current_usage", key]);
+    let input = count(value, &["context_window", "total_input_tokens"]);
+    let output = count(value, &["context_window", "total_output_tokens"]);
+    let cache_read = usage("cache_read_input_tokens").or_else(|| usage("cached_input_tokens"));
+    let cache_write = usage("cache_creation_input_tokens");
+    let any_tokens = [input, output, cache_read, cache_write]
+        .into_iter()
+        .flatten()
+        .any(|n| n > 0);
+    let tokens = any_tokens.then_some(TokenCounts {
+        input,
+        output,
+        cache_read,
+        cache_write,
+    });
+    SessionDetails {
+        model: text(value, &["model", "display_name"])
+            .or_else(|| text(value, &["model", "id"]))
+            .map(str::to_owned),
+        context_used_percent,
+        context_left_percent,
+        context_window: window_size,
+        tokens,
+        cost_usd: number(value, &["cost", "total_usd"])
+            .or_else(|| number(value, &["cost", "total_cost_usd"])),
+        branch: text(value, &["git_branch"])
+            .or_else(|| text(value, &["worktree", "branch"]))
+            .map(str::to_owned),
+    }
+    .sanitized()
+}
+
+/// Extracts the full sanitized agy statusLine report (details, running subagents,
+/// background task count, conversation id, live quota windows, and plan tier).
+pub fn from_agy_status_line_report(value: &Value) -> AgyStatusReport {
+    let conversation_id = text(value, &["conversation_id"])
+        .or_else(|| text(value, &["session_id"]))
+        .and_then(conversation_id_text);
+    let mut running_subagents: u16 = 0;
+    let mut subagent_title: Option<String> = None;
+    if let Some(subagents) = value.get("subagents").and_then(Value::as_array) {
+        for item in subagents {
+            let running = item
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| status.eq_ignore_ascii_case("running"));
+            if !running {
+                continue;
+            }
+            running_subagents = running_subagents.saturating_add(1);
+            let label = item
+                .get("role")
+                .and_then(Value::as_str)
+                .and_then(short_label)
+                .or_else(|| {
+                    item.get("name")
+                        .and_then(Value::as_str)
+                        .and_then(short_label)
+                });
+            if label.is_some() {
+                subagent_title = label;
+            }
+        }
+    }
+    let task_count = value
+        .get("task_count")
+        .and_then(Value::as_u64)
+        .map(|count| u16::try_from(count).unwrap_or(u16::MAX))
+        .unwrap_or(0);
+    let quota_windows = crate::quota::parse_agy_status_line_quota(value).unwrap_or_default();
+    let plan_tier = text(value, &["plan_tier"]).and_then(model_name);
+
+    AgyStatusReport {
+        details: from_agy_status_line(value),
+        conversation_id,
+        running_subagents,
+        subagent_title,
+        task_count,
+        quota_windows,
+        plan_tier,
+    }
+    .sanitized()
+}
+
+fn conversation_id_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    let fits = !text.is_empty() && text.len() <= 200 && !text.chars().any(char::is_control);
+    fits.then(|| text.to_owned())
+}
+
+fn short_label(text: &str) -> Option<String> {
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = collapsed.chars().take(MAX_MODEL_CHARS).collect();
+    (!short.is_empty()).then_some(short)
+}
+
 /// Follows one Codex rollout file, keeping the latest model and token counts. Only
 /// `turn_context` and `token_count` records are looked at; everything else, prompts and
 /// replies included, is skipped unread.
@@ -531,5 +704,79 @@ mod tests {
         assert!(rollout.poll());
         assert_eq!(rollout.details().model.as_deref(), Some("gpt-5-codex"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_status_line_skips_startup_zero_context_and_strips_private_fields() {
+        let startup = serde_json::json!({
+            "agent_state": "authenticating",
+            "email": "private@example.com",
+            "conversation_title": "Secret title",
+            "transcript_path": "/Users/me/.gemini/transcript.jsonl",
+            "conversation_id": "",
+            "model": { "display_name": "Gemini 4 Neon (XHigh)", "id": "Gemini 4 Neon (XHigh)" },
+            "context_window": {
+                "context_window_size": 0,
+                "remaining_percentage": 0,
+                "used_percentage": 0,
+                "total_input_tokens": 0,
+                "total_output_tokens": 0,
+                "current_usage": null
+            }
+        });
+        let report = from_agy_status_line_report(&startup);
+        assert_eq!(
+            report.details.model.as_deref(),
+            Some("Gemini 4 Neon (XHigh)")
+        );
+        assert_eq!(report.details.context_window, None);
+        assert_eq!(report.details.context_used_percent, None);
+        assert_eq!(report.details.context_left_percent, None);
+        assert_eq!(report.details.tokens, None);
+        assert_eq!(report.conversation_id, None);
+        let serialized = serde_json::to_string(&report).unwrap();
+        assert!(!serialized.contains("private@example.com"));
+        assert!(!serialized.contains("Secret title"));
+        assert!(!serialized.contains("transcript.jsonl"));
+
+        let active = serde_json::json!({
+            "conversation_id": "conv-agy-42",
+            "plan_tier": "Google AI Ultra",
+            "model": { "display_name": "Gemini 4 Neon (XHigh)" },
+            "context_window": {
+                "context_window_size": 1_048_576,
+                "used_percentage": 12.5,
+                "remaining_percentage": 87.5,
+                "total_input_tokens": 12000,
+                "total_output_tokens": 800
+            },
+            "cost": { "total_usd": 0.42 },
+            "subagents": [
+                { "name": "research-1", "role": "Codebase Researcher", "status": "completed" },
+                { "name": "audit-1", "role": "Security Auditor", "status": "running" },
+                { "name": "audit-2", "role": "Desktop Verifier", "status": "running" }
+            ],
+            "task_count": 2,
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.80, "reset_time": "2026-12-08T10:10:13Z" }
+            }
+        });
+        let active_report = from_agy_status_line_report(&active);
+        assert_eq!(
+            active_report.conversation_id.as_deref(),
+            Some("conv-agy-42")
+        );
+        assert_eq!(active_report.details.context_window, Some(1_048_576));
+        assert_eq!(active_report.details.context_used_percent, Some(12.5));
+        assert_eq!(active_report.details.context_left_percent, Some(87.5));
+        assert_eq!(active_report.details.cost_usd, Some(0.42));
+        assert_eq!(active_report.running_subagents, 2);
+        assert_eq!(
+            active_report.subagent_title.as_deref(),
+            Some("Desktop Verifier")
+        );
+        assert_eq!(active_report.task_count, 2);
+        assert_eq!(active_report.plan_tier.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(active_report.quota_windows.len(), 1);
     }
 }

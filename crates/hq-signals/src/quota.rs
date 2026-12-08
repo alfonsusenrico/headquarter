@@ -3,15 +3,17 @@
 //! - Codex: `account/rateLimits/read` on a short-lived `codex app-server`.
 //! - Claude Code: `rate_limits` in the status line input of a session Headquarter
 //!   launched, saved as a snapshot.
-//! - agy: its own headless `/usage` command (`agy -p "/usage" --output-format json`,
-//!   agy 1.4), which starts no conversation and uses no model quota. agy keeps a
-//!   5-hour and a weekly window per pool of models; each pool's windows carry the
-//!   pool's name, as Claude's per-model windows do.
+//! - agy: its dedicated `agy usage --json` subcommand (agy 1.5.22+, falling back to
+//!   `agy -p /usage --output-format json` on older agy), plus live `quota` pushes from
+//!   hosted sessions' `statusLine` telemetry. agy keeps a 5-hour and a weekly window per
+//!   pool of models; each pool's windows carry the pool's name, as Claude's per-model
+//!   windows do.
 //!
 //! What the limits belong to (a subscription and its plan, an API key, a cloud
-//! provider) comes from `account/read` for Codex and `claude auth status --json` for
-//! Claude; agy does not report it. Only the account's kind and plan are kept: the
-//! answers also carry the owner's email and organization, which are dropped unread.
+//! provider) comes from `account/read` for Codex, `claude auth status --json` for
+//! Claude, and `plan_tier` in agy's statusLine. Only the account's kind and plan are
+//! kept: the answers also carry the owner's email and organization, which are dropped
+//! unread.
 //!
 //! No source reads, copies, or sends provider credentials.
 
@@ -438,16 +440,78 @@ pub fn not_available_text(agent: Agent) -> String {
     format!("{name} usage not available")
 }
 
-/// Runs agy's headless `/usage` in `folder` and reads its windows. agy prints the
-/// answer once and exits; one that does not within `timeout` is stopped.
+/// Runs agy's usage command in `folder` and reads its windows. Prefers the faster
+/// `agy usage --json` subcommand (agy 1.5.22+) and falls back to the older
+/// `agy -p /usage --output-format json` when `usage --json` returns no windows within
+/// the remaining timeout budget.
 pub fn read_agy(executable: &Path, folder: &Path, timeout: Duration, now: u64) -> QuotaReport {
     let unavailable = |reason: String| QuotaReport::Unavailable {
         provider: Agent::Agy,
         reason,
     };
+    let deadline = Instant::now() + timeout;
+    let first = run_agy_usage_command(executable, &["usage", "--json"], folder, timeout);
+    match first {
+        Ok(text) => {
+            if let Some(windows) = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|answer| parse_agy_usage(&answer))
+            {
+                return QuotaReport::Available(QuotaReading {
+                    provider: Agent::Agy,
+                    windows,
+                    read_at: now,
+                });
+            }
+        }
+        Err(AgyCommandError::Spawn(reason)) | Err(AgyCommandError::Timeout(reason)) => {
+            return unavailable(reason);
+        }
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return unavailable(format!("agy did not answer within {}s", timeout.as_secs()));
+    }
+    let fallback = run_agy_usage_command(
+        executable,
+        &["-p", "/usage", "--output-format", "json"],
+        folder,
+        remaining,
+    );
+    match fallback {
+        Ok(text) => {
+            let windows = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|answer| parse_agy_usage(&answer));
+            match windows {
+                Some(windows) => QuotaReport::Available(QuotaReading {
+                    provider: Agent::Agy,
+                    windows,
+                    read_at: now,
+                }),
+                None => unavailable("agy's /usage answer had no usage windows".to_owned()),
+            }
+        }
+        Err(AgyCommandError::Spawn(reason)) | Err(AgyCommandError::Timeout(reason)) => {
+            unavailable(reason)
+        }
+    }
+}
+
+enum AgyCommandError {
+    Spawn(String),
+    Timeout(String),
+}
+
+fn run_agy_usage_command(
+    executable: &Path,
+    args: &[&str],
+    folder: &Path,
+    timeout: Duration,
+) -> Result<String, AgyCommandError> {
     let mut command = Command::new(executable);
     command
-        .args(["-p", "/usage", "--output-format", "json"])
+        .args(args)
         .current_dir(folder)
         .env("PATH", hq_discovery::shell::agent_path(executable))
         .stdin(Stdio::null())
@@ -456,12 +520,15 @@ pub fn read_agy(executable: &Path, folder: &Path, timeout: Duration, now: u64) -
     for marker in crate::adapters::PARENT_SESSION_MARKERS {
         command.env_remove(marker);
     }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return unavailable(format!("cannot start agy: {error}")),
-    };
+    let mut child = command
+        .spawn()
+        .map_err(|error| AgyCommandError::Spawn(format!("cannot start agy: {error}")))?;
     let Some(stdout) = child.stdout.take() else {
-        return unavailable("agy's output is not readable".to_owned());
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(AgyCommandError::Spawn(
+            "agy's output is not readable".to_owned(),
+        ));
     };
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -472,20 +539,9 @@ pub fn read_agy(executable: &Path, folder: &Path, timeout: Duration, now: u64) -
     let text = done_rx.recv_timeout(timeout);
     let _ = child.kill();
     let _ = child.wait();
-    let Ok(text) = text else {
-        return unavailable(format!("agy did not answer within {}s", timeout.as_secs()));
-    };
-    let windows = serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|answer| parse_agy_usage(&answer));
-    match windows {
-        Some(windows) => QuotaReport::Available(QuotaReading {
-            provider: Agent::Agy,
-            windows,
-            read_at: now,
-        }),
-        None => unavailable("agy's /usage answer had no usage windows".to_owned()),
-    }
+    text.map_err(|_| {
+        AgyCommandError::Timeout(format!("agy did not answer within {}s", timeout.as_secs()))
+    })
 }
 
 /// The windows in agy's `/usage` answer: `command.data.groups[].buckets[]`, each with a
@@ -514,14 +570,14 @@ pub fn parse_agy_usage(answer: &Value) -> Option<Vec<QuotaWindow>> {
                 Some("weekly") => WEEK_MINS,
                 _ => continue,
             };
-            let Some(remaining) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+            let Some(remaining) = bucket
+                .get("remaining_fraction")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite())
+            else {
                 continue;
             };
-            let resets_at = bucket
-                .get("reset_time")
-                .and_then(Value::as_str)
-                .and_then(|at| at.parse::<jiff::Timestamp>().ok())
-                .and_then(|at| u64::try_from(at.as_second()).ok());
+            let resets_at = parse_agy_reset_time(bucket.get("reset_time"));
             windows.push(QuotaWindow {
                 duration_mins: Some(minutes),
                 used_percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
@@ -531,6 +587,104 @@ pub fn parse_agy_usage(answer: &Value) -> Option<Vec<QuotaWindow>> {
         }
     }
     (!windows.is_empty()).then_some(windows)
+}
+
+/// Parses agy 1.5's statusLine `quota` map (`{ "<pool>-5h": { remaining_fraction, reset_time, ... } }`).
+/// Disabled or unrecognised buckets are skipped; unused buckets with epoch-0 reset times
+/// (`1970-01-01T00:00:00Z`) keep `resets_at: None`.
+pub fn parse_agy_status_line_quota(value: &Value) -> Option<Vec<QuotaWindow>> {
+    let quota = value.get("quota")?.as_object()?;
+    let mut windows = Vec::new();
+    for (bucket_id, bucket) in quota {
+        if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some((pool, minutes)) = agy_bucket_pool_and_window(bucket_id, bucket) else {
+            continue;
+        };
+        let Some(remaining) = bucket
+            .get("remaining_fraction")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+        else {
+            continue;
+        };
+        windows.push(QuotaWindow {
+            duration_mins: Some(minutes),
+            used_percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
+            resets_at: parse_agy_reset_time(bucket.get("reset_time")),
+            model: Some(pool),
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    // Keep deterministic pool and duration order matching `agy usage --json`.
+    windows.sort_by(|left, right| {
+        agy_pool_order(left.model.as_deref())
+            .cmp(&agy_pool_order(right.model.as_deref()))
+            .then_with(|| left.model.cmp(&right.model))
+            .then_with(|| right.duration_mins.cmp(&left.duration_mins))
+    });
+    Some(windows)
+}
+
+fn parse_agy_reset_time(value: Option<&Value>) -> Option<u64> {
+    value
+        .and_then(Value::as_str)
+        .and_then(|at| at.parse::<jiff::Timestamp>().ok())
+        .and_then(|at| u64::try_from(at.as_second()).ok())
+        .filter(|secs| *secs > 0)
+}
+
+fn agy_bucket_pool_and_window(bucket_id: &str, bucket: &Value) -> Option<(String, u64)> {
+    let (prefix, minutes) = if let Some(prefix) = bucket_id.strip_suffix("-5h") {
+        (prefix, FIVE_HOURS_MINS)
+    } else if let Some(prefix) = bucket_id.strip_suffix("-weekly") {
+        (prefix, WEEK_MINS)
+    } else {
+        let minutes = match bucket.get("window").and_then(Value::as_str) {
+            Some("5h") => FIVE_HOURS_MINS,
+            Some("weekly") => WEEK_MINS,
+            _ => return None,
+        };
+        (bucket_id, minutes)
+    };
+    let pool = match prefix {
+        "gemini" => "Gemini".to_owned(),
+        "3p" => "Claude and GPT".to_owned(),
+        other => {
+            let formatted: String = other
+                .split('-')
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut word = first.to_uppercase().to_string();
+                            word.push_str(chars.as_str());
+                            word
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if formatted.is_empty() {
+                return None;
+            }
+            formatted
+        }
+    };
+    Some((pool, minutes))
+}
+
+fn agy_pool_order(pool: Option<&str>) -> u8 {
+    match pool {
+        Some("Gemini") => 0,
+        Some("Claude and GPT") => 1,
+        _ => 2,
+    }
 }
 
 /// "Gemini Models" → "Gemini", "Claude and GPT models" → "Claude and GPT".
@@ -768,6 +922,76 @@ mod tests {
             parse_agy_usage(&json!({"status": "SUCCESS", "command": {"data": {"groups": []}}})),
             None
         );
+    }
+
+    #[test]
+    fn agy_status_line_quota_maps_pools_and_drops_epoch_zero() {
+        let payload = json!({
+            "quota": {
+                "3p-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 0, "reset_time": "1970-01-01T00:00:00Z"},
+                "3p-weekly": {"remaining_fraction": 0.75, "reset_in_seconds": 1000, "reset_time": "2026-12-13T00:45:36Z"},
+                "gemini-5h": {"remaining_fraction": 0.84, "reset_in_seconds": 396, "reset_time": "2026-12-08T10:10:13Z"},
+                "gemini-weekly": {"remaining_fraction": 0.77, "reset_in_seconds": 398519, "reset_time": "2026-12-13T00:45:36Z"},
+                "disabled-5h": {"remaining_fraction": 0.1, "disabled": true}
+            }
+        });
+        let windows = parse_agy_status_line_quota(&payload).unwrap();
+        let summary: Vec<(Option<&str>, Option<u64>, i64, bool)> = windows
+            .iter()
+            .map(|window| {
+                (
+                    window.model.as_deref(),
+                    window.duration_mins,
+                    window.used_percent.round() as i64,
+                    window.resets_at.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Some("Gemini"), Some(WEEK_MINS), 23, true),
+                (Some("Gemini"), Some(FIVE_HOURS_MINS), 16, true),
+                (Some("Claude and GPT"), Some(WEEK_MINS), 25, true),
+                (Some("Claude and GPT"), Some(FIVE_HOURS_MINS), 0, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_agy_prefers_usage_subcommand_and_falls_back_to_headless() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("agy-usage-fallback");
+        let answer = agy_answer().to_string();
+
+        // New agy: answers `usage --json` directly.
+        let fast = dir.join("agy-fast");
+        std::fs::write(
+            &fast,
+            format!("#!/bin/sh\n[ \"$1 $2\" = 'usage --json' ] || exit 2\necho '{answer}'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fast, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            read_agy(&fast, &dir, Duration::from_secs(5), 100),
+            QuotaReport::Available(_)
+        ));
+
+        // Older agy: rejects `usage --json`, answers `-p /usage --output-format json`.
+        let legacy = dir.join("agy-legacy");
+        std::fs::write(
+            &legacy,
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2 $3 $4\" = '-p /usage --output-format json' ]; then\n  echo '{answer}'\nelse\n  exit 2\nfi\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            read_agy(&legacy, &dir, Duration::from_secs(5), 100),
+            QuotaReport::Available(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

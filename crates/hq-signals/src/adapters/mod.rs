@@ -80,6 +80,8 @@ pub struct OwnerSettings {
     pub claude_status_line: Option<String>,
     /// The theme the owner set in Claude Code itself, which Headquarter leaves alone.
     pub claude_theme: Option<String>,
+    /// The status line the owner set in Antigravity CLI, chained by Headquarter's wrapper.
+    pub agy_status_line: Option<agy::AgyStatusLine>,
 }
 
 impl OwnerSettings {
@@ -88,6 +90,7 @@ impl OwnerSettings {
         OwnerSettings {
             claude_status_line: claude::owner_status_line(cwd),
             claude_theme: claude::owner_theme(cwd),
+            agy_status_line: agy::owner_status_line(cwd),
         }
     }
 }

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated": "2026-12-04",
+  "updated": "2026-12-08",
   "watch_keywords": [
     "osc 7501",
     "7501",
@@ -24,7 +24,7 @@
       "binary": "claude",
       "npm_package": "@anthropic-ai/claude-code",
       "github_repo": "anthropics/claude-code",
-      "observed_version": "2.1.317",
+      "observed_version": "2.1.339",
       "required_help_flags": [
         "--settings",
         "--setting-sources",
@@ -46,6 +46,7 @@
         "PermissionRequest",
         "Notification",
         "Stop",
+        "Interrupt",
         "SubagentStart",
         "SubagentStop"
       ],
@@ -57,7 +58,7 @@
       "binary": "codex",
       "npm_package": "@openai/codex",
       "github_repo": "openai/codex",
-      "observed_version": "0.166.0",
+      "observed_version": "0.174.0",
       "required_help_flags": [
         "-c",
         "resume"
@@ -76,9 +77,11 @@
       "binary": "agy",
       "npm_package": null,
       "github_repo": null,
-      "observed_version": "1.5.0",
+      "observed_version": "1.5.26",
       "required_help_flags": [
-        "--resume"
+        "--conversation",
+        "--resume",
+        "--settings"
       ],
       "osc7501_states": [
         "working",
@@ -87,7 +90,7 @@
         "done"
       ],
       "hooks": [],
-      "usage_source": "agy /usage command",
+      "usage_source": "agy usage --json + statusLine",
       "history_source": "~/.gemini/antigravity-cli/conversations/*.db"
     }
   }

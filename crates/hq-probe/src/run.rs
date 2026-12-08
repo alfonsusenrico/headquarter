@@ -102,7 +102,11 @@ pub fn run(options: RunOptions) -> Result<ExitCode> {
         "session_id": session_id,
         "cwd": cwd,
         "structured": spec.structured,
-        "owner_status_line_chained": owner.claude_status_line.is_some(),
+        "owner_status_line_chained": match agent {
+            Agent::Claude => owner.claude_status_line.is_some(),
+            Agent::Agy => owner.agy_status_line.is_some(),
+            Agent::Codex => false,
+        },
     }));
 
     let (tx, rx) = mpsc::channel::<Message>();

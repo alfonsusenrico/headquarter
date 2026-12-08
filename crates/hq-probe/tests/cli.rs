@@ -69,13 +69,15 @@ fn run_passes_output_through_and_records_status() {
         ),
     )
     .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     let log = dir.join("events.jsonl");
 
     let mut child = Command::new(PROBE)
-        .args(["run", "agy", "--program", "sh", "--log"])
-        .arg(&log)
-        .arg("--")
+        .args(["run", "agy", "--program"])
         .arg(&stub)
+        .arg("--log")
+        .arg(&log)
         .env("XDG_DATA_HOME", data_home.as_os_str())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

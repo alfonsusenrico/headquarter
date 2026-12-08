@@ -145,6 +145,9 @@ enum Command {
         /// The host's hooks socket, for the session's details.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// The agent invoking the status line (`claude` or `agy`; defaults to `claude`).
+        #[arg(long)]
+        agent: Option<String>,
     },
 }
 
@@ -169,8 +172,17 @@ fn run(command: Command) -> Result<ExitCode> {
             hq_signals::helpers::hook_forward(&socket, &agent, payload);
             return Ok(ExitCode::SUCCESS);
         }
-        Command::HookStatusline { chain, socket } => {
-            return Ok(ExitCode::from(hq_signals::helpers::hook_status_line(
+        Command::HookStatusline {
+            chain,
+            socket,
+            agent,
+        } => {
+            let agent = agent
+                .as_deref()
+                .and_then(Agent::from_id)
+                .unwrap_or(Agent::Claude);
+            return Ok(ExitCode::from(hq_signals::helpers::hook_status_line_for(
+                agent,
                 chain.as_deref(),
                 socket.as_deref(),
             )));

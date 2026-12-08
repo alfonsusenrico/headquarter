@@ -2501,6 +2501,12 @@ impl Host {
             }
             return;
         }
+        if payload.agent == hq_signals::helpers::AGY_STATUS_KIND {
+            if let Some(session) = &payload.session {
+                self.agy_status_reported(session, &payload.raw);
+            }
+            return;
+        }
         let Some(agent) = Agent::from_id(&payload.agent) else {
             self.log.line("hook payload for an unknown agent");
             return;

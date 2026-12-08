@@ -36,16 +36,35 @@ fn read_stdin_text() -> String {
 /// The forwarded-payload "agent" name for session details, which the host keeps
 /// apart from hook events.
 pub const DETAILS_KIND: &str = "details";
+/// The forwarded-payload "agent" name for sanitized agy statusLine telemetry.
+pub const AGY_STATUS_KIND: &str = "agy-status";
 
 /// Records Claude rate limits from status line input, forwards the session's details to
 /// the host at `socket` (numbers and names only, `crate::details`), then runs the
 /// owner's own status line command with the same input. Returns the process exit code.
 pub fn hook_status_line(chain: Option<&str>, socket: Option<&Path>) -> u8 {
+    hook_status_line_for(Agent::Claude, chain, socket)
+}
+
+/// Agent-aware status line wrapper: extracts sanitized telemetry for `agent`, forwards it
+/// to `socket`, then runs the owner's own status line command (if any) with the original
+/// stdin bytes.
+pub fn hook_status_line_for(agent: Agent, chain: Option<&str>, socket: Option<&Path>) -> u8 {
     let mut input = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut input);
-    record_claude_limits(&input);
-    if let Some(socket) = socket {
-        forward_details(socket, &input);
+    match agent {
+        Agent::Claude => {
+            record_claude_limits(&input);
+            if let Some(socket) = socket {
+                forward_details(socket, &input);
+            }
+        }
+        Agent::Agy => {
+            if let Some(socket) = socket {
+                forward_agy_status(socket, &input);
+            }
+        }
+        Agent::Codex => {}
     }
 
     let Some(command) = chain else {
@@ -66,6 +85,19 @@ pub fn hook_status_line(chain: Option<&str>, socket: Option<&Path>) -> u8 {
         Ok(status) => u8::try_from(status.code().unwrap_or(1)).unwrap_or(1),
         Err(_) => 1,
     }
+}
+
+fn forward_agy_status(socket: &Path, input: &[u8]) {
+    let Ok(value) = serde_json::from_slice(input) else {
+        return;
+    };
+    let report = crate::details::from_agy_status_line_report(&value);
+    let Ok(raw) = serde_json::to_string(&report) else {
+        return;
+    };
+    let session = std::env::var(SESSION_ENV).ok();
+    // Delivery failure (host gone, socket stale) is expected and ignored.
+    let _ = crate::forward::send(socket, AGY_STATUS_KIND, &raw, session.as_deref());
 }
 
 fn forward_details(socket: &Path, input: &[u8]) {

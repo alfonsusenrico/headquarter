@@ -2,14 +2,16 @@
 //! D5): what each agent reports, kept in memory per session and sent only to clients
 //! following that session. Nothing here is written to the index or the log.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use hq_protocol::{Frame, Response};
-use hq_signals::details::{CodexRollout, SessionDetails, codex_rollout, git_branch};
+use hq_signals::details::{
+    AgyStatusReport, CodexRollout, SessionDetails, codex_rollout, git_branch,
+};
 use hq_signals::event::Agent;
 use hq_signals::now_ms;
 
@@ -80,6 +82,68 @@ impl Host {
             .reported
             .insert(session.to_owned(), details.sanitized());
         self.send_details(session, false);
+    }
+
+    /// Sanitized telemetry forwarded from an agy 1.5+ session's `--settings` `statusLine`.
+    /// Re-validated here because it arrives over the hooks socket trust boundary.
+    pub(super) fn agy_status_reported(&self, session: &str, raw: &str) {
+        let Some(hosted) = lock(&self.live).get(session).cloned() else {
+            return;
+        };
+        if hosted.agent != Agent::Agy {
+            return;
+        }
+        let Ok(report) = serde_json::from_str::<AgyStatusReport>(raw) else {
+            self.log.line("agy status payload unreadable");
+            return;
+        };
+        let report = report.sanitized();
+
+        lock(&self.details)
+            .reported
+            .insert(session.to_owned(), report.details);
+        self.send_details(session, false);
+
+        if let Some(conversation) = report.conversation_id {
+            let (current, owned_by_other_live) = {
+                let live_ids: HashSet<String> = lock(&self.live).keys().cloned().collect();
+                let store = lock(&self.store);
+                let current = store
+                    .get(session)
+                    .ok()
+                    .flatten()
+                    .and_then(|row| row.agent_session_id);
+                let owned_by_other_live = store
+                    .find_by_conversation(Agent::Agy, &conversation)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|other| other.id != session && live_ids.contains(&other.id));
+                (current, owned_by_other_live)
+            };
+            if !owned_by_other_live {
+                *lock(&hosted.conversation_known) = true;
+                if current.as_deref() != Some(conversation.as_str()) {
+                    self.record_conversation(Agent::Agy, session, &conversation);
+                    self.log.line(&format!("conversation found id={session}"));
+                }
+            }
+        }
+
+        if hosted.set_agy_work(
+            report.running_subagents,
+            report.subagent_title,
+            report.task_count,
+        ) {
+            self.broadcast(session);
+        }
+
+        if !report.quota_windows.is_empty() || report.plan_tier.is_some() {
+            self.update_agy_usage_from_status_line(
+                report.quota_windows,
+                report.plan_tier,
+                now_ms() / 1000,
+            );
+        }
     }
 
     /// A client now shows `session` (or nothing): it gets that session's details at
