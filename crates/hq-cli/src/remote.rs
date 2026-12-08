@@ -88,7 +88,7 @@ fn pair(paths: &HostPaths) -> Result<ExitCode> {
                 .build();
             let color = QrColor::detect(
                 std::io::stdout().is_terminal(),
-                std::env::var_os("NO_COLOR").is_some(),
+                std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
                 std::env::var("COLORTERM").ok().as_deref(),
                 std::env::var("TERM").ok().as_deref(),
             );
@@ -134,13 +134,14 @@ enum QrColor {
 
 impl QrColor {
     fn detect(is_tty: bool, no_color: bool, colorterm: Option<&str>, term: Option<&str>) -> Self {
-        if !is_tty || no_color {
+        if !is_tty || no_color || term.is_some_and(|value| value.eq_ignore_ascii_case("dumb")) {
             return QrColor::Plain;
         }
         if colorterm.is_some_and(|value| {
             let lower = value.to_ascii_lowercase();
             lower.contains("truecolor") || lower.contains("24bit")
-        }) {
+        }) || term.is_some_and(|value| value.to_ascii_lowercase().contains("direct"))
+        {
             return QrColor::TrueColor;
         }
         if term.is_some_and(|value| {
@@ -316,6 +317,22 @@ mod tests {
         assert_eq!(
             QrColor::detect(true, false, None, Some("xterm")),
             QrColor::Ansi16
+        );
+        assert_eq!(
+            QrColor::detect(true, false, Some("truecolor"), Some("dumb")),
+            QrColor::Plain
+        );
+        assert_eq!(
+            QrColor::detect(true, false, None, Some("dumb")),
+            QrColor::Plain
+        );
+        assert_eq!(
+            QrColor::detect(true, false, None, Some("xterm-direct")),
+            QrColor::TrueColor
+        );
+        assert_eq!(
+            QrColor::detect(true, false, None, Some("tmux-direct")),
+            QrColor::TrueColor
         );
     }
 

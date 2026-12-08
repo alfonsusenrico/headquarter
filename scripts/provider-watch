@@ -40,9 +40,16 @@ def parse_version(raw: str) -> str | None:
     return None
 
 
-def version_key(ver: str) -> tuple[int, ...]:
-    nums = [int(part) for part in re.findall(r"\d+", ver.split("-", 1)[0])]
-    return tuple(nums) if nums else (0,)
+def version_key(ver: str) -> tuple[tuple[int, ...], int, str]:
+    core, _, pre = ver.partition("-")
+    nums = tuple(int(part) for part in re.findall(r"\d+", core)) or (0,)
+    # Stable releases sort above prereleases of the same core version (SemVer 2.0.0).
+    return (nums, 0 if pre else 1, pre)
+
+
+def has_help_flag(help_text: str, flag: str) -> bool:
+    pattern = rf"(?:^|[\s,\[|(/]){re.escape(flag)}(?:$|[\s,\]=:<)])"
+    return re.search(pattern, help_text, re.MULTILINE) is not None
 
 
 def is_newer(candidate: str | None, baseline: str | None) -> bool:
@@ -86,7 +93,7 @@ def check_local_provider(provider_id: str, spec: dict[str, Any]) -> dict[str, An
     _, ver_out = run_capture([resolved, "--version"])
     version = parse_version(ver_out)
     _, help_out = run_capture([resolved, "--help"])
-    missing = [flag for flag in spec.get("required_help_flags", []) if flag not in help_out]
+    missing = [flag for flag in spec.get("required_help_flags", []) if not has_help_flag(help_out, flag)]
     return {
         "id": provider_id,
         "installed": True,
@@ -120,10 +127,12 @@ def fetch_upstream(spec: dict[str, Any], keywords: list[str]) -> dict[str, Any]:
 
     repo = spec.get("github_repo")
     if repo:
-        releases = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=5")
+        releases = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=15")
         if isinstance(releases, list):
             for rel in releases:
                 if not isinstance(rel, dict):
+                    continue
+                if rel.get("draft") or rel.get("prerelease"):
                     continue
                 tag = str(rel.get("tag_name") or "").lstrip("v")
                 if not result["latest_github"] and tag:
@@ -190,7 +199,13 @@ def run_self_test() -> int:
     assert parse_version("codex-cli 0.166.0") == "0.166.0"
     assert parse_version("agy v1.5.0-beta.1") == "1.5.0-beta.1"
     assert is_newer("0.170.0", "0.166.0")
+    assert is_newer("1.5.0", "1.5.0-beta.1")
+    assert not is_newer("1.5.0-beta.1", "1.5.0")
     assert not is_newer("0.166.0", "0.166.0")
+    assert has_help_flag("  -c, --config <k=v>\n  resume  Resume session", "-c")
+    assert has_help_flag("  -c, --config <k=v>\n  resume  Resume session", "resume")
+    assert not has_help_flag("  --color <mode>\n  codex-cli", "-c")
+    assert not has_help_flag("  --resume-all", "--resume")
     assert match_keywords("Added OSC 7501 status and hook retry", contracts["watch_keywords"]) == [
         "7501",
         "hook",

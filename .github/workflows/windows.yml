@@ -30,7 +30,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
         run: cargo clippy --locked -p hq-app -p hq-client -p hq-config -p hq-links -p hq-remote -p hq-protocol --all-targets -- -D warnings
+      - name: Clippy (discovery & signals libs)
+        run: cargo clippy --locked -p hq-discovery -p hq-signals --lib -- -D warnings
       - name: Clippy (release features)
         run: cargo clippy --locked -p hq-app --no-default-features -- -D warnings
       - name: Tests
         run: cargo test --locked -p hq-app -p hq-client -p hq-config -p hq-links -p hq-remote -p hq-protocol
+      - name: Tests (discovery updater)
+        run: cargo test --locked -p hq-discovery update::
