@@ -297,7 +297,7 @@ pub fn add_versions(reports: &mut [AgentReport], timeout: Duration) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::agents::known;
