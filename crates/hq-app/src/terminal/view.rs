@@ -5,7 +5,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use alacritty_terminal::index::Side;
 use alacritty_terminal::selection::SelectionType;
@@ -28,7 +31,7 @@ use super::model::GridSize;
 use super::session::TerminalSession;
 use crate::shortcuts;
 use crate::theme::Paint;
-use hq_links::{self as links, Link, LinkFinder};
+use hq_links::{self as links, FileAction, FileLinkError, Link, LinkFinder, LinkPolicy};
 
 /// Appearance and keyboard options for the pane, from settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +96,121 @@ pub fn default_font() -> &'static str {
 }
 
 static DEFAULT_FONT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static LOCAL_HOST: OnceLock<Option<String>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+const REVEALED_NOTE: &str = "Revealed in Finder";
+#[cfg(windows)]
+const REVEALED_NOTE: &str = "Revealed in Explorer";
+#[cfg(all(unix, not(target_os = "macos")))]
+const REVEALED_NOTE: &str = "Revealed in file manager";
+
+/// This computer's hostname for matching `file://<host>/...` URIs on local sessions.
+fn local_host() -> Option<&'static str> {
+    LOCAL_HOST
+        .get_or_init(|| {
+            if let Ok(name) = std::env::var("COMPUTERNAME")
+                && !name.trim().is_empty()
+            {
+                return Some(name.trim().to_owned());
+            }
+            crate::process::quiet("hostname")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+        })
+        .as_deref()
+}
+
+/// Opens a verified, canonical non-executable local path in its default app.
+fn launch_local_file(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut cmd = crate::process::quiet("/usr/bin/open");
+        cmd.arg(path);
+        cmd
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut cmd = crate::process::quiet("xdg-open");
+        cmd.arg(path);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = crate::process::quiet("explorer.exe");
+        cmd.arg(path);
+        cmd
+    };
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(windows)]
+    {
+        // Explorer commonly exits 1 even after delegating successfully to the shell.
+        status.is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        status.is_ok_and(|exit| exit.success())
+    }
+}
+
+/// Reveals a local path in Finder / Explorer / file manager without executing it.
+fn reveal_local_file(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut cmd = crate::process::quiet("/usr/bin/open");
+        cmd.arg("-R").arg(path);
+        cmd
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut cmd = crate::process::quiet("xdg-open");
+        cmd.arg(path.parent().unwrap_or(path));
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = crate::process::quiet("explorer.exe");
+        cmd.arg("/select,").arg(path);
+        cmd
+    };
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(windows)]
+    {
+        status.is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        status.is_ok_and(|exit| exit.success())
+    }
+}
+
+/// Background, border and WCAG AA text colours for the hovered-link preview pill.
+fn link_preview_colors(
+    background: alacritty_terminal::vte::ansi::Rgb,
+    cursor: alacritty_terminal::vte::ansi::Rgb,
+) -> (
+    alacritty_terminal::vte::ansi::Rgb,
+    alacritty_terminal::vte::ansi::Rgb,
+    alacritty_terminal::vte::ansi::Rgb,
+) {
+    let surface = crate::theme::mix(background, cursor, 0.12);
+    let border = crate::theme::mix(background, cursor, 0.28);
+    let text = crate::theme::readable(cursor, surface, 4.5);
+    (surface, border, text)
+}
 
 /// Picks the default font from those installed. Windows 11 ships Cascadia Mono; older
 /// Windows 10 may have only Consolas (add-windows-client D3).
@@ -587,10 +705,52 @@ impl TerminalView {
         (inside && column < layout.columns && row < layout.rows).then_some((row, column))
     }
 
+    fn link_policy(&self, cx: &App) -> LinkPolicy<'static> {
+        if self.remote(cx) {
+            LinkPolicy::WebOnly
+        } else {
+            LinkPolicy::WebAndLocalFile {
+                local_host: local_host(),
+            }
+        }
+    }
+
     fn link_at(&mut self, cell: Option<(usize, usize)>, cx: &App) -> Option<Link> {
         let (row, column) = cell?;
+        let policy = self.link_policy(cx);
         let term = self.session.read(cx).model().term();
-        self.links.at(term, links::view_point(term, row, column))
+        self.links
+            .at_with(term, links::view_point(term, row, column), policy)
+    }
+
+    /// Resolves and opens (or reveals, for apps/installers/executables) a local `file:`
+    /// link off the UI thread so filesystem checks and launcher reaping never stall painting.
+    fn open_file_link(&mut self, uri: String, cx: &mut Context<Self>) {
+        let raw_cwd = self.session.read(cx).info.cwd.clone();
+        let cwd = (!raw_cwd.is_empty()).then(|| PathBuf::from(raw_cwd));
+        let host = local_host();
+        let opening = cx.background_executor().spawn(async move {
+            match links::resolve_local_file(&uri, cwd.as_deref(), host) {
+                Ok(FileAction::Open(path)) => {
+                    (!launch_local_file(&path)).then(|| "Could not open file".to_owned())
+                }
+                Ok(FileAction::Reveal(path)) => {
+                    if reveal_local_file(&path) {
+                        Some(REVEALED_NOTE.to_owned())
+                    } else {
+                        Some("Could not reveal file".to_owned())
+                    }
+                }
+                Err(FileLinkError::NotFound) => Some("File not found".to_owned()),
+                Err(FileLinkError::InvalidUri) => Some("Could not open link".to_owned()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(note) = opening.await {
+                let _ = this.update(cx, |this, cx| this.show_copied(note, cx));
+            }
+        })
+        .detach();
     }
 
     /// The pointer moved with no button down, anywhere in the window.
@@ -804,9 +964,13 @@ impl TerminalView {
     /// The left button came up, anywhere in the window, after a press in the pane.
     fn finish_press(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if let Some(press) = self.link_press.take() {
-            // A file link names a file on the host's computer (add-remote-desktop-client D8).
-            let file = press.link.address().starts_with("file:");
-            if !(file && self.remote(cx)) {
+            // A file link names a file on the host's computer (add-remote-desktop-client D8,
+            // fix-terminal-file-links-and-osc8-replay).
+            if press.link.is_file() {
+                if !self.remote(cx) {
+                    self.open_file_link(press.link.address().to_owned(), cx);
+                }
+            } else {
                 cx.open_url(press.link.address());
             }
             return;
@@ -929,6 +1093,16 @@ impl Render for TerminalView {
         let fade = if focused { 0.0 } else { options.dim_unfocused };
         let background = hsla(frame.background);
         let badge = hsla(frame.cursor_color);
+        let link_preview = self.hovered.as_ref().map(|link| {
+            let home = hq_signals::paths::home();
+            links::display_preview(link.address(), home.as_deref(), local_host())
+        });
+        let preview_at_top = ended.is_some()
+            || self
+                .hover_cell
+                .is_some_and(|(row, _)| row + 3 >= frame.rows.len());
+        let (preview_bg, preview_border, preview_text) =
+            link_preview_colors(frame.background.rgb, frame.cursor_color.rgb);
         let mut see_through = background;
         // The window's background opacity and the terminal background's own multiply.
         see_through.a = options.opacity * background.a;
@@ -1023,6 +1197,29 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            .children(link_preview.map(|preview| {
+                let wrapper = div().absolute().left(px(12.)).right(px(12.)).flex();
+                let wrapper = if preview_at_top {
+                    wrapper.top(px(12.))
+                } else {
+                    wrapper.bottom(px(12.))
+                };
+                wrapper.child(
+                    div()
+                        .max_w(px(560.))
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(hsla(preview_border))
+                        .bg(hsla(preview_bg))
+                        .text_color(hsla(preview_text))
+                        .text_size(px(12.))
+                        .truncate()
+                        .child(preview),
+                )
+            }))
             .children(copied.map(|note| {
                 div()
                     .absolute()
@@ -1735,5 +1932,17 @@ mod tests {
             row_signature(&row, Some(1), bg),
             "block cursor moving invalidates row"
         );
+    }
+
+    #[test]
+    fn link_preview_pill_keeps_aa_contrast_in_built_in_themes() {
+        for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
+            let (surface, _, text) =
+                link_preview_colors(theme.palette.background, theme.palette.cursor);
+            assert!(
+                crate::theme::contrast(text, surface) >= 4.5,
+                "link preview contrast must meet WCAG AA"
+            );
+        }
     }
 }
