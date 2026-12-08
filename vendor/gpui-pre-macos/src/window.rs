@@ -84,9 +84,9 @@ use std::{
 const WINDOW_STATE_IVAR: &str = "windowState";
 
 /// How long a window goes without frame demand before its display link stops
-/// (Headquarter patch). 80 ms spans 4-9 frames so typing and output bursts never
-/// stall waiting for a restart, while avoiding a full second of idle wakeups.
-const IDLE_DISPLAY_LINK_STOP: Duration = Duration::from_millis(80);
+/// (Headquarter patch). 110 ms clears the 12 fps (~83.3 ms) sidebar pulse so active
+/// animations never thrash CVDisplayLinkStop/Start, while still avoiding idle wakeups.
+const IDLE_DISPLAY_LINK_STOP: Duration = Duration::from_millis(110);
 
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 

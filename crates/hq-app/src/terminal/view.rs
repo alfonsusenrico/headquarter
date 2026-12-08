@@ -1322,7 +1322,7 @@ fn paint_frame(
                     let mut style = run.style;
                     if let Some(cursor_col) = row_cursor_col
                         && run.column == cursor_col
-                        && run.cells <= 2
+                        && (run.cells == 1 || run.wide)
                     {
                         style.color = frame.background;
                     }

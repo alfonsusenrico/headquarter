@@ -1,8 +1,10 @@
 //! Background discovery and daily cached upstream version checks for coding-agent CLIs
-//! (`add-agent-updater`). Runs strictly off the UI thread and degrades quietly offline.
+//! (`add-agent-updater`). Runs strictly off the UI thread, degrades quietly offline, and
+//! detects external updates via zero-idle-polling file stat fingerprints.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use hq_discovery::search::VERSION_TIMEOUT;
 use hq_discovery::update::{UpdatePlan, plan_for_report, upstream_npm_package};
@@ -17,9 +19,29 @@ use serde::{Deserialize, Serialize};
 /// Upstream npm version cache lifetime (24 hours).
 const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 
+/// Metadata fingerprint of a single file path on disk: `(mtime_nanos, inode, size)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime_nanos: u128,
+    inode: u64,
+    size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WatchedPath {
+    path: PathBuf,
+    follow_symlinks: bool,
+    stamp: Option<FileStamp>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentUpdateSnapshot {
     pub plans: HashMap<Agent, UpdatePlan>,
+    /// Unix seconds when this snapshot was produced (0 if not yet populated).
+    pub checked_at: u64,
+    /// Watched local binary / target / package.json paths whose `stat` fingerprints change
+    /// whenever an agent CLI is updated outside Headquarter.
+    watched: Vec<WatchedPath>,
 }
 
 impl AgentUpdateSnapshot {
@@ -32,6 +54,22 @@ impl AgentUpdateSnapshot {
     pub fn plan(&self, agent: Agent) -> Option<&UpdatePlan> {
         self.plans.get(&agent)
     }
+
+    /// True if any watched local binary, symlink target, or npm `package.json` changed on
+    /// disk since this snapshot was captured. Uses `stat` only (zero subprocesses).
+    pub fn binaries_changed(&self) -> bool {
+        self.watched
+            .iter()
+            .any(|item| stat_fingerprint(&item.path, item.follow_symlinks) != item.stamp)
+    }
+
+    /// True when the snapshot has never been populated, the 24-hour upstream window elapsed,
+    /// or any installed agent binary changed on disk outside Headquarter.
+    pub fn needs_refresh(&self, now_secs: u64) -> bool {
+        self.checked_at == 0
+            || now_secs.saturating_sub(self.checked_at) >= CACHE_TTL_SECS
+            || self.binaries_changed()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -40,8 +78,8 @@ struct VersionCache {
     latest: HashMap<String, String>,
 }
 
-/// Counts `(live_sessions, working_sessions)` currently running for `agent` across the
-/// workspace so the updater modal can warn before proceeding (`D3.3`).
+/// Counts `(live_sessions, working_sessions)` currently running for `agent` on the local
+/// host so the updater modal can warn before proceeding (`D3.3`).
 pub fn active_session_counts(sessions: &[SessionInfo], agent: Agent) -> (usize, usize) {
     let mut live = 0usize;
     let mut working = 0usize;
@@ -57,38 +95,42 @@ pub fn active_session_counts(sessions: &[SessionInfo], agent: Agent) -> (usize, 
 }
 
 /// Discovers locally installed agents and resolves their update plans using a 24-hour
-/// cached upstream version lookup.
-pub fn discover_plans(force_refresh: bool) -> AgentUpdateSnapshot {
+/// cached upstream version lookup. Honors `check_upstream = false` (`updates.check = false`)
+/// and merges partial npm results instead of wiping cached versions offline.
+pub fn discover_plans(force_upstream: bool, check_upstream: bool) -> AgentUpdateSnapshot {
     let now = hq_signals::now_ms() / 1_000;
     let cache_path = cache_file_path();
-    let cached = cache_path
-        .as_deref()
-        .and_then(load_cache)
-        .filter(|cache| !force_refresh && now.saturating_sub(cache.checked_at) < CACHE_TTL_SECS);
+    let existing = cache_path.as_deref().and_then(load_cache);
+    let cache_fresh = existing.as_ref().is_some_and(|cache| {
+        !force_upstream && now.saturating_sub(cache.checked_at) < CACHE_TTL_SECS
+    });
 
-    let latest_map = if let Some(cache) = cached {
-        cache.latest
+    let latest_map = if !check_upstream {
+        HashMap::new()
+    } else if cache_fresh {
+        existing.map(|cache| cache.latest).unwrap_or_default()
     } else {
-        let mut latest = HashMap::new();
+        let mut fetched = HashMap::new();
         for agent in Agent::ALL {
             if let Some(pkg) = upstream_npm_package(agent.id())
                 && let Some(ver) = fetch_npm_latest(pkg)
             {
-                latest.insert(agent.id().to_owned(), ver);
+                fetched.insert(agent.id().to_owned(), ver);
             }
         }
-        if !latest.is_empty()
+        let merged = merge_cache_versions(existing.as_ref().map(|cache| &cache.latest), &fetched);
+        if !fetched.is_empty()
             && let Some(path) = cache_path.as_deref()
         {
             let _ = save_cache(
                 path,
                 &VersionCache {
                     checked_at: now,
-                    latest: latest.clone(),
+                    latest: merged.clone(),
                 },
             );
         }
-        latest
+        merged
     };
 
     let ids: Vec<&str> = KNOWN_AGENTS.iter().map(|agent| agent.id).collect();
@@ -100,6 +142,9 @@ pub fn discover_plans(force_refresh: bool) -> AgentUpdateSnapshot {
     } else {
         None
     };
+    if let Some(path) = &login_path {
+        hq_discovery::shell::remember_login_path(path);
+    }
     let platform = hq_discovery::platform::detect();
     let context = SearchContext::current(platform.clone(), login_path);
     let mut reports = KNOWN_AGENTS
@@ -110,16 +155,22 @@ pub fn discover_plans(force_refresh: bool) -> AgentUpdateSnapshot {
     add_versions(&mut reports, VERSION_TIMEOUT);
 
     let mut plans = HashMap::new();
+    let mut watched = Vec::new();
     for report in &reports {
         let Some(agent) = Agent::from_id(report.agent.id) else {
             continue;
         };
         let latest = latest_map.get(report.agent.id).cloned();
         let plan = plan_for_report(report, &platform, latest);
+        collect_watched_paths(&plan, &mut watched);
         plans.insert(agent, plan);
     }
 
-    AgentUpdateSnapshot { plans }
+    AgentUpdateSnapshot {
+        plans,
+        checked_at: now,
+        watched,
+    }
 }
 
 /// Runs the local host's post-update contract check (`Request::CheckAgents`) without
@@ -144,13 +195,7 @@ pub fn run_post_update_check(agent: Agent) -> Result<Option<AgentCheck>, String>
 }
 
 fn cache_file_path() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("HQ_DATA_DIR").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(dir).join("agent-updates-cache.json"));
-    }
-    hq_signals::paths::home().map(|home| {
-        home.join(".local/share/headquarter")
-            .join("agent-updates-cache.json")
-    })
+    hq_signals::paths::data_dir().map(|dir| dir.join("agent-updates-cache.json"))
 }
 
 fn load_cache(path: &Path) -> Option<VersionCache> {
@@ -164,6 +209,91 @@ fn save_cache(path: &Path, cache: &VersionCache) -> std::io::Result<()> {
     }
     let body = serde_json::to_string_pretty(cache).unwrap_or_default();
     std::fs::write(path, body)
+}
+
+fn merge_cache_versions(
+    previous: Option<&HashMap<String, String>>,
+    fetched: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut merged = previous.cloned().unwrap_or_default();
+    for (agent, version) in fetched {
+        merged.insert(agent.clone(), version.clone());
+    }
+    merged
+}
+
+fn collect_watched_paths(plan: &UpdatePlan, out: &mut Vec<WatchedPath>) {
+    if let Some(binary) = &plan.binary_path {
+        out.push(WatchedPath {
+            path: binary.clone(),
+            follow_symlinks: false,
+            stamp: stat_fingerprint(binary, false),
+        });
+        out.push(WatchedPath {
+            path: binary.clone(),
+            follow_symlinks: true,
+            stamp: stat_fingerprint(binary, true),
+        });
+    }
+    if let Some(resolved) = &plan.resolved_path {
+        if plan.binary_path.as_ref() != Some(resolved) {
+            out.push(WatchedPath {
+                path: resolved.clone(),
+                follow_symlinks: true,
+                stamp: stat_fingerprint(resolved, true),
+            });
+        }
+        if let Some(pkg_json) = npm_package_json(resolved) {
+            out.push(WatchedPath {
+                path: pkg_json.clone(),
+                follow_symlinks: true,
+                stamp: stat_fingerprint(&pkg_json, true),
+            });
+        }
+    }
+}
+
+/// Locates the `package.json` of an npm-installed binary (e.g.
+/// `.../node_modules/@openai/codex/bin/codex.js` -> `.../node_modules/@openai/codex/package.json`)
+/// so external `npm install -g` updates flip the fingerprint even if the bin shim stays identical.
+fn npm_package_json(resolved: &Path) -> Option<PathBuf> {
+    let mut current = resolved.parent();
+    while let Some(dir) = current {
+        let candidate = dir.join("package.json");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if dir.file_name().is_some_and(|name| name == "node_modules") {
+            break;
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn stat_fingerprint(path: &Path, follow_symlinks: bool) -> Option<FileStamp> {
+    let meta = if follow_symlinks {
+        std::fs::metadata(path).ok()?
+    } else {
+        std::fs::symlink_metadata(path).ok()?
+    };
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(FileStamp {
+        mtime_nanos,
+        inode,
+        size: meta.len(),
+    })
 }
 
 /// Queries npm's `latest` dist-tag metadata via `curl` with a short timeout; returns
@@ -231,11 +361,12 @@ mod tests {
     }
 
     #[test]
-    fn version_cache_round_trips() {
+    fn version_cache_round_trips_and_merges_partial_updates() {
         let dir = std::env::temp_dir().join(format!("hq-upd-cache-{}", std::process::id()));
         let path = dir.join("cache.json");
         let mut latest = HashMap::new();
-        latest.insert("codex".to_owned(), "0.175.0".to_owned());
+        latest.insert("codex".to_owned(), "0.174.0".to_owned());
+        latest.insert("claude".to_owned(), "2.1.339".to_owned());
         save_cache(
             &path,
             &VersionCache {
@@ -246,10 +377,40 @@ mod tests {
         .unwrap();
         let loaded = load_cache(&path).unwrap();
         assert_eq!(loaded.checked_at, 1_700_000_000);
-        assert_eq!(
-            loaded.latest.get("codex").map(String::as_str),
-            Some("0.175.0")
-        );
+        let mut partial = HashMap::new();
+        partial.insert("codex".to_owned(), "0.175.0".to_owned());
+        let merged = merge_cache_versions(Some(&loaded.latest), &partial);
+        assert_eq!(merged.get("codex").map(String::as_str), Some("0.175.0"));
+        assert_eq!(merged.get("claude").map(String::as_str), Some("2.1.339"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_fingerprint_detects_external_update_without_spawning() {
+        let dir = std::env::temp_dir().join(format!("hq-upd-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("codex");
+        std::fs::write(&bin, b"v1").unwrap();
+
+        let watched = vec![WatchedPath {
+            path: bin.clone(),
+            follow_symlinks: true,
+            stamp: stat_fingerprint(&bin, true),
+        }];
+        let snapshot = AgentUpdateSnapshot {
+            plans: HashMap::new(),
+            checked_at: 1_700_000_000,
+            watched,
+        };
+        assert!(!snapshot.binaries_changed());
+        assert!(!snapshot.needs_refresh(1_700_000_100));
+        assert!(snapshot.needs_refresh(1_700_000_000 + CACHE_TTL_SECS));
+
+        // Simulate external update replacing binary with different size/content.
+        std::fs::write(&bin, b"v2-updated-binary").unwrap();
+        assert!(snapshot.binaries_changed());
+        assert!(snapshot.needs_refresh(1_700_000_100));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
