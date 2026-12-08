@@ -117,6 +117,7 @@ async fn run(
 ) {
     let mut delay = Duration::from_secs(1);
     let mut attempts = 0u32;
+    let initial_started = hq_signals::now_ms();
     let mut since: Option<u64> = None;
     loop {
         if !shared.is_current_link(link_id) {
@@ -158,7 +159,9 @@ async fn run(
                     attempts = 0;
                     since = Some(hq_signals::now_ms());
                 } else if since.is_none() {
-                    since = Some(hq_signals::now_ms());
+                    // Cold-start failure counts from when connecting began so the 45 s offline
+                    // threshold reflects total wait time rather than restarting after dial timeout.
+                    since = Some(initial_started);
                 }
             }
         }
@@ -484,6 +487,8 @@ async fn serve_connection(
         send,
         recv: Some(recv),
         pending: VecDeque::new(),
+        defer_changes: false,
+        deferred_changes: Vec::new(),
     };
     // Claim last-device before subscribing when foregrounded so Subscribe's initial LastDevice
     // already reports here = true instead of pulsing a spurious StandDown.
@@ -493,8 +498,10 @@ async fn serve_connection(
     {
         return lost(false, format!("interact: {error}"));
     }
-    // Subscribe before listing, as the desktop does: a change between the two is then
-    // not missed.
+    // Subscribe before listing, as the desktop does: buffer push changes arriving between
+    // Subscribe and the final SessionsChunk so `shared.listed(...)` never clobbers them,
+    // then replay them in order on top of the complete list.
+    session.defer_changes = true;
     for request in [
         Request::Subscribe { usage: true },
         Request::List {},
@@ -503,6 +510,7 @@ async fn serve_connection(
         match session.ask_now(request).await {
             Some(Response::Sessions { sessions, groups }) => {
                 shared.listed(link_id, &computer.id, sessions, groups);
+                session.flush_deferred_changes();
             }
             Some(Response::SessionsChunk {
                 mut sessions,
@@ -526,12 +534,14 @@ async fn serve_connection(
                     }
                 }
                 shared.listed(link_id, &computer.id, sessions, groups);
+                session.flush_deferred_changes();
             }
             Some(Response::Usage { agents }) => shared.usage(link_id, agents),
             Some(Response::Done) => {}
             _ => return lost(false, "no answer while setting up"),
         }
     }
+    session.flush_deferred_changes();
     if !shared.is_current_link(link_id) {
         return Ending::Stopped;
     }
@@ -607,9 +617,20 @@ struct Session<'a> {
     recv: Option<RecvStream>,
     /// Answers owed, oldest first: the host answers in order.
     pending: VecDeque<oneshot::Sender<Response>>,
+    /// Buffer asynchronous change events during setup `Subscribe` + `List` so `shared.listed`
+    /// cannot overwrite updates interleaved between `SessionsChunk` frames.
+    defer_changes: bool,
+    deferred_changes: Vec<Response>,
 }
 
 impl Session<'_> {
+    fn flush_deferred_changes(&mut self) {
+        self.defer_changes = false;
+        for change in self.deferred_changes.drain(..) {
+            let _ = self.shared.take_in(self.link_id, &self.computer_id, change);
+        }
+    }
+
     async fn write(&mut self, frame: &Frame) -> Result<(), hq_protocol::FrameError> {
         hq_remote::write_frame(&mut self.send, frame).await
     }
@@ -640,6 +661,10 @@ impl Session<'_> {
             match hq_remote::read_frame(self.recv.as_mut()?).await {
                 Ok(Some(Frame::Control(bytes))) => {
                     let response = Response::parse(&bytes).ok()?;
+                    if self.defer_changes && is_push_change(&response) {
+                        self.deferred_changes.push(response);
+                        continue;
+                    }
                     if let Taken::Answer(answer) =
                         self.shared
                             .take_in(self.link_id, &self.computer_id, response)
@@ -673,6 +698,10 @@ impl Session<'_> {
         frames: &mut Frames,
         rx: &mut mpsc::UnboundedReceiver<Command>,
     ) -> Ending {
+        let mut runtime_chunks: Option<(
+            Vec<hq_protocol::SessionInfo>,
+            Vec<hq_protocol::GroupInfo>,
+        )> = None;
         loop {
             let next_due = self.shared.next_reply_deadline();
             let reply_timer = async {
@@ -692,6 +721,28 @@ impl Session<'_> {
                 frame = frames.recv() => match frame.unwrap_or(Ok(None)) {
                     Ok(Some(Frame::Control(bytes))) => {
                         let Ok(response) = Response::parse(&bytes) else { continue };
+                        if let Response::SessionsChunk {
+                            sessions,
+                            groups,
+                            done,
+                        } = response
+                        {
+                            let acc = runtime_chunks.get_or_insert_with(|| (Vec::new(), Vec::new()));
+                            acc.0.extend(sessions);
+                            if acc.1.is_empty() && !groups.is_empty() {
+                                acc.1 = groups;
+                            }
+                            if done
+                                && let Some((all_sessions, all_groups)) = runtime_chunks.take()
+                                && let Some(waiting) = self.pending.pop_front()
+                            {
+                                let _ = waiting.send(Response::Sessions {
+                                    sessions: all_sessions,
+                                    groups: all_groups,
+                                });
+                            }
+                            continue;
+                        }
                         match self.shared.take_in(self.link_id, &self.computer_id, response) {
                             Taken::Change => {}
                             Taken::Answer(answer) => {
@@ -738,6 +789,19 @@ impl Session<'_> {
             }
         }
     }
+}
+
+/// Whether `response` is an asynchronous push event that may interleave with setup
+/// `Subscribe` + chunked `List` replies and should be replayed after `shared.listed(...)`.
+fn is_push_change(response: &Response) -> bool {
+    matches!(
+        response,
+        Response::SessionChanged { .. }
+            | Response::GroupsChanged { .. }
+            | Response::UsageChanged { .. }
+            | Response::LastDevice { .. }
+            | Response::Ended { .. }
+    )
 }
 
 /// Whole frames from the computer, or how reading ended.

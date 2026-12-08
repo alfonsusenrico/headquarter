@@ -26,6 +26,8 @@ pub struct Row {
     pub beside: Option<RowBeside>,
     /// What runs in the background or waits for review, for the session's header.
     pub beside_detail: Option<String>,
+    /// Whether the session's working folder still exists on the host (protocol 18).
+    pub folder_exists: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -124,6 +126,7 @@ impl Mirror {
                 sidebar::Beside::Review => RowBeside::Review,
             }),
             beside_detail: sidebar::beside_detail(session),
+            folder_exists: session.folder_exists,
         };
         // Needs you, longest waiting first (the desktop's order), then unread replies,
         // newest first.
@@ -204,7 +207,12 @@ impl Mirror {
         let mut past: Vec<&SessionInfo> = self
             .sessions
             .iter()
-            .filter(|session| !session.in_sidebar && session.offered && session.external.is_none())
+            .filter(|session| {
+                !session.in_sidebar
+                    && session.offered
+                    && session.external.is_none()
+                    && session.folder_exists
+            })
             .collect();
         past.sort_by_key(|session| std::cmp::Reverse(session.last_activity_at));
         let mut paths: Vec<&str> = past.iter().map(|session| session.cwd.as_str()).collect();
@@ -419,12 +427,30 @@ mod tests {
         let mut hidden = session("hidden", Status::Inactive, 3, None);
         hidden.in_sidebar = false;
         hidden.offered = false;
+        let mut moved = session("moved", Status::Inactive, 4, None);
+        moved.in_sidebar = false;
+        moved.folder_exists = false;
+        let mut sidebar_moved = session("sidebar-moved", Status::Inactive, 5, None);
+        sidebar_moved.folder_exists = false;
         let mirror = Mirror {
-            sessions: vec![session("inside", Status::Done, 1, None), outside, hidden],
+            sessions: vec![
+                session("inside", Status::Done, 1, None),
+                outside,
+                hidden,
+                moved,
+                sidebar_moved,
+            ],
             groups: Vec::new(),
             usage: Vec::new(),
         };
         let past: Vec<String> = mirror.past(10).into_iter().map(|past| past.id).collect();
         assert_eq!(past, ["outside"]);
+        let home = mirror.home(10);
+        let row = home
+            .ungrouped
+            .iter()
+            .find(|r| r.id == "sidebar-moved")
+            .unwrap();
+        assert!(!row.folder_exists);
     }
 }
