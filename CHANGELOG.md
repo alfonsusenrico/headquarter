@@ -8,6 +8,14 @@ Protocol stays at 18 so `0.6.0` hosts, desktops, and phones remain compatible. U
 app, servers, and Android app together to get the full set of sidebar, updater, daemon, and mobile
 fixes.
 
+- **Clickable local file links and OSC 8 snapshot replay**: local desktop terminal panes and shell
+  panels now support OSC 8 and plain-text local `file:` links (including spaces, `#L10-L20` /
+  `:10:5` suffixes, and local hostnames) from `agy`, Claude Code, and Codex, opening documents,
+  media, source files, and folders in the default app while revealing application bundles,
+  installers, launcher scripts, native binaries, extensionless executables, and symlinks to them in
+  Finder, Explorer, or the system file manager instead of executing them. Hovering any link shows
+  an AA-contrast preview pill, catch-up snapshots preserve OSC 8 hyperlinks across session
+  reattaches, and remote desktop sessions and Android remain web-links only.
 - **Floating replied pills and background + unread status**: replaces the pinned Replied strip with
   centered floating `↑ N replied` and `↓ N replied` pills that appear only when unread sessions (or
   collapsed groups with unread replies) are scrolled off-screen; clicking a pill expands the group
