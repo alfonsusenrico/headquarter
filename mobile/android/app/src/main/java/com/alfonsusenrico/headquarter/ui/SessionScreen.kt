@@ -641,34 +641,53 @@ fun InactiveScreen(
         ) {
             StatusGlyph(RowStatus.INACTIVE, Modifier.size(40.dp))
             Text(row?.title ?: "", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            val folderGone = row?.folderExists == false
             Text(
-                "Not running. Resuming starts ${row?.let {
-                    agentName(
-                        it.agent,
-                    )
-                } ?: "the agent"} on your computer, on this conversation.",
+                if (folderGone) {
+                    movedFolderGuidance(row.agent, row.folder)
+                } else {
+                    "Not running. Resuming starts ${row?.let {
+                        agentName(
+                            it.agent,
+                        )
+                    } ?: "the agent"} on your computer, on this conversation."
+                },
                 color = tokens.muted,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             )
             problem?.let { Text(it, color = tokens.danger) }
-            HqButton(if (busy) "Resuming…" else "Resume Session", primary = true, enabled = !busy, onClick = {
-                busy = true
-                core.io {
-                    try {
-                        core.phone.resume(id)
-                        core.scope.launch { onResumed() }
-                    } catch (error: MobileException) {
-                        val message = error.ownerText()
-                        core.scope.launch {
-                            problem = message
-                            busy = false
+            if (!folderGone) {
+                HqButton(if (busy) "Resuming…" else "Resume Session", primary = true, enabled = !busy, onClick = {
+                    busy = true
+                    core.io {
+                        try {
+                            core.phone.resume(id)
+                            core.scope.launch { onResumed() }
+                        } catch (error: MobileException) {
+                            val message = error.ownerText()
+                            core.scope.launch {
+                                problem = message
+                                busy = false
+                            }
                         }
                     }
-                }
-            })
+                })
+            }
         }
     }
 }
+
+internal fun movedFolderGuidance(
+    agent: String,
+    folder: String,
+): String =
+    if (agent == "claude") {
+        "The folder $folder no longer exists on your computer. Claude Code ties conversations " +
+            "to their original folder path. Move the folder back on your computer to resume it."
+    } else {
+        "The folder $folder no longer exists on your computer. Relocate it in Headquarter on " +
+            "your computer or run hq resume --cwd <path>."
+    }
 
 fun findRow(
     home: uniffi.hq_mobile.Home,
