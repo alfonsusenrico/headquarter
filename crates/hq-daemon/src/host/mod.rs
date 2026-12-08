@@ -185,7 +185,10 @@ pub fn run(options: HostOptions) -> Result<(), HostError> {
         remote: remote::Remote::default(),
         platform: hq_discovery::platform::detect(),
         login_path: Mutex::new(None),
-        login_path_settled: AtomicBool::new(false),
+        login_path_settled: (Mutex::new(false), Condvar::new()),
+        folder_cache: Mutex::new(HashMap::new()),
+        codex_rollout_cache: Mutex::new(external::RolloutMetaCache::default()),
+        codex_rebind_inflight: Mutex::new(HashSet::new()),
         _lock: lock,
     });
     host.log.line(&format!(
@@ -377,7 +380,14 @@ struct Host {
     login_path: Mutex<Option<String>>,
     /// Set once the login-shell `PATH` is known, unavailable, or turned off; agents
     /// started earlier may not find what they need (`hq_discovery::shell::agent_path`).
-    login_path_settled: AtomicBool,
+    login_path_settled: (Mutex<bool>, Condvar),
+    /// Cached `Path::is_dir()` per unique session folder so hot `broadcast()` and startup
+    /// `queue_starts()` never block on synchronous filesystem probes.
+    folder_cache: Mutex<HashMap<String, bool>>,
+    /// Metadata-only cache of Codex rollout headers (line 1 only) for background rebind.
+    codex_rollout_cache: Mutex<external::RolloutMetaCache>,
+    /// Live Codex session ids with an in-flight rollout rebind thread.
+    codex_rebind_inflight: Mutex<HashSet<String>>,
     /// Held for the host's lifetime: the single-instance lock.
     _lock: std::fs::File,
 }
@@ -457,10 +467,35 @@ impl Spawned {
     }
 }
 
-fn reap_child(mut child: Box<dyn Child + Send + Sync>) {
-    // Send SIGHUP without portable-pty's 200 ms SIGKILL so the 2 s grace period runs.
-    if let Some(pid) = child.process_id() {
+pub(super) fn hangup_group(pid: u32) {
+    let signaled = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|pgid| {
+            rustix::process::kill_process_group(pgid, rustix::process::Signal::HUP).is_ok()
+        });
+    if !signaled {
         let _ = external::hangup(pid);
+    }
+}
+
+pub(super) fn force_kill_group(pid: u32) {
+    let signaled = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|pgid| {
+            rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL).is_ok()
+        });
+    if !signaled {
+        let _ = external::force_kill(pid);
+    }
+}
+
+fn reap_child(mut child: Box<dyn Child + Send + Sync>) {
+    // Signal the PTY process group with SIGHUP without portable-pty's 200 ms SIGKILL so
+    // wrapper scripts and their children both observe the 2 s grace period.
+    if let Some(pid) = child.process_id() {
+        hangup_group(pid);
     } else {
         let _ = child.clone_killer().kill();
     }
@@ -472,7 +507,7 @@ fn reap_child(mut child: Box<dyn Child + Send + Sync>) {
         thread::sleep(Duration::from_millis(25));
     }
     if let Some(pid) = child.process_id() {
-        external::force_kill(pid);
+        force_kill_group(pid);
     }
     let _ = child.wait();
 }
@@ -983,14 +1018,46 @@ impl Host {
 
     /// Every session, packed into either one `Response::Sessions` or sequential
     /// `Response::SessionsChunk` frames below `MAX_PAYLOAD` (protocol 18).
+    /// Probes each unique non-empty folder once and caches the result.
     fn list_frames(&self, device: Option<&str>) -> OpResult<Vec<Response>> {
         let rows = lock(&self.store).list().map_err(storage_error)?;
+        let probed = probe_unique_folders(&rows);
+        lock(&self.folder_cache).extend(probed.iter().map(|(k, &v)| (k.clone(), v)));
         let mut sessions: Vec<SessionInfo> = rows
             .into_iter()
-            .map(|row| seen_from(self.describe(row), device))
+            .map(|row| {
+                let exists = row.cwd.is_empty() || probed.get(&row.cwd).copied().unwrap_or(true);
+                seen_from(self.describe_with_folder(row, exists), device)
+            })
             .collect();
         sessions.extend(lock(&self.outside).unlinked.iter().cloned());
         Ok(hq_protocol::pack_session_chunks(sessions, self.groups()?))
+    }
+
+    /// Refreshes cached `folder_exists` values off the hot path (background outside loop)
+    /// and notifies subscribers if any sidebar session's folder appeared or disappeared.
+    pub(super) fn refresh_folder_cache(&self) {
+        let Ok(rows) = lock(&self.store).list() else {
+            return;
+        };
+        let probed = probe_unique_folders(&rows);
+        let mut flipped_cwds = HashSet::new();
+        {
+            let mut cache = lock(&self.folder_cache);
+            for (cwd, exists) in &probed {
+                if cache.insert(cwd.clone(), *exists) != Some(*exists) {
+                    flipped_cwds.insert(cwd.clone());
+                }
+            }
+        }
+        if flipped_cwds.is_empty() {
+            return;
+        }
+        for row in rows {
+            if row.sidebar_added_at.is_some() && flipped_cwds.contains(&row.cwd) {
+                self.broadcast(&row.id);
+            }
+        }
     }
 
     fn info(&self, id: &str) -> OpResult<SessionInfo> {
@@ -1002,8 +1069,18 @@ impl Host {
     }
 
     /// A row as clients see it: plus whether it runs here, the agent's title (kept in
-    /// memory only), and any outside process running its conversation.
+    /// memory only), and any outside process running its conversation. Reads `folder_exists`
+    /// from the deduplicated cache so hot PTY/status broadcasts never touch the filesystem.
     fn describe(&self, row: SessionRow) -> SessionInfo {
+        let folder_exists = row.cwd.is_empty()
+            || lock(&self.folder_cache)
+                .get(&row.cwd)
+                .copied()
+                .unwrap_or(true);
+        self.describe_with_folder(row, folder_exists)
+    }
+
+    pub(super) fn describe_with_folder(&self, row: SessionRow, folder_exists: bool) -> SessionInfo {
         let (live, phone, (background, review)) = match lock(&self.live).get(&row.id) {
             Some(hosted) => (true, hosted.phone_in_use(), hosted.work()),
             None => (false, None, Default::default()),
@@ -1026,7 +1103,6 @@ impl Host {
                 lock(&self.offered).contains(&(row.agent, conversation.clone()))
             }),
         };
-        let folder_exists = row.cwd.is_empty() || Path::new(&row.cwd).is_dir();
         SessionInfo {
             id: row.id,
             agent: row.agent,
@@ -1099,10 +1175,10 @@ impl Host {
         let row = SessionRow {
             id: id.clone(),
             agent,
-            cwd: folder,
+            cwd: folder.clone(),
             name,
-            // Claude takes the host's id as its own session id (`--session-id`).
-            agent_session_id: (agent == Agent::Claude).then(|| id.clone()),
+            // Providers supporting a host-chosen session id take `id` up front (`--session-id`).
+            agent_session_id: agent.capabilities().chosen_session_id.then(|| id.clone()),
             status: Status::Done,
             needs_reason: None,
             created_at: now,
@@ -1119,6 +1195,7 @@ impl Host {
             spawned.reap();
             return Err(storage_error(error));
         }
+        lock(&self.folder_cache).insert(folder, true);
         self.start(spawned);
         self.log.line(&format!(
             "session started id={id} agent={agent} resume=false"
@@ -1147,19 +1224,23 @@ impl Host {
             resuming.insert(row.id.clone());
             Reservation::new(&self.resuming, row.id.clone(), None)
         };
+        let mut relocated_target: Option<String> = None;
         if let Some(target_raw) = relocated_cwd {
             let target = canonical_folder(target_raw)?;
-            if target != row.cwd {
-                if row.agent == Agent::Claude {
+            let existing_cwd = Path::new(&row.cwd)
+                .canonicalize()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| row.cwd.clone());
+            if target != existing_cwd {
+                if row.agent.capabilities().folder_locked_history {
                     return Err(fail(
                         ErrorCode::BadRequest,
                         "Claude Code ties conversations to their original folder. Move the folder back to resume it, or start a new session.",
                     ));
                 }
-                lock(&self.store)
-                    .update_cwd(&row.id, &target)
-                    .map_err(storage_error)?;
-                row.cwd = target;
+                row.cwd = target.clone();
+                relocated_target = Some(target);
             }
         }
         let folder = canonical_folder(&row.cwd)?;
@@ -1196,17 +1277,24 @@ impl Host {
             term,
         })?;
         // A session resumed in Headquarter is in use there, so it joins the sidebar.
+        // Persist any folder relocation only once spawn succeeds so a refused or failed
+        // resume never mutates stored `cwd`.
         let now = now_ms();
         let stored = {
             let store = lock(&self.store);
-            store
-                .reactivate(&row.id)
+            let relocate = match relocated_target.as_deref() {
+                Some(target) => store.update_cwd(&row.id, target),
+                None => Ok(()),
+            };
+            relocate
+                .and_then(|()| store.reactivate(&row.id))
                 .and_then(|()| store.add_to_sidebar(std::slice::from_ref(&row.id), now))
         };
         if let Err(error) = stored {
             spawned.reap();
             return Err(storage_error(error));
         }
+        lock(&self.folder_cache).insert(folder, true);
         self.start(spawned);
         drop(_reserved);
         self.clear_start_error(&row.id);
@@ -1411,6 +1499,27 @@ impl Host {
             .map(Path::to_owned)
     }
 
+    pub(super) fn login_path_is_settled(&self) -> bool {
+        *lock(&self.login_path_settled.0)
+    }
+
+    pub(super) fn wait_for_login_path(&self) {
+        let max_wait = hq_discovery::shell::LOGIN_SHELL_TIMEOUT + Duration::from_secs(1);
+        let settled = lock(&self.login_path_settled.0);
+        if *settled {
+            return;
+        }
+        let _ = self
+            .login_path_settled
+            .1
+            .wait_timeout_while(settled, max_wait, |done| !*done);
+    }
+
+    fn mark_login_path_settled(&self) {
+        *lock(&self.login_path_settled.0) = true;
+        self.login_path_settled.1.notify_all();
+    }
+
     /// A desktop-launched host lacks the shell's `PATH`, so learn it once.
     fn capture_login_path(self: Arc<Self>) {
         let allowed = lock(&self.settings)
@@ -1418,7 +1527,7 @@ impl Host {
             .map_or(true, |settings| settings.login_shell);
         if !allowed {
             self.log.line("login shell PATH skipped by settings");
-            self.login_path_settled.store(true, Ordering::SeqCst);
+            self.mark_login_path_settled();
             return;
         }
         let path = hq_discovery::shell::login_shell_path(hq_discovery::shell::LOGIN_SHELL_TIMEOUT);
@@ -1434,7 +1543,7 @@ impl Host {
             hq_discovery::shell::remember_login_path(path);
         }
         *lock(&self.login_path) = path;
-        self.login_path_settled.store(true, Ordering::SeqCst);
+        self.mark_login_path_settled();
     }
 
     fn ensure_name_free(&self, name: &str) -> OpResult<()> {
@@ -1718,7 +1827,7 @@ impl Host {
     }
 
     /// Clears "done, not read yet" for a running session; anything else is unchanged.
-    fn seen(&self, reference: &str) -> OpResult<()> {
+    fn seen(self: &Arc<Self>, reference: &str) -> OpResult<()> {
         let row = self.resolve(reference)?;
         let hosted = lock(&self.live).get(&row.id).cloned();
         if let Some(hosted) = hosted {
@@ -1797,7 +1906,15 @@ impl Host {
             .ok()
             .map(|settings| settings.agent_extra_args(plan.agent.id()).to_vec())
             .unwrap_or_default();
-        spec.args.extend(configured_args);
+        let (safe_args, skipped_args) = filter_extra_args(plan.agent, &configured_args);
+        if !skipped_args.is_empty() {
+            self.log.line(&format!(
+                "ignoring reserved extra_args agent={} flags={}",
+                plan.agent,
+                skipped_args.join(",")
+            ));
+        }
+        spec.args.extend(safe_args);
         spec.args.extend(plan.extra_args);
 
         let pair = native_pty_system()
@@ -1854,7 +1971,7 @@ impl Host {
             pid: child.process_id(),
             tracker: SessionTracker::new(spec.structured, Thresholds::default(), now),
             conversation_known: match plan.conversation {
-                Conversation::New { .. } => plan.agent == Agent::Claude,
+                Conversation::New { .. } => plan.agent.capabilities().chosen_session_id,
                 Conversation::Resume(id) => id.is_some(),
             },
             conversation: match plan.conversation {
@@ -1889,7 +2006,7 @@ impl Host {
         });
     }
 
-    fn pump_output(&self, hosted: &Arc<Hosted>, mut reader: Box<dyn Read + Send>) {
+    fn pump_output(self: &Arc<Self>, hosted: &Arc<Hosted>, mut reader: Box<dyn Read + Send>) {
         let mut scanner = Scanner::new();
         let mut buffer = [0u8; 16 * 1024];
         let mut last_activity_ms = 0;
@@ -2149,7 +2266,7 @@ impl Host {
 
     /// Persists and announces a status change, and looks up the agent's own
     /// conversation id after its first completed turn.
-    fn refresh(&self, hosted: &Arc<Hosted>) {
+    fn refresh(self: &Arc<Self>, hosted: &Arc<Hosted>) {
         // A shell has no status to track (add-session-shell-panel D3).
         if hosted.shell {
             return;
@@ -2174,8 +2291,8 @@ impl Host {
         let finished_turn = change.previous == Some(Status::Working)
             && matches!(status, Status::DoneUnread | Status::Done);
         if status == Status::DoneUnread || finished_turn {
-            if hosted.agent == Agent::Codex && finished_turn {
-                self.refresh_codex_conversation(hosted);
+            if hosted.agent == Agent::Codex {
+                self.schedule_codex_conversation_refresh(hosted);
             } else {
                 self.resolve_conversation(hosted);
             }
@@ -2190,41 +2307,96 @@ impl Host {
         self.broadcast(&hosted.id);
     }
 
+    /// Runs Codex rollout rebinding off `pump_output`, deduplicated per session id so
+    /// directory walks never stall PTY forwarding.
+    fn schedule_codex_conversation_refresh(self: &Arc<Self>, hosted: &Arc<Hosted>) {
+        if !lock(&self.codex_rebind_inflight).insert(hosted.id.clone()) {
+            return;
+        }
+        let host = Arc::clone(self);
+        let hosted = Arc::clone(hosted);
+        thread::spawn(move || {
+            host.refresh_codex_conversation(&hosted);
+            lock(&host.codex_rebind_inflight).remove(&hosted.id);
+        });
+    }
+
     /// Re-checks a hosted Codex session's active rollout after a completed turn so `/new`
     /// rebinds `agent_session_id`, header details, and future `Resume` without stealing a
-    /// rollout already owned by another live Codex session in the same folder.
+    /// rollout already owned by another live Codex session or an outside Codex process.
     fn refresh_codex_conversation(&self, hosted: &Arc<Hosted>) {
         let started_secs = hosted.started_at_ms / 1000;
-        let Some(found) = external::codex_conversation(&hosted.cwd, started_secs) else {
+        let candidates =
+            lock(&self.codex_rollout_cache).candidates_in_home(&hosted.cwd, started_secs);
+        if candidates.is_empty() {
             if !*lock(&hosted.conversation_known) {
                 self.log
                     .line(&format!("conversation not found id={}", hosted.id));
             }
             return;
-        };
-        let (current, owned_by_other_live) = {
-            let live_ids: HashSet<String> = lock(&self.live).keys().cloned().collect();
+        }
+        let (current, owned_elsewhere) = {
+            let live_sessions: Vec<(String, Option<String>)> = lock(&self.live)
+                .iter()
+                .filter(|(id, _)| id.as_str() != hosted.id.as_str())
+                .map(|(id, other)| (id.clone(), other.conversation_id()))
+                .collect();
+            let mut set = HashSet::new();
+            let linked_ids: Vec<String> = {
+                let outside = lock(&self.outside);
+                for session in &outside.unlinked {
+                    if session.agent == Agent::Codex
+                        && let Some(conv) = &session.agent_session_id
+                    {
+                        set.insert(conv.clone());
+                    }
+                }
+                outside
+                    .linked
+                    .keys()
+                    .filter(|id| id.as_str() != hosted.id.as_str())
+                    .cloned()
+                    .collect()
+            };
             let store = lock(&self.store);
+            for id in linked_ids {
+                if let Ok(Some(row)) = store.get(&id)
+                    && row.agent == Agent::Codex
+                    && let Some(conv) = row.agent_session_id
+                {
+                    set.insert(conv);
+                }
+            }
+            for (id, live_conv) in live_sessions {
+                if let Some(conv) = live_conv {
+                    set.insert(conv);
+                }
+                if let Ok(Some(row)) = store.get(&id)
+                    && row.agent == Agent::Codex
+                    && let Some(conv) = row.agent_session_id
+                {
+                    set.insert(conv);
+                }
+            }
             let current = store
                 .get(&hosted.id)
                 .ok()
                 .flatten()
                 .and_then(|row| row.agent_session_id);
-            let owned_by_other_live = store
-                .find_by_conversation(Agent::Codex, &found)
-                .ok()
-                .flatten()
-                .is_some_and(|other| other.id != hosted.id && live_ids.contains(&other.id));
-            (current, owned_by_other_live)
+            (current, set)
         };
-        if owned_by_other_live {
+        let Some(found) = candidates
+            .into_iter()
+            .find(|candidate| !owned_elsewhere.contains(candidate))
+        else {
             return;
-        }
+        };
         let was_known = *lock(&hosted.conversation_known);
         *lock(&hosted.conversation_known) = true;
         if current.as_deref() == Some(found.as_str()) {
             return;
         }
+        hosted.continue_in(&found);
         self.record_conversation(Agent::Codex, &hosted.id, &found);
         self.log.line(&format!(
             "conversation {} id={}",
@@ -2232,6 +2404,7 @@ impl Host {
             hosted.id
         ));
         self.send_details(&hosted.id, false);
+        self.broadcast(&hosted.id);
     }
 
     /// Looked up after each completed turn until found: an agent writes its
@@ -2317,7 +2490,7 @@ impl Host {
         }
     }
 
-    fn hook_line(&self, line: &str) {
+    fn hook_line(self: &Arc<Self>, line: &str) {
         let Ok(payload) = serde_json::from_str::<ForwardedPayload>(line) else {
             self.log.line("hook payload unreadable");
             return;
@@ -2566,4 +2739,96 @@ fn seen_from(mut session: SessionInfo, device: Option<&str>) -> SessionInfo {
         session.phone = None;
     }
     session
+}
+
+/// Probes each unique non-empty session folder once so 5,000 sessions sharing a handful of
+/// workspaces only issue one `stat` per distinct folder.
+fn probe_unique_folders(rows: &[SessionRow]) -> HashMap<String, bool> {
+    let mut probed = HashMap::new();
+    for row in rows {
+        if row.cwd.is_empty() || probed.contains_key(&row.cwd) {
+            continue;
+        }
+        probed.insert(row.cwd.clone(), Path::new(&row.cwd).is_dir());
+    }
+    probed
+}
+
+/// Filters user-configured `[agents.<id>] extra_args` to drop flags reserved by Headquarter's
+/// own session identity or hook injection, returning `(kept, skipped)`.
+fn filter_extra_args(agent: Agent, args: &[String]) -> (Vec<String>, Vec<String>) {
+    let value_flags: &[&str] = match agent {
+        Agent::Claude => &["--settings", "--session-id", "--resume"],
+        Agent::Agy => &["--conversation"],
+        Agent::Codex => &[],
+    };
+    let mut kept = Vec::with_capacity(args.len());
+    let mut skipped = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if agent == Agent::Codex && idx == 0 && arg == "resume" {
+            skipped.push(arg.clone());
+            idx += 1;
+            continue;
+        }
+        if let Some(&flag) = value_flags.iter().find(|&&flag| {
+            arg == flag
+                || arg
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        }) {
+            skipped.push(flag.to_owned());
+            if arg == flag && args.get(idx + 1).is_some_and(|next| !next.starts_with('-')) {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        kept.push(arg.clone());
+        idx += 1;
+    }
+    (kept, skipped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_extra_args_drops_reserved_identity_flags_and_keeps_user_flags() {
+        let args: Vec<String> = [
+            "--settings",
+            "/tmp/evil.json",
+            "--model",
+            "sonnet",
+            "--session-id=abc",
+            "--resume",
+            "old",
+            "--verbose",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (kept, skipped) = filter_extra_args(Agent::Claude, &args);
+        assert_eq!(kept, vec!["--model", "sonnet", "--verbose"]);
+        assert_eq!(skipped, vec!["--settings", "--session-id", "--resume"]);
+
+        let codex_args: Vec<String> = ["resume", "--search", "--model", "o3"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (kept, skipped) = filter_extra_args(Agent::Codex, &codex_args);
+        assert_eq!(kept, vec!["--search", "--model", "o3"]);
+        assert_eq!(skipped, vec!["resume"]);
+
+        let agy_args: Vec<String> = ["--conversation", "c1", "--model", "pro"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (kept, skipped) = filter_extra_args(Agent::Agy, &agy_args);
+        assert_eq!(kept, vec!["--model", "pro"]);
+        assert_eq!(skipped, vec!["--conversation"]);
+    }
 }

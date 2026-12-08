@@ -18,10 +18,10 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+use hq_signals::adapters;
 use hq_signals::claude_usage::parse_usage_screen;
 use hq_signals::quota::QuotaWindow;
 use hq_signals::scanner::{PROGRAM_STATUS_SUPPORT_REPLY, ProgramState, Scanner, TerminalSignal};
-use hq_signals::{adapters, external};
 use jiff::Zoned;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
@@ -88,9 +88,10 @@ pub(super) fn read_usage_screen(claude: &Path, folder: &Path) -> Result<Vec<Quot
 
 fn reap_child(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
     // portable-pty's Child::kill() waits only 200 ms before SIGKILL, bypassing EXIT_WAIT
-    // and leaving Claude fullscreen crash strikes. Send SIGHUP first so EXIT_WAIT runs.
+    // and leaving Claude fullscreen crash strikes. Signal the PTY process group with SIGHUP
+    // first so wrapper scripts and their child processes both observe EXIT_WAIT.
     if let Some(pid) = child.process_id() {
-        let _ = external::hangup(pid);
+        super::hangup_group(pid);
     } else {
         let _ = child.clone_killer().kill();
     }
@@ -102,7 +103,7 @@ fn reap_child(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
         thread::sleep(Duration::from_millis(50));
     }
     if let Some(pid) = child.process_id() {
-        external::force_kill(pid);
+        super::force_kill_group(pid);
     }
     let _ = child.wait();
 }
@@ -135,7 +136,11 @@ fn drive(
     let deadline = Instant::now() + READY_WAIT;
     let mut ready = false;
     while !ready {
-        let chunk = next(&chunks, deadline).ok_or("Claude Code did not get ready in time")?;
+        let chunk = match next(&chunks, deadline) {
+            Next::Chunk(chunk) => chunk,
+            Next::Timeout => return Err("Claude Code did not get ready in time".to_owned()),
+            Next::Closed => return Err("Claude Code exited before reporting ready".to_owned()),
+        };
         for signal in scanner.feed(&chunk) {
             match signal {
                 TerminalSignal::ProgramStatusQuery => {
@@ -165,9 +170,13 @@ fn drive(
     let deadline = Instant::now() + SCREEN_WAIT;
     let mut shown_at: Option<Instant> = None;
     loop {
-        if let Some(chunk) = next(&chunks, Instant::now() + Duration::from_millis(200)) {
-            let _ = scanner.feed(&chunk);
-            send(&mut writer, &screen.feed(&chunk));
+        match next(&chunks, Instant::now() + Duration::from_millis(200)) {
+            Next::Chunk(chunk) => {
+                let _ = scanner.feed(&chunk);
+                send(&mut writer, &screen.feed(&chunk));
+            }
+            Next::Timeout => {}
+            Next::Closed => return parse_usage_screen(&screen.lines(), &Zoned::now()),
         }
         let parsed = parse_usage_screen(&screen.lines(), &Zoned::now());
         match (&parsed, shown_at) {
@@ -181,10 +190,18 @@ fn drive(
     }
 }
 
-fn next(chunks: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
-    chunks
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()
+enum Next {
+    Chunk(Vec<u8>),
+    Timeout,
+    Closed,
+}
+
+fn next(chunks: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Next {
+    match chunks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(chunk) => Next::Chunk(chunk),
+        Err(mpsc::RecvTimeoutError::Timeout) => Next::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Next::Closed,
+    }
 }
 
 /// The hidden terminal: Claude's output drawn into a grid, and the replies the terminal

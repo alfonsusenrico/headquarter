@@ -9,7 +9,7 @@ mod remote;
 mod render;
 
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -201,7 +201,7 @@ fn run(command: Command) -> Result<ExitCode> {
                 format!("unknown agent `{agent}` (expected claude, codex, or agy)")
             })?;
             let cwd = match cwd {
-                Some(cwd) => cwd,
+                Some(cwd) => absolutize_cwd(&cwd)?,
                 None => std::env::current_dir()?,
             };
             let mut client = Client::connect_or_start(&paths)?;
@@ -250,6 +250,14 @@ fn run(command: Command) -> Result<ExitCode> {
             detach,
             cwd,
         } => {
+            let cwd = match cwd {
+                Some(path) => Some(
+                    absolutize_cwd(Path::new(&path))?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                None => None,
+            };
             let mut client = Client::connect_or_start(&paths)?;
             let response = expect_ok(client.request(&Request::Resume {
                 session,
@@ -561,4 +569,12 @@ fn wait_until_stopped(paths: &HostPaths, holder: Option<u32>) -> Result<Ended> {
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(Ended::Gone)
+}
+
+fn absolutize_cwd(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
 }

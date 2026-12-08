@@ -152,6 +152,7 @@ impl Host {
             }
         }
         self.refresh_subagents();
+        self.refresh_folder_cache();
         self.notice_claude_turns_elsewhere(&report.sessions);
         let agy_conversations = lock(&self.agy_conversations).clone();
         let agy_folders: Vec<&str> = report

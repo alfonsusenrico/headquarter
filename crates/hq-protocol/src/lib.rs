@@ -405,15 +405,18 @@ pub enum RemoveWay {
 /// The ways each agent's conversations can be removed: Claude Code has no delete
 /// command, so its transcript goes to the Trash; Codex has `archive` and `delete`; agy
 /// deletes only inside its own picker, so Headquarter offers nothing.
-pub fn removal_ways(agent: Agent) -> &'static [RemoveWay] {
+pub fn removal_ways(agent: Agent) -> Vec<RemoveWay> {
     use hq_signals::provider::RemovalCapability as Cap;
-    match agent.capabilities().removal {
-        [Cap::Trash] => &[RemoveWay::Trash],
-        [Cap::Archive, Cap::Delete] => &[RemoveWay::Archive, RemoveWay::Delete],
-        [Cap::Archive] => &[RemoveWay::Archive],
-        [Cap::Delete] => &[RemoveWay::Delete],
-        _ => &[],
-    }
+    agent
+        .capabilities()
+        .removal
+        .iter()
+        .map(|cap| match cap {
+            Cap::Trash => RemoveWay::Trash,
+            Cap::Archive => RemoveWay::Archive,
+            Cap::Delete => RemoveWay::Delete,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
