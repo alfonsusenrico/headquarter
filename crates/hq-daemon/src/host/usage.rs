@@ -14,7 +14,7 @@ use hq_protocol::{AgentUsage, Frame, Response, UsageWindow};
 use hq_signals::adapters;
 use hq_signals::event::Agent;
 use hq_signals::now_ms;
-use hq_signals::quota::{self, Account, QuotaReading, QuotaReport};
+use hq_signals::quota::{self, Account, QuotaReading, QuotaReport, QuotaWindow};
 
 use super::{Host, lock};
 use crate::session::Outgoing;
@@ -80,6 +80,7 @@ pub(super) struct UsageBook {
     claude_screen_reading: bool,
     /// The last good agy reading, and why the last read failed, if it did.
     agy: Option<QuotaReading>,
+    agy_account: Option<Account>,
     agy_problem: Option<String>,
     agy_started: Option<Instant>,
     agy_reading: bool,
@@ -294,6 +295,54 @@ impl Host {
         let mut book = lock(&self.usage);
         if book.codex_after_turn.is_none() {
             book.codex_after_turn = Some(Instant::now() + CODEX_AFTER_TURN);
+        }
+    }
+
+    /// Live quota windows and plan tier pushed by a hosted agy 1.5+ session's statusLine.
+    /// Avoids redundant `agy usage --json` polling while sessions are active, and throttles
+    /// disk writes and broadcasts when only `reset_in_seconds` ticks down.
+    pub(super) fn update_agy_usage_from_status_line(
+        &self,
+        windows: Vec<QuotaWindow>,
+        plan_tier: Option<String>,
+        now_secs: u64,
+    ) {
+        if !self.agent_wanted(Agent::Agy) {
+            return;
+        }
+        let next_account = plan_tier.map(|plan| Account::Subscription { plan: Some(plan) });
+        let (to_save, changed) = {
+            let mut book = lock(&self.usage);
+            let mut changed = false;
+            if next_account.is_some() && book.agy_account != next_account {
+                book.agy_account = next_account;
+                changed = true;
+            }
+            let mut to_save = None;
+            if !windows.is_empty() {
+                book.agy_started = Some(Instant::now());
+                let cleared_problem = book.agy_problem.take().is_some();
+                if cleared_problem || agy_windows_changed(book.agy.as_ref(), &windows, now_secs) {
+                    let reading = QuotaReading {
+                        provider: Agent::Agy,
+                        windows,
+                        read_at: now_secs,
+                    };
+                    book.agy = Some(reading.clone());
+                    to_save = Some(reading);
+                    changed = true;
+                }
+            }
+            (to_save, changed)
+        };
+        if let Some(reading) = to_save
+            && let Err(error) = quota::save_snapshot(&self.agy_file(), &reading)
+        {
+            self.log
+                .line(&format!("usage snapshot not saved agent=agy error={error}"));
+        }
+        if changed {
+            self.broadcast_usage();
         }
     }
 
@@ -649,6 +698,7 @@ impl Host {
                     let book = lock(&self.usage);
                     let mut usage = from_reading(agent, book.agy.as_ref());
                     usage.problem.clone_from(&book.agy_problem);
+                    usage.account.clone_from(&book.agy_account);
                     if usage.read_at.is_none() && usage.problem.is_none() {
                         usage.problem = Some("not read yet".to_owned());
                     }
@@ -778,6 +828,38 @@ pub(super) fn problem_text(response: Response) -> String {
         Response::Error { message, .. } => message,
         other => format!("{other:?}"),
     }
+}
+
+/// Whether live agy statusLine windows differ meaningfully from the stored reading, or
+/// enough time has passed to refresh the stored timestamp.
+fn agy_windows_changed(
+    existing: Option<&QuotaReading>,
+    next: &[QuotaWindow],
+    now_secs: u64,
+) -> bool {
+    let Some(existing) = existing else {
+        return true;
+    };
+    if now_secs.saturating_sub(existing.read_at) >= 60 {
+        return true;
+    }
+    if existing.windows.len() != next.len() {
+        return true;
+    }
+    existing
+        .windows
+        .iter()
+        .zip(next.iter())
+        .any(|(left, right)| {
+            left.model != right.model
+                || left.duration_mins != right.duration_mins
+                || (left.used_percent - right.used_percent).abs() >= 0.5
+                || match (left.resets_at, right.resets_at) {
+                    (Some(a), Some(b)) => a.abs_diff(b) > 5,
+                    (None, None) => false,
+                    _ => true,
+                }
+        })
 }
 
 /// The first of `folders` (most recent first) that `trusted` lists, comparing each folder

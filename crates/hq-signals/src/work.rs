@@ -51,8 +51,12 @@ pub struct WorkTracker {
     pending: HashMap<String, (Kind, HashSet<u32>)>,
     /// Background commands and monitors with the processes they started.
     running: Vec<(Kind, Vec<u32>)>,
-    /// Sub-agents found outside the terminal (Codex rollouts).
+    /// Sub-agents found outside the terminal (Codex rollouts, agy statusLine).
     subagents: u16,
+    /// Display-only title of the newest running external/reported sub-agent (agy statusLine).
+    subagent_title: Option<String>,
+    /// Running background tasks reported by the agent itself (agy `task_count`).
+    reported_tasks: u16,
     review: bool,
 }
 
@@ -132,6 +136,16 @@ impl WorkTracker {
         changed
     }
 
+    /// Running subagents and asynchronous background tasks reported by agy's statusLine.
+    /// Returns whether what clients show changed.
+    pub fn set_agy_work(&mut self, subagents: u16, title: Option<String>, tasks: u16) -> bool {
+        let before = self.summary();
+        self.subagents = subagents;
+        self.subagent_title = (subagents > 0).then_some(title).flatten();
+        self.reported_tasks = tasks;
+        before != self.summary()
+    }
+
     /// Whether any command is still followed, so the host knows to keep checking.
     pub fn follows_processes(&self) -> bool {
         !self.running.is_empty()
@@ -158,13 +172,14 @@ impl WorkTracker {
             agents: u16::try_from(self.agents.len())
                 .unwrap_or(u16::MAX)
                 .saturating_add(self.subagents),
-            commands: count(Kind::Command),
+            commands: count(Kind::Command).saturating_add(self.reported_tasks),
             monitors: count(Kind::Monitor),
             agent_title: self
                 .agents
                 .iter()
                 .rev()
-                .find_map(|(_, title)| title.clone()),
+                .find_map(|(_, title)| title.clone())
+                .or_else(|| self.subagent_title.clone()),
         }
     }
 
@@ -312,5 +327,24 @@ mod tests {
             !WorkTracker::default().program_status(Agent::Claude, &review),
             "agy only"
         );
+    }
+
+    #[test]
+    fn agy_status_line_work_reports_subagents_and_tasks() {
+        let mut work = WorkTracker::default();
+        assert!(work.set_agy_work(2, Some("Codebase Researcher".into()), 1));
+        assert!(!work.set_agy_work(2, Some("Codebase Researcher".into()), 1));
+        assert_eq!(
+            work.summary(),
+            BackgroundWork {
+                agents: 2,
+                commands: 1,
+                monitors: 0,
+                agent_title: Some("Codebase Researcher".into()),
+            }
+        );
+        assert!(work.set_agy_work(0, Some("Stale".into()), 0));
+        assert!(work.summary().is_empty());
+        assert_eq!(work.summary().agent_title, None);
     }
 }

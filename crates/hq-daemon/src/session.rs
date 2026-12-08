@@ -445,6 +445,10 @@ impl Hosted {
         lock(&self.work).set_subagents(count)
     }
 
+    pub fn set_agy_work(&self, subagents: u16, title: Option<String>, tasks: u16) -> bool {
+        lock(&self.work).set_agy_work(subagents, title, tasks)
+    }
+
     /// What runs in the background and whether a plan waits for review.
     pub fn work(&self) -> (BackgroundWork, bool) {
         let work = lock(&self.work);

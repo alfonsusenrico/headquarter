@@ -3683,7 +3683,7 @@ fn agy_usage_comes_from_its_own_usage_command() {
     let mut env = TestEnv::new("agyusage");
     env.stub(
         "agy",
-        r#"[ "$1 $2 $3 $4" = "-p /usage --output-format json" ] || { sleep 30; exit 0; }
+        r#"[ "$1 $2" = "usage --json" ] || { sleep 30; exit 0; }
 pwd >> "$STUB_ARGS"
 echo '{"conversation_id":"","status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.58,"reset_time":"2100-01-01T00:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"2100-01-02T00:00:00Z"}]}]}}}'
 "#,
@@ -5485,7 +5485,7 @@ fn versioned_agy(version: &str, usage: &str) -> String {
     format!(
         r#"case "$1" in
   --version) echo "{version}" ;;
-  -p) echo '{usage}' ;;
+  usage|-p) echo '{usage}' ;;
   *) printf '\033]7501;state=idle:app=antigravity\007'; sleep 30 ;;
 esac
 "#
@@ -6297,4 +6297,123 @@ done"#;
         Some("conv-new"),
         "second live Codex session must not steal conv-new owned by first live session"
     );
+}
+
+#[test]
+fn agy_status_line_delivers_details_subagents_conversation_and_quota() {
+    let mut env = TestEnv::new("agystatus");
+    env.stub("agy", INTERACTIVE_STUB);
+    env.stub("claude", "exit 1");
+    env.stub("codex", "exit 1");
+    env.start_daemon();
+
+    let session = env.create(Agent::Agy);
+    let mut watcher = env.connect();
+    assert!(matches!(
+        watcher.request(&Request::Subscribe { usage: true }),
+        Response::Done
+    ));
+    watcher.send(&Request::FollowDetails {
+        session: Some(session.id.clone()),
+    });
+
+    let payload = r#"{
+        "email": "secret@example.com",
+        "conversation_title": "Private Prompt Title",
+        "transcript_path": "/Users/me/.gemini/secret.jsonl",
+        "conversation_id": "agy-conv-99",
+        "plan_tier": "Google AI Ultra",
+        "model": { "display_name": "Gemini 4 Neon (XHigh)" },
+        "context_window": {
+            "context_window_size": 1048576,
+            "used_percentage": 22.0,
+            "remaining_percentage": 78.0,
+            "total_input_tokens": 5000,
+            "total_output_tokens": 300
+        },
+        "cost": { "total_usd": 0.15 },
+        "subagents": [
+            { "name": "s1", "role": "Codebase Researcher", "status": "running" }
+        ],
+        "task_count": 2,
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.75, "reset_time": "2100-01-01T00:00:00Z" },
+            "3p-5h": { "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" }
+        }
+    }"#;
+    let mut helper = env
+        .command()
+        .args([
+            "hook-statusline",
+            "--agent",
+            "agy",
+            "--socket",
+            &env.host_dir().join("hooks.sock").to_string_lossy(),
+        ])
+        .env("HQ_SESSION", &session.id)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    helper
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let output = helper.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "without an owner status line, helper must emit empty stdout"
+    );
+
+    wait_until(
+        "agy session received conversation_id and background work",
+        || {
+            let row = env.session(&session.id);
+            row.agent_session_id.as_deref() == Some("agy-conv-99")
+                && row.background.agents == 1
+                && row.background.commands == 2
+                && row.background.agent_title.as_deref() == Some("Codebase Researcher")
+        },
+    );
+
+    let mut details_seen = false;
+    let mut usage_seen = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (!details_seen || !usage_seen) && Instant::now() < deadline {
+        match watcher.next_response() {
+            Response::DetailsChanged {
+                session: id,
+                details,
+            } if id == session.id && details.model.as_deref() == Some("Gemini 4 Neon (XHigh)") => {
+                assert_eq!(details.context_used_percent, Some(22.0));
+                assert_eq!(details.context_left_percent, Some(78.0));
+                assert_eq!(details.cost_usd, Some(0.15));
+                details_seen = true;
+            }
+            Response::UsageChanged { agents } => {
+                if let Some(agy) = agents.iter().find(|u| u.agent == Agent::Agy)
+                    && agy.windows.len() == 2
+                {
+                    assert_eq!(
+                        agy.account,
+                        Some(hq_protocol::Account::Subscription {
+                            plan: Some("Google AI Ultra".into())
+                        })
+                    );
+                    usage_seen = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(details_seen, "expected DetailsChanged for agy");
+    assert!(usage_seen, "expected UsageChanged for agy");
+
+    let log = env.log();
+    assert!(!log.contains("secret@example.com"));
+    assert!(!log.contains("Private Prompt Title"));
+    assert!(!log.contains("secret.jsonl"));
 }

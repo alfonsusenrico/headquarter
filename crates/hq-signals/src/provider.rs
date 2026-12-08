@@ -82,8 +82,8 @@ fn launch_codex(ctx: &LaunchContext<'_>, _owner: &OwnerSettings) -> LaunchSpec {
     codex::launch_spec(ctx.conversation)
 }
 
-fn launch_agy(ctx: &LaunchContext<'_>, _owner: &OwnerSettings) -> LaunchSpec {
-    agy::launch_spec(ctx.conversation)
+fn launch_agy(ctx: &LaunchContext<'_>, owner: &OwnerSettings) -> LaunchSpec {
+    agy::launch_spec(ctx, owner)
 }
 
 /// All hosted providers, in canonical UI display order matching [`Agent::ALL`].

@@ -218,7 +218,7 @@ mod tests {
     fn status_line_chains_the_owner_command() {
         let owner = OwnerSettings {
             claude_status_line: Some("bash ~/.claude/status.sh 'x'".into()),
-            claude_theme: None,
+            ..OwnerSettings::default()
         };
         let settings = settings(&spec(&owner));
         assert_eq!(
