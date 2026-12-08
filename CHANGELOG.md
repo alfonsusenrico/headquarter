@@ -2,6 +2,42 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.7.0 (2026-12-08)
+
+Protocol stays at 18 so `0.6.0` hosts, desktops, and phones remain compatible. Update your desktop
+app, servers, and Android app together to get the full set of sidebar, updater, daemon, and mobile
+fixes.
+
+- **Floating replied pills and background + unread status**: replaces the pinned Replied strip with
+  centered floating `↑ N replied` and `↓ N replied` pills that appear only when unread sessions (or
+  collapsed groups with unread replies) are scrolled off-screen; clicking a pill expands the group
+  if needed, scrolls to the nearest replied session, and opens it. Sessions that finish a main reply
+  while background work is still running now show a bold title, teal `background` label, and an
+  unread accent dot on the background glyph until viewed.
+- **Antigravity CLI (`agy 1.5+`) status line, subagents, and faster usage**: hosted `agy` sessions
+  now inject a per-session `--settings` status line (chaining your own `statusLine` if enabled and
+  never editing `~/.gemini`) to populate the pane header with model, context meter, and cost, track
+  running subagents and background tasks (`task_count`), bind conversation IDs immediately, and push
+  live quota windows and subscription tier without storing personal details. Standalone quota checks
+  now prefer `agy usage --json` (~3.7 s) with automatic fallback on older builds.
+- **Agent CLI updater and release notes**: hides the fallback **Update CLI…** button when no update
+  is detected, detects CLIs updated outside Headquarter on window activation, Usage open, and Usage
+  Refresh with zero idle polling (plus a 24-hour upstream TTL), checks real path writability before
+  `sudo` escalation with `PATH` preserved, fixes Linux PTY `EIO` exit handling, keeps keyboard focus
+  and paste/IME working inside the updater terminal, and renders inline `**bold**` and `` `code` ``
+  markdown cleanly in **What's new**.
+- **Daemon lifecycle, VT snapshots, and Codex rebind**: fixes live Claude sessions sticking in
+  dimmed `Inactive` after in-process `SessionEnd` hooks (`/clear`, `/compact`, `/resume`, `/fork`),
+  registers Claude's `Interrupt` hook, restricts moved-folder `Resume --cwd` to desktop clients,
+  moves Codex `/new` rollout rebinding off the PTY pump while preventing rollout theft across live
+  or external sessions, fixes VT catch-up snapshot alignment and lock order, cleans up Claude usage
+  probe process groups, and caches folder probes off hot broadcast paths.
+- **Mobile, Android, and backup security**: buffers interleaved remote frames during chunked session
+  list loading, hides **Resume Session** on Android when a session's folder moved (showing desktop
+  relocation steps instead), fixes the 45-second offline timer across cold starts and device sleep
+  (`ON_RESUME`), hardens `hq backup import` against symlink escapes and un-manifested databases,
+  validates `config.toml` in `hq doctor`, and updates `serde_json` to `1.0.157`.
+
 ## 0.6.0 (2026-12-05)
 
 Update your phone app, this computer and your servers together: this release moves to protocol 18

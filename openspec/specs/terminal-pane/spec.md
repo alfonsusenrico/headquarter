@@ -115,8 +115,8 @@ The system SHALL show above every session in the terminal pane a one-line header
 - **THEN** its header shows the title, the folder, the branch, the model, and the context used and left, and no cost
 
 #### Scenario: Antigravity session
-- **WHEN** an Antigravity CLI session is shown
-- **THEN** its header shows the title, the folder and the branch, with no empty or zero values in place of the details agy does not report to Headquarter
+- **WHEN** an Antigravity CLI session is shown and its status line reports model, positive context window, or cost
+- **THEN** its header shows the title, the folder, the branch, and the reported model, context used and left, and cost, omitting context percentages while the window size is zero
 
 #### Scenario: Narrow pane
 - **WHEN** the pane is too narrow for every item

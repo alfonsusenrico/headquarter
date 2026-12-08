@@ -61,7 +61,7 @@ The system's injected hook programs SHALL exit successfully, print nothing, and 
 The system SHALL keep the owner's existing hooks, notify program, and status line working in sessions it launches.
 
 #### Scenario: Owner has a custom status line
-- **WHEN** the owner's Claude settings define a status line command and a session is launched through the system
+- **WHEN** the owner's Claude or Antigravity CLI settings define an enabled status line command and a session is launched through the system
 - **THEN** the owner sees the same status line output as without the system
 
 #### Scenario: Owner has a Codex notify program
@@ -155,6 +155,10 @@ The system SHALL show "background" for a session at its prompt while work its ag
 #### Scenario: Claude background work after the turn
 - **WHEN** a Claude Code session ends its turn while a background agent and two background shell commands it started still run
 - **THEN** its row says "background", and its header shows "1 agent" and "2 shells" with the agent's title
+
+#### Scenario: Antigravity running subagents and background tasks
+- **WHEN** an Antigravity CLI session reports running subagents or background tasks through its per-session status line
+- **THEN** the host records those counts and the newest running subagent's role/name in the session's background work summary
 
 #### Scenario: The commands end
 - **WHEN** those commands' processes exit and the agent finishes

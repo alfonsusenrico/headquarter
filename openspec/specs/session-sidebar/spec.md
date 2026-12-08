@@ -80,11 +80,15 @@ The system SHALL offer an Open sessions window (the sidebar's command field, Cmd
 - **THEN** the command fails naming the unknown one and the sidebar is unchanged
 
 ### Requirement: Status by shape
-The system SHALL mark needs you, idle not read yet, and idle with glyphs differing in shape as well as colour: an amber ring, a filled speech bubble with a dot, an outlined speech bubble. Working and starting SHALL show their word in the accent colour with three dots lit in turn, and no glyph. Inactive SHALL show a crescent moon with a dimmed title and age. Idle-not-read-yet sessions SHALL have a bold title until seen.
+The system SHALL mark needs you, idle not read yet, and idle with distinct shapes and colours (amber ring, filled speech bubble with dot, outlined speech bubble), working and starting with accent text and three stepping dots, and inactive with a crescent moon and dimmed row. Unread sessions SHALL use a bold title until seen, and unread sessions with background work SHALL also keep the teal "background" label and an unread dot on the background glyph.
 
 #### Scenario: Finished while away
 - **WHEN** a sidebar session finishes a turn while another session is shown
 - **THEN** its row shows the filled speech bubble with a dot and a bold title
+
+#### Scenario: Finished with background work still running
+- **WHEN** a sidebar session finishes a main-agent reply while background work is still running
+- **THEN** its row shows a bold title, the teal "background" label, and the background glyph with an accent unread dot until opened and seen, then settles back to calm "background"
 
 #### Scenario: Seen
 - **WHEN** the owner opens that session in the terminal pane with the app focused
@@ -275,11 +279,11 @@ The system SHALL keep clicks on or around an open modal or dialog from reaching 
 - **THEN** the same modal stays open with both still ticked
 
 ### Requirement: Sidebar sections
-The system SHALL show, from top to bottom, the "New group" line, a "Needs you" section while any sidebar session needs the owner, a collapsible "Replied" strip while any sidebar session is idle not read yet, the owner's groups in order, and ungrouped sessions under "Ungrouped" when any exist. Each group header SHALL show its count as "1 session" or "N sessions". Sessions needing the owner or unread SHALL also remain in their group or ungrouped list.
+The system SHALL show, from top to bottom, "New group", a "Needs you" section while any session needs the owner, the owner's groups in order (each showing "1 session" or "N sessions"), and "Ungrouped" when any exist. Unread replies SHALL NOT use a pinned top strip; centered floating top or bottom pills SHALL appear only when unread rows or collapsed groups with unread replies sit off-screen.
 
 #### Scenario: Nothing needs the owner
-- **WHEN** no sidebar session needs the owner or is unread
-- **THEN** the sidebar has no "Needs you" or "Replied" section and starts with the first group
+- **WHEN** no sidebar session needs the owner
+- **THEN** the sidebar has no "Needs you" section and starts with the first group
 
 #### Scenario: Permission prompt in a group
 - **WHEN** a session in the group "Backend" asks for permission
@@ -289,13 +293,13 @@ The system SHALL show, from top to bottom, the "New group" line, a "Needs you" s
 - **WHEN** the owner answers that prompt and the agent resumes work
 - **THEN** the session leaves "Needs you" and stays under "Backend" showing working, above the sessions that are not working
 
-#### Scenario: Unread reply in a long list
-- **WHEN** a session in a group finishes a turn while another session is shown
-- **THEN** it appears in the collapsible "Replied" strip above the groups and leaves the strip once opened and read
+#### Scenario: Unread reply visible in the list
+- **WHEN** a session finishes a turn and its row is currently visible inside the sidebar viewport
+- **THEN** its row shows the bold title and unread glyph in place, and no floating replied pill appears
 
-#### Scenario: Collapsing Replied
-- **WHEN** five sessions have unread replies and the owner clicks the "Replied" header
-- **THEN** the strip folds to a single header row showing "Replied 5" so groups stay in view
+#### Scenario: Unread replies scrolled off-screen
+- **WHEN** one or more unread sessions (or collapsed groups with unread sessions) are scrolled above or below the sidebar viewport
+- **THEN** a centered floating pill ("↑ N replied" at the top or "↓ N replied" at the bottom) appears, and clicking it scrolls to and opens the nearest off-screen replied session in that direction
 
 #### Scenario: No groups yet
 - **WHEN** the owner has made no groups
