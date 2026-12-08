@@ -583,6 +583,8 @@ impl EntityInputHandler for AgentUpdateModal {
         if matches!(self.state, RunState::Running) && !text.is_empty() {
             self.write_pty(text.as_bytes());
         }
+        #[cfg(windows)]
+        let _ = text;
         cx.notify();
     }
 
