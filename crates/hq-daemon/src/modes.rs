@@ -83,7 +83,13 @@ impl Perform for ModeState {
             let Some(&mode) = param.first() else {
                 continue;
             };
-            if let Some(index) = TRACKED.iter().position(|&(tracked, _)| tracked == mode) {
+            if action == 'l' && matches!(mode, 47 | 1047 | 1049) {
+                for (index, &(tracked, _)) in TRACKED.iter().enumerate() {
+                    if matches!(tracked, 47 | 1047 | 1049) {
+                        self.set[index] = Some(false);
+                    }
+                }
+            } else if let Some(index) = TRACKED.iter().position(|&(tracked, _)| tracked == mode) {
                 self.set[index] = Some(action == 'h');
             }
         }
@@ -111,6 +117,11 @@ mod tests {
         assert!(!modes.alternate_screen(), "left again");
         modes.observe(b"\x1b[?47h");
         assert!(modes.alternate_screen(), "the older form too");
+        modes.observe(b"\x1b[?1049l");
+        assert!(
+            !modes.alternate_screen(),
+            "leaving via another alt-screen code clears all alt-screen flags"
+        );
     }
 
     fn preamble_after(chunks: &[&[u8]]) -> String {

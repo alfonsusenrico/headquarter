@@ -52,7 +52,7 @@ impl Host {
         let marked: Vec<SessionInfo> = rows
             .into_iter()
             .filter(|row| row.sidebar_added_at.is_some() && row.interrupted_at.is_some())
-            .map(|row| self.describe(row))
+            .map(|row| self.describe_with_folder(row, true))
             .collect();
         let order = start_order(&marked, &groups);
         lock(&self.starts.pending).extend(order.iter().cloned());

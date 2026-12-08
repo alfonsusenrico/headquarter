@@ -78,6 +78,7 @@ impl WorkTracker {
                 // Clearing the root record clears every record (Program Status 0.4).
                 if status.state == ProgramState::Clear {
                     self.agents.clear();
+                    self.pending.clear();
                 }
             }
         }
@@ -87,13 +88,30 @@ impl WorkTracker {
     /// Takes in a Claude Code hook payload; `children` lists the agent's processes now and
     /// is called only for background calls. Returns whether anything shown changed.
     pub fn hook(&mut self, raw: &Value, children: impl FnOnce() -> HashSet<u32>) -> bool {
+        let event = raw.get("hook_event_name").and_then(Value::as_str);
+        match event {
+            Some("Stop" | "StopFailure" | "Interrupt" | "SessionEnd") => {
+                self.pending.clear();
+                return false;
+            }
+            Some("SessionStart")
+                if matches!(
+                    raw.get("source").and_then(Value::as_str),
+                    Some("clear" | "compact" | "resume" | "fork")
+                ) =>
+            {
+                self.pending.clear();
+                return false;
+            }
+            _ => {}
+        }
         let Some(kind) = background_kind(raw) else {
             return false;
         };
         let Some(call) = raw.get("tool_use_id").and_then(Value::as_str) else {
             return false;
         };
-        match raw.get("hook_event_name").and_then(Value::as_str) {
+        match event {
             Some("PreToolUse") => {
                 self.pending.insert(call.to_owned(), (kind, children()));
                 false
@@ -311,6 +329,31 @@ mod tests {
         assert!(
             !WorkTracker::default().program_status(Agent::Claude, &review),
             "agy only"
+        );
+    }
+
+    #[test]
+    fn pending_background_calls_clear_on_turn_end_and_interrupt() {
+        let mut work = WorkTracker::default();
+        let pre = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "t1",
+            "tool_input": {"command": "x", "run_in_background": true}});
+        let stop = json!({"hook_event_name": "Stop"});
+        let interrupt = json!({"hook_event_name": "Interrupt"});
+        let post = json!({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "t1",
+            "tool_input": {"command": "x", "run_in_background": true}});
+
+        work.hook(&pre, || HashSet::from([10]));
+        work.hook(&stop, HashSet::new);
+        assert!(
+            !work.hook(&post, || HashSet::from([10, 20])),
+            "orphaned PreToolUse must not linger after Stop"
+        );
+
+        work.hook(&pre, || HashSet::from([10]));
+        work.hook(&interrupt, HashSet::new);
+        assert!(
+            !work.hook(&post, || HashSet::from([10, 21])),
+            "orphaned PreToolUse must not linger after Interrupt"
         );
     }
 }

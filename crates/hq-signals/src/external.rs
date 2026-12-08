@@ -516,18 +516,100 @@ fn is_background_service(agent: Agent, args: &[String], exe: Option<&Path>) -> b
             || exe.is_some_and(|exe| exe.to_string_lossy().contains("app-server-daemon")))
 }
 
+/// Metadata-only cache of recent Codex rollout headers (`cwd`, `session_id`, `modified`).
+/// Reads only line 1 (`session_meta`) when a file's mtime or size changes, avoiding 512 KiB
+/// tail reads on hot session refresh paths.
+#[derive(Default)]
+pub struct RolloutMetaCache {
+    known: HashMap<PathBuf, (SystemTime, u64, RolloutMeta)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RolloutMeta {
+    cwd: String,
+    session_id: Option<String>,
+    modified: u64,
+}
+
+impl RolloutMetaCache {
+    /// Returns candidate Codex conversation ids for `cwd` modified at or after
+    /// `started_at_secs - 60`, ordered newest-modified first.
+    pub fn candidates_for(
+        &mut self,
+        sessions_dir: &Path,
+        cwd: &str,
+        started_at_secs: u64,
+    ) -> Vec<String> {
+        let cutoff = SystemTime::now()
+            .checked_sub(ROLLOUT_LOOKBACK)
+            .unwrap_or(UNIX_EPOCH);
+        let mut files = Vec::new();
+        collect_files(sessions_dir, &mut files, &|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("rollout-"))
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+        });
+        let mut current = HashMap::new();
+        let mut matched: Vec<(u64, String)> = Vec::new();
+        for path in files {
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            if modified < cutoff {
+                continue;
+            }
+            let len = metadata.len();
+            let entry = match self.known.remove(&path) {
+                Some((seen, prev_len, meta)) if seen == modified && prev_len == len => meta,
+                _ => {
+                    let Some((rollout_cwd, session_id)) = rollout_meta(&path) else {
+                        continue;
+                    };
+                    RolloutMeta {
+                        cwd: rollout_cwd,
+                        session_id,
+                        modified: unix_secs(modified),
+                    }
+                }
+            };
+            if entry.cwd == cwd
+                && entry.modified + 60 >= started_at_secs
+                && let Some(id) = &entry.session_id
+            {
+                matched.push((entry.modified, id.clone()));
+            }
+            current.insert(path, (modified, len, entry));
+        }
+        self.known = current;
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut out = Vec::with_capacity(matched.len());
+        for (_, id) in matched {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Looks up candidate Codex conversations under the standard Codex home folder.
+    pub fn candidates_in_home(&mut self, cwd: &str, started_at_secs: u64) -> Vec<String> {
+        let Some(dir) = paths::codex_home().map(|home| home.join("sessions")) else {
+            return Vec::new();
+        };
+        self.candidates_for(&dir, cwd, started_at_secs)
+    }
+}
+
 /// The Codex conversation (thread) id of a session started in `cwd` at
-/// `started_at_secs`, matched by folder and time from Codex's rollout files.
+/// `started_at_secs`, matched by folder and time from Codex's rollout metadata.
 pub fn codex_conversation(cwd: &str, started_at_secs: u64) -> Option<String> {
-    let rollouts = codex_rollouts(&paths::codex_home()?.join("sessions"), &mut HashMap::new());
-    let process = AgentProcess {
-        agent: Agent::Codex,
-        pid: 0,
-        cwd: Some(cwd.to_owned()),
-        started_at: started_at_secs,
-        conversation: None,
-    };
-    codex_session(&process, &rollouts).session_id
+    RolloutMetaCache::default()
+        .candidates_in_home(cwd, started_at_secs)
+        .into_iter()
+        .next()
 }
 
 /// The agy conversation created at or after `started_at_secs`, when exactly one was.
@@ -1020,5 +1102,31 @@ mod tests {
         let groups = by_folder(&sessions);
         assert_eq!(groups["/a"].len(), 2);
         assert_eq!(groups["(unknown)"].len(), 1);
+    }
+
+    #[test]
+    fn rollout_meta_cache_returns_candidates_without_tail_reads() {
+        let dir = std::env::temp_dir().join(format!("rollout-meta-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("rollout-a.jsonl");
+        let b = dir.join("rollout-b.jsonl");
+        std::fs::write(
+            &a,
+            "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/w\",\"session_id\":\"conv-a\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &b,
+            "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/w\",\"session_id\":\"conv-b\"}}\n",
+        )
+        .unwrap();
+        let mut cache = RolloutMetaCache::default();
+        let candidates = cache.candidates_for(&dir, "/w", 0);
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.contains(&"conv-a".to_owned()));
+        assert!(candidates.contains(&"conv-b".to_owned()));
+        assert!(cache.candidates_for(&dir, "/other", 0).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
