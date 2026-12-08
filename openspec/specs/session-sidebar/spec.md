@@ -192,11 +192,15 @@ The system SHALL let the owner rename a sidebar session by clicking the title of
 - **THEN** no tooltip appears; the folder is shown in the session header
 
 ### Requirement: Keyboard navigation
-The system SHALL let the owner move through the sidebar, open sessions, collapse groups, open "Add sessions", and jump to the next session needing them using the keyboard alone, without taking keys the agents use. No key SHALL close or remove a session.
+The system SHALL let the owner move through the sidebar, open sessions, collapse groups, open "Add sessions", and jump to the next session needing them or the next unread reply using the keyboard alone, without taking keys the agents use. No key SHALL close or remove a session.
 
 #### Scenario: Jump to the next session needing you
 - **WHEN** two sessions need the owner and the owner presses the jump shortcut twice
 - **THEN** the first and then the second of them is shown in the terminal pane
+
+#### Scenario: Jump to the next unread reply
+- **WHEN** two sessions have unread replies and the owner presses Cmd-K (Ctrl-Shift-K on Linux or Windows)
+- **THEN** the newest unread reply opens in the terminal pane and marks read
 
 #### Scenario: Linux shortcuts
 - **WHEN** the owner presses Ctrl-N or Ctrl-J in a terminal pane on Linux
@@ -233,7 +237,7 @@ The system SHALL let the owner resize the sidebar by dragging the divider, with 
 - **THEN** the sidebar narrows continuously under the pointer, is drawn as the rail once narrower than 180 pixels, and on release eases to the 56 pixel rail
 
 ### Requirement: Icon rail
-The system SHALL collapse the sidebar to an icon rail when it is dragged narrower than 180 pixels, when the divider is double-clicked, or with Cmd-B (Ctrl-Shift-B on Linux), and SHALL show in the rail every sidebar session as its agent's mark alone, centred, with an amber ring when it needs the owner, sessions needing the owner first, collapsed groups as chips, and the usage ring nearest its limit, which opens every agent's usage.
+The system SHALL collapse the sidebar to an icon rail when dragged narrower than 180 px, double-clicked, or toggled with Cmd-B (Ctrl-Shift-B on Linux), showing every sidebar session as its agent's mark with an amber ring when needing the owner and a steady accent dot when unread, needs-you sessions first, collapsed groups as chips (with amber or accent dots), and the usage ring nearest its limit.
 
 #### Scenario: Snapped to the rail
 - **WHEN** the owner drags the divider to 150 pixels and releases it
@@ -242,6 +246,10 @@ The system SHALL collapse the sidebar to an icon rail when it is dragged narrowe
 #### Scenario: Needs you in the rail
 - **WHEN** a session needs the owner while the rail is shown
 - **THEN** its mark is listed first with an amber ring, and hovering it shows its title and folder
+
+#### Scenario: Unread reply in the rail
+- **WHEN** a session has an unread reply while the rail is shown
+- **THEN** its mark (or its collapsed group's chip) shows a steady accent dot without duplicating rows
 
 #### Scenario: Usage from the rail
 - **WHEN** the owner clicks the rail's usage ring
@@ -267,11 +275,11 @@ The system SHALL keep clicks on or around an open modal or dialog from reaching 
 - **THEN** the same modal stays open with both still ticked
 
 ### Requirement: Sidebar sections
-The system SHALL show, from top to bottom, the "New group" line, a "Needs you" section only while a sidebar session needs the owner, the owner's groups in the owner's order, and the sidebar sessions in no group under an "Ungrouped" label only when there are any. Each group header SHALL show the group's session count as "1 session" or "N sessions". A session needing the owner SHALL be listed both in "Needs you" and in its group or the ungrouped list.
+The system SHALL show, from top to bottom, the "New group" line, a "Needs you" section while any sidebar session needs the owner, a collapsible "Replied" strip while any sidebar session is idle not read yet, the owner's groups in order, and ungrouped sessions under "Ungrouped" when any exist. Each group header SHALL show its count as "1 session" or "N sessions". Sessions needing the owner or unread SHALL also remain in their group or ungrouped list.
 
 #### Scenario: Nothing needs the owner
-- **WHEN** no sidebar session needs the owner
-- **THEN** the sidebar has no "Needs you" section and starts with the first group
+- **WHEN** no sidebar session needs the owner or is unread
+- **THEN** the sidebar has no "Needs you" or "Replied" section and starts with the first group
 
 #### Scenario: Permission prompt in a group
 - **WHEN** a session in the group "Backend" asks for permission
@@ -280,6 +288,14 @@ The system SHALL show, from top to bottom, the "New group" line, a "Needs you" s
 #### Scenario: Answered
 - **WHEN** the owner answers that prompt and the agent resumes work
 - **THEN** the session leaves "Needs you" and stays under "Backend" showing working, above the sessions that are not working
+
+#### Scenario: Unread reply in a long list
+- **WHEN** a session in a group finishes a turn while another session is shown
+- **THEN** it appears in the collapsible "Replied" strip above the groups and leaves the strip once opened and read
+
+#### Scenario: Collapsing Replied
+- **WHEN** five sessions have unread replies and the owner clicks the "Replied" header
+- **THEN** the strip folds to a single header row showing "Replied 5" so groups stay in view
 
 #### Scenario: No groups yet
 - **WHEN** the owner has made no groups
@@ -382,11 +398,15 @@ The system SHALL put every new session, and every session added from Open sessio
 - **THEN** it is listed in the ungrouped list
 
 ### Requirement: Collapsible groups
-The system SHALL let the owner collapse and expand groups and SHALL remember collapsed groups across restarts, while still counting what needs the owner.
+The system SHALL let the owner collapse and expand groups and SHALL remember collapsed groups across restarts, while still indicating sessions that need the owner or have unread replies.
 
 #### Scenario: Collapsed group needs the owner
 - **WHEN** a group is collapsed and one of its sessions starts needing the owner
 - **THEN** that session appears in the "Needs you" section, the collapsed header shows an amber dot that fades in and out and an amber bar on its left edge, and the header's tooltip says "1 needs you"
+
+#### Scenario: Collapsed group has unread replies
+- **WHEN** a group is collapsed, none of its sessions need the owner, and two have unread replies
+- **THEN** the collapsed header shows a steady accent dot and left bar with a tooltip saying "2 unread", without adding animation frames
 
 #### Scenario: Reduced motion
 - **WHEN** the operating system asks for reduced motion and a collapsed group needs the owner
@@ -631,3 +651,10 @@ The New session window's folder field SHALL start empty, with a hint that an emp
 #### Scenario: Starting in the home folder
 - **WHEN** the owner presses Cmd-N, leaves the field empty and presses Enter on "Open here"
 - **THEN** a session starts in the home folder
+
+### Requirement: Opt-in moved folder visibility and recovery
+Open Sessions SHALL hide sessions whose folder no longer exists by default and SHALL offer an opt-in toggle to reveal them tagged as "Moved"; the inactive session pane SHALL use the host's `folder_exists` flag and offer "Locate folder…" for Codex and Antigravity sessions on a local host while explaining Claude Code's path lock.
+
+#### Scenario: Revealing moved sessions in Open Sessions
+- **WHEN** past conversations exist whose original folders were moved or renamed
+- **THEN** they are hidden by default in Open Sessions and appear tagged "Moved" once the owner enables "Show moved folders"
