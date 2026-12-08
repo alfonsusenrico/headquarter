@@ -1,13 +1,13 @@
 [package]
 name = "hq-signals"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-hq-discovery = { version = "0.6.0", path = "../hq-discovery" }
+hq-discovery = { version = "0.7.0", path = "../hq-discovery" }
 jiff = "0.2"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }

@@ -5892,10 +5892,14 @@ fn subscribed_usage_request_does_not_block_on_slow_codex_read() {
         Response::Done
     ));
     let started = std::time::Instant::now();
-    assert!(matches!(
-        conn.request(&Request::Usage {}),
-        Response::Usage { .. }
-    ));
+    conn.send(&Request::Usage {});
+    loop {
+        match conn.next_response() {
+            Response::Usage { .. } => break,
+            Response::UsageChanged { .. } => continue,
+            other => panic!("unexpected response to subscribed Usage: {other:?}"),
+        }
+    }
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "subscribed Usage blocked for {:?}",

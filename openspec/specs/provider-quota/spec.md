@@ -135,6 +135,10 @@ The system SHALL show, with each agent's usage, whether its limits belong to a s
 - **WHEN** Codex's `account/read` reports an API key account
 - **THEN** Codex's usage says "API key"
 
+#### Scenario: Antigravity subscription tier from status line
+- **WHEN** a hosted Antigravity CLI session reports `plan_tier` and `quota` buckets in its status line
+- **THEN** Antigravity's usage shows the reported windows and subscription tier without storing or logging the owner's email
+
 #### Scenario: Agent reports no account
 - **WHEN** an agent offers no account information
 - **THEN** its usage shows no account words
