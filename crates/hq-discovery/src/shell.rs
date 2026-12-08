@@ -93,7 +93,7 @@ pub fn path_from_shell(shell: &Path, timeout: Duration) -> Option<String> {
     (!path.is_empty()).then(|| path.to_owned())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     #[test]
     fn an_agent_runs_with_its_own_folder_first_then_the_login_path() {

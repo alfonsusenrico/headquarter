@@ -93,7 +93,7 @@ Where a standard differs from defaults:
 
 - `database`: bundled SQLite (`rusqlite`), not PostgreSQL (single-user local index); tests run real SQLite; startup migrations run under the single-instance lock with checksum verification.
 - `deployed`: desktop app serving no HTTP requests (event logs only); rollback fixes forward (`## Release`).
-- Checks: `./scripts/check` runs locally before every push (owner, 2026-10-21). Hosted PR checks: `windows.yml` (client crates on Windows) and `release.yml` (`dist` on tags). Not covered: secret history scan (review diffs for secrets).
+- Checks: `./scripts/check` runs locally before every push (owner, 2026-10-21). Hosted PR checks: `linux.yml` (workspace on Ubuntu), `windows.yml` (client crates on Windows), and `release.yml` (`dist` on tags). Not covered: secret history scan (review diffs for secrets).
 - Dependencies: `deny.toml` checks `unmaintained` for workspace direct dependencies only, because GPUI's tree carries unmaintained transitive crates (2026-10-20).
 
 ## Release
