@@ -14,11 +14,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use hq_protocol::{AgentCheck, CheckResult};
+use hq_signals::adapters;
 use hq_signals::event::Agent;
 use hq_signals::now_ms;
 use hq_signals::quota::{self, QuotaReport};
 use hq_signals::scanner::{PROGRAM_STATUS_SUPPORT_REPLY, Scanner, TerminalSignal};
-use hq_signals::{adapters, external};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 use super::claude_usage::{self, Screen};
@@ -136,9 +136,7 @@ impl Host {
     pub(super) fn agent_check_loop(self: Arc<Self>) {
         thread::sleep(self.agent_check_interval * 2);
         loop {
-            if self.login_path_settled.load(Ordering::SeqCst)
-                && !self.stopping.load(Ordering::SeqCst)
-            {
+            if self.login_path_is_settled() && !self.stopping.load(Ordering::SeqCst) {
                 self.check_new_versions();
             }
             thread::sleep(self.agent_check_interval);
@@ -389,9 +387,10 @@ fn reports_at_start(agent: Agent, program: &Path, args: &[&str], folder: &Path) 
         (Ok(reader), Ok(writer)) => watch_start(reader, writer),
         (Err(error), _) | (_, Err(error)) => Start::NotStarted(format!("pty: {error}")),
     };
-    // Send SIGHUP without portable-pty's 200 ms SIGKILL so EXIT_WAIT runs before force_kill.
+    // Signal the PTY process group with SIGHUP without portable-pty's 200 ms SIGKILL so
+    // wrapper scripts and their child processes observe EXIT_WAIT before force_kill.
     if let Some(pid) = child.process_id() {
-        let _ = external::hangup(pid);
+        super::hangup_group(pid);
     } else {
         let _ = child.clone_killer().kill();
     }
@@ -403,7 +402,7 @@ fn reports_at_start(agent: Agent, program: &Path, args: &[&str], folder: &Path) 
         thread::sleep(Duration::from_millis(50));
     }
     if let Some(pid) = child.process_id() {
-        external::force_kill(pid);
+        super::force_kill_group(pid);
     }
     let _ = child.wait();
     start

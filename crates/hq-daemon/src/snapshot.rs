@@ -116,11 +116,18 @@ impl TerminalBuffer {
             return bytes;
         };
 
-        let last_row = last_content_line.unwrap_or(0).max(cursor_line);
+        let start = first.min(0);
+        // When scrollback exists (`start < 0`), emit through the bottom of the viewport so
+        // lines `-start..0` scroll into scrollback and `Line(0)` aligns with viewport row 0.
+        let last_row = if start < 0 {
+            screen_lines.saturating_sub(1)
+        } else {
+            last_content_line.unwrap_or(0).max(cursor_line)
+        };
         let mut out = String::with_capacity(4096);
         let mut active = Style::default();
 
-        for row_idx in first..=last_row {
+        for row_idx in start..=last_row {
             let row = &grid[Line(row_idx)];
             let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
             let len = if wrapped {
@@ -150,12 +157,22 @@ impl TerminalBuffer {
                 }
             }
 
-            if row_idx < last_row && !wrapped {
-                if active != Style::default() {
-                    out.push_str("\x1b[0m");
-                    active = Style::default();
+            if row_idx < last_row {
+                // Only rely on autowrap when the continuation row actually emits cells; if
+                // it is blank, pending-wrap would otherwise stay on `row_idx` and lose a row.
+                let next_has_content = wrapped && {
+                    let next_row = &grid[Line(row_idx + 1)];
+                    let next_wrapped =
+                        cols > 0 && next_row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+                    next_wrapped || row_content_len(next_row, cols) > 0
+                };
+                if !next_has_content {
+                    if active != Style::default() {
+                        out.push_str("\x1b[0m");
+                        active = Style::default();
+                    }
+                    out.push_str("\r\n");
                 }
-                out.push_str("\r\n");
             }
         }
 
@@ -452,5 +469,62 @@ mod tests {
         assert!(!text.contains("fullscreen body"));
         assert!(text.contains("\x1b[?1049h"));
         assert!(text.contains("\x1b[?2004h"));
+    }
+
+    #[test]
+    fn leading_blank_viewport_rows_preserve_vertical_position() {
+        let mut buf = TerminalBuffer::new();
+        buf.resize(40, 10);
+        // Move to row 4 (1-based), write content, then place cursor on row 1, col 5.
+        buf.feed(b"\x1b[4;1Hhello\x1b[1;5H");
+        let snap = buf.snapshot(&Modes::new());
+
+        let mut dst = TerminalBuffer::new();
+        dst.resize(40, 10);
+        dst.feed(&snap);
+        let grid = dst.term.grid();
+        assert_eq!(grid[Line(0)][Column(0)].c, ' ');
+        assert_eq!(grid[Line(3)][Column(0)].c, 'h');
+        assert_eq!(grid.cursor.point.line, Line(0));
+        assert_eq!(grid.cursor.point.column, Column(4));
+    }
+
+    #[test]
+    fn history_with_blank_lower_viewport_aligns_viewport_and_cursor() {
+        let mut buf = TerminalBuffer::new();
+        buf.resize(40, 6);
+        // Push 4 lines into scrollback (10 lines total on a 6-row viewport), then clear lower
+        // rows and park cursor on viewport row 1 (0-based), col 3.
+        for i in 0..10 {
+            buf.feed(format!("line-{i}\r\n").as_bytes());
+        }
+        buf.feed(b"\x1b[3;1H\x1b[J\x1b[2;4H");
+        let snap = buf.snapshot(&Modes::new());
+
+        let mut dst = TerminalBuffer::new();
+        dst.resize(40, 6);
+        dst.feed(&snap);
+        let grid = dst.term.grid();
+        assert_eq!(grid.cursor.point.line, Line(1));
+        assert_eq!(grid.cursor.point.column, Column(3));
+        let top_text: String = (0..6).map(|c| grid[Line(0)][Column(c)].c).collect();
+        assert_eq!(top_text, "line-5");
+    }
+
+    #[test]
+    fn wrapped_row_before_blank_continuation_keeps_cursor_row() {
+        let mut buf = TerminalBuffer::new();
+        buf.resize(10, 6);
+        // Fill row 0 completely, wrap one char onto row 1, then erase row 1 leaving WRAPLINE
+        // set on row 0 while row 1 is blank and cursor sits on row 1, col 0.
+        buf.feed(b"0123456789X\x1b[2K\r");
+        let snap = buf.snapshot(&Modes::new());
+
+        let mut dst = TerminalBuffer::new();
+        dst.resize(10, 6);
+        dst.feed(&snap);
+        let grid = dst.term.grid();
+        assert_eq!(grid.cursor.point.line, Line(1));
+        assert_eq!(grid.cursor.point.column, Column(0));
     }
 }

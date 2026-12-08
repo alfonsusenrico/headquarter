@@ -1,20 +1,26 @@
 //! Workspace backup/migration (`hq backup export` / `hq backup import`) and machine health
 //! diagnostics (`hq doctor`), keeping agent home folders untouched (`add-hq-backup-migration`).
 
-use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use hq_daemon::paths::HostPaths;
-use hq_store::backup::{export_snapshot, inspect_db, remap_cwds, sha256_file};
+use hq_store::backup::{
+    clear_remote_devices, export_snapshot, inspect_db, remap_cwds, sha256_file,
+};
 use serde::{Deserialize, Serialize};
 
 const MANIFEST_VERSION: u32 = 1;
 const REMOTE_KEY_NAME: &str = "remote.key";
+const DOCTOR_HELP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Subcommand)]
 pub enum BackupCommand {
@@ -62,9 +68,10 @@ impl StagingDir {
         let stamp = jiff::Timestamp::now().as_nanosecond();
         let path =
             std::env::temp_dir().join(format!("hq-backup-{label}-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&path)
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
             .with_context(|| format!("cannot create staging folder {}", path.display()))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
         Ok(StagingDir(path))
     }
 
@@ -145,8 +152,7 @@ fn export(paths: &HostPaths, output: &Path, include_keys: bool) -> Result<ExitCo
         let key_path = paths.dir.join(REMOTE_KEY_NAME);
         if key_path.is_file() {
             let staged_key = stage.path().join(REMOTE_KEY_NAME);
-            std::fs::copy(&key_path, &staged_key)?;
-            std::fs::set_permissions(&staged_key, std::fs::Permissions::from_mode(0o600))?;
+            copy_private_file(&key_path, &staged_key)?;
             files.insert(REMOTE_KEY_NAME.to_owned(), sha256_file(&staged_key)?);
             keys_included = true;
         }
@@ -170,10 +176,17 @@ fn export(paths: &HostPaths, output: &Path, include_keys: bool) -> Result<ExitCo
         std::fs::create_dir_all(parent)?;
     }
     let abs_output = absolutize(output)?;
+    // When exporting private keys, build the archive inside the 0700 staging folder and
+    // pre-create the destination with 0600 so key material is never briefly world-readable.
+    let tar_target = if keys_included {
+        stage.path().join(".archive.tar.gz")
+    } else {
+        abs_output.clone()
+    };
 
     let mut tar_args: Vec<String> = vec![
         "-czf".into(),
-        abs_output.to_string_lossy().into_owned(),
+        tar_target.to_string_lossy().into_owned(),
         "-C".into(),
         stage.path().to_string_lossy().into_owned(),
         "manifest.json".into(),
@@ -189,7 +202,7 @@ fn export(paths: &HostPaths, output: &Path, include_keys: bool) -> Result<ExitCo
         bail!("`tar` failed while creating {}", output.display());
     }
     if keys_included {
-        std::fs::set_permissions(&abs_output, std::fs::Permissions::from_mode(0o600))?;
+        copy_private_file(&tar_target, &abs_output)?;
         eprintln!(
             "Warning: {} contains your private pairing key; keep it private and delete it after migration.",
             output.display()
@@ -233,6 +246,22 @@ fn import(
     }
 
     let abs_archive = absolutize(archive)?;
+    // Inspect entry types before extraction so symlinks, hardlinks, FIFOs, and device nodes
+    // are rejected before `tar -xzf` touches disk.
+    let verbose_list = Command::new("tar")
+        .args(["-tvzf"])
+        .arg(&abs_archive)
+        .output()
+        .context("failed to inspect backup archive types with `tar`")?;
+    if !verbose_list.status.success() {
+        bail!(
+            "could not read {}: {}",
+            archive.display(),
+            String::from_utf8_lossy(&verbose_list.stderr).trim()
+        );
+    }
+    validate_archive_types(&String::from_utf8_lossy(&verbose_list.stdout))?;
+
     let list = Command::new("tar")
         .args(["-tzf"])
         .arg(&abs_archive)
@@ -265,8 +294,12 @@ fn import(
         bail!("`tar` failed extracting {}", archive.display());
     }
 
-    let manifest_text = std::fs::read_to_string(stage.path().join("manifest.json"))
-        .context("archive is missing manifest.json")?;
+    let manifest_path = stage.path().join("manifest.json");
+    if !is_regular_file_no_follow(&manifest_path) {
+        bail!("archive is missing regular file manifest.json");
+    }
+    let manifest_text =
+        std::fs::read_to_string(&manifest_path).context("archive is missing manifest.json")?;
     let manifest: Manifest =
         serde_json::from_str(&manifest_text).context("invalid manifest.json")?;
     if manifest.schema_version != MANIFEST_VERSION {
@@ -276,13 +309,22 @@ fn import(
         );
     }
 
+    // Verify every extracted file on disk is a regular file (never a symlink) and is declared
+    // in manifest.json so un-manifested files cannot bypass SHA-256 verification.
+    let extracted_files = collect_staged_regular_files(stage.path())?;
+    for rel in &extracted_files {
+        if rel != "manifest.json" && !manifest.files.contains_key(rel) {
+            bail!("archive contains unexpected un-manifested file `{rel}`");
+        }
+    }
+
     for (rel, expected_sha) in &manifest.files {
         if !is_allowed_entry(rel) {
             bail!("manifest lists disallowed entry `{rel}`");
         }
         let path = stage.path().join(rel);
-        if !path.is_file() {
-            bail!("archive is missing file `{rel}` listed in manifest.json");
+        if !is_regular_file_no_follow(&path) {
+            bail!("archive is missing regular file `{rel}` listed in manifest.json");
         }
         let actual_sha = sha256_file(&path)?;
         if &actual_sha != expected_sha {
@@ -290,16 +332,7 @@ fn import(
         }
     }
 
-    let staged_db = stage.path().join("state.db");
-    let mut remapped_count = 0usize;
-    let stats = if staged_db.is_file() {
-        let stats = inspect_db(&staged_db).context("SQLite backup failed integrity check")?;
-        remapped_count = remap_cwds(&staged_db, &remaps)?;
-        Some(stats)
-    } else {
-        None
-    };
-
+    let has_db = manifest.files.contains_key("state.db");
     let themes_count = manifest
         .files
         .keys()
@@ -308,6 +341,21 @@ fn import(
     let has_config = manifest.files.contains_key("config.toml");
     let has_key = manifest.files.contains_key(REMOTE_KEY_NAME);
     let restore_key = has_key && include_keys;
+
+    let staged_db = stage.path().join("state.db");
+    let mut remapped_count = 0usize;
+    let stats = if has_db {
+        let mut stats = inspect_db(&staged_db).context("SQLite backup failed integrity check")?;
+        if !restore_key {
+            let cleared = clear_remote_devices(&staged_db)
+                .context("failed to strip paired devices from staged backup")?;
+            stats.devices = stats.devices.saturating_sub(cleared);
+        }
+        remapped_count = remap_cwds(&staged_db, &remaps)?;
+        Some(stats)
+    } else {
+        None
+    };
 
     if dry_run {
         println!(
@@ -330,19 +378,62 @@ fn import(
         return Ok(ExitCode::SUCCESS);
     }
 
-    if !force && paths.database.exists() && staged_db.is_file() {
-        bail!(
-            "{} already exists; pass `--force` to overwrite it (back it up first with `hq backup export`)",
-            paths.database.display()
-        );
+    ensure_private_dir(&paths.dir)?;
+    let _host_lock = acquire_import_lock(paths)?;
+
+    if !force {
+        let mut existing = Vec::new();
+        if has_db && paths.database.exists() {
+            existing.push(paths.database.display().to_string());
+        }
+        if has_config
+            && let Some(cfg_dest) = hq_config::settings_path()
+            && cfg_dest.exists()
+        {
+            existing.push(cfg_dest.display().to_string());
+        }
+        if themes_count > 0
+            && let Some(themes_dest) = hq_config::themes::themes_dir()
+        {
+            for rel in manifest
+                .files
+                .keys()
+                .filter(|rel| rel.starts_with("themes/"))
+            {
+                let name = rel.trim_start_matches("themes/");
+                let dest = themes_dest.join(name);
+                if dest.exists() {
+                    existing.push(dest.display().to_string());
+                }
+            }
+        }
+        if restore_key {
+            let dest_key = paths.dir.join(REMOTE_KEY_NAME);
+            if dest_key.exists() {
+                existing.push(dest_key.display().to_string());
+            }
+        }
+        if !existing.is_empty() {
+            bail!(
+                "{} already exists; pass `--force` to overwrite (back up first with `hq backup export`)",
+                existing.join(", ")
+            );
+        }
     }
 
-    std::fs::create_dir_all(&paths.dir)?;
-    if staged_db.is_file() {
-        // Remove stale WAL/SHM sidecars beside the replaced database.
+    if has_db {
+        // Copy to a sibling temp file first and rename atomically so an interrupted copy never
+        // truncates the live database; remove stale WAL/SHM sidecars only after rename.
+        let tmp_db = paths
+            .dir
+            .join(format!(".state.db.import-{}.tmp", std::process::id()));
+        std::fs::copy(&staged_db, &tmp_db)?;
+        if let Err(error) = std::fs::rename(&tmp_db, &paths.database) {
+            let _ = std::fs::remove_file(&tmp_db);
+            return Err(error.into());
+        }
         let _ = std::fs::remove_file(paths.dir.join("state.db-wal"));
         let _ = std::fs::remove_file(paths.dir.join("state.db-shm"));
-        std::fs::copy(&staged_db, &paths.database)?;
     }
 
     if has_config && let Some(cfg_dest) = hq_config::settings_path() {
@@ -368,8 +459,7 @@ fn import(
 
     if restore_key {
         let dest_key = paths.dir.join(REMOTE_KEY_NAME);
-        std::fs::copy(stage.path().join(REMOTE_KEY_NAME), &dest_key)?;
-        std::fs::set_permissions(&dest_key, std::fs::Permissions::from_mode(0o600))?;
+        copy_private_file(&stage.path().join(REMOTE_KEY_NAME), &dest_key)?;
     }
 
     println!(
@@ -391,12 +481,19 @@ pub fn run_doctor(paths: &HostPaths) -> Result<ExitCode> {
     let mut healthy = true;
     println!("Headquarter doctor (hq {})", env!("CARGO_PKG_VERSION"));
     println!("  Data folder:   {}", paths.dir.display());
+    let discovered = crate::agents::discover();
     if let Some(cfg) = hq_config::settings_path() {
-        println!(
-            "  Config file:   {} ({})",
-            cfg.display(),
-            if cfg.is_file() { "present" } else { "defaults" }
-        );
+        match &discovered.settings_error {
+            Some(error) => {
+                println!("  Config file:   {} (INVALID: {error})", cfg.display());
+                healthy = false;
+            }
+            None => println!(
+                "  Config file:   {} ({})",
+                cfg.display(),
+                if cfg.is_file() { "present" } else { "defaults" }
+            ),
+        }
     }
 
     let running = UnixStream::connect(&paths.control_socket).is_ok();
@@ -420,7 +517,6 @@ pub fn run_doctor(paths: &HostPaths) -> Result<ExitCode> {
         println!("  Session index: not created yet");
     }
 
-    let discovered = crate::agents::discover();
     println!(
         "  Login PATH:    {}",
         match discovered.login_shell {
@@ -470,25 +566,170 @@ fn check_required_flags(agent_id: &str, binary: &Path) -> Vec<&'static str> {
             "--resume",
         ],
         "codex" => &["-c", "resume"],
-        "agy" => &["--resume"],
+        "agy" => &["--conversation"],
         _ => &[],
     };
     if required.is_empty() {
         return Vec::new();
     }
-    let Ok(output) = Command::new(binary).arg("--help").output() else {
+    let Some(text) = run_help_with_timeout(binary, DOCTOR_HELP_TIMEOUT) else {
         return required.to_vec();
     };
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
     required
         .iter()
         .copied()
-        .filter(|flag| !text.contains(flag))
+        .filter(|flag| !has_help_flag(&text, flag))
         .collect()
+}
+
+fn run_help_with_timeout(binary: &Path, timeout: Duration) -> Option<String> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--help")
+        .env("PATH", hq_discovery::shell::agent_path(binary))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for marker in hq_signals::adapters::PARENT_SESSION_MARKERS {
+        cmd.env_remove(marker);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::BufReader::new(stdout), &mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::BufReader::new(stderr), &mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = out_thread.join().unwrap_or_default();
+    let err = err_thread.join().unwrap_or_default();
+    Some(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    ))
+}
+
+fn has_help_flag(help: &str, flag: &str) -> bool {
+    help.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                ',' | '[' | ']' | '|' | '(' | ')' | '=' | ':' | '<' | '>'
+            )
+    })
+    .any(|token| token == flag)
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn acquire_import_lock(paths: &HostPaths) -> Result<std::fs::File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&paths.lock)
+        .with_context(|| format!("cannot open host lock {}", paths.lock.display()))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => bail!(
+            "a Headquarter host is running or stopping in {}; stop it first with `hq stop --yes` before importing",
+            paths.dir.display()
+        ),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn copy_private_file(src: &Path, dst: &Path) -> Result<()> {
+    let data = std::fs::read(src)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(dst)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(&data)?;
+    Ok(())
+}
+
+fn is_regular_file_no_follow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn validate_archive_types(verbose_output: &str) -> Result<()> {
+    for line in verbose_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed.as_bytes().first().copied() {
+            Some(b'-' | b'd') => {}
+            _ => bail!("refusing non-regular archive entry (symlink or special file): `{trimmed}`"),
+        }
+    }
+    Ok(())
+}
+
+fn collect_staged_regular_files(root: &Path) -> Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    walk_staged(root, root, &mut found)?;
+    Ok(found)
+}
+
+fn walk_staged(root: &Path, dir: &Path, out: &mut BTreeSet<String>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        if meta.file_type().is_symlink() {
+            bail!("refusing symlink `{rel}` inside backup archive");
+        }
+        if meta.file_type().is_dir() {
+            if rel != "themes" {
+                bail!("refusing unexpected directory `{rel}` inside backup archive");
+            }
+            walk_staged(root, &path, out)?;
+        } else if meta.file_type().is_file() {
+            out.insert(rel);
+        } else {
+            bail!("refusing special file `{rel}` inside backup archive");
+        }
+    }
+    Ok(())
 }
 
 fn parse_remaps(specs: &[String]) -> Result<Vec<(String, String)>> {
@@ -522,7 +763,7 @@ fn validate_archive_members(members: &[String]) -> Result<()> {
     }
     for raw in members {
         let normalized = raw.trim_start_matches("./");
-        if normalized.is_empty() {
+        if normalized.is_empty() || normalized == "themes/" || normalized == "themes" {
             continue;
         }
         if !is_allowed_entry(normalized) && normalized != "manifest.json" {

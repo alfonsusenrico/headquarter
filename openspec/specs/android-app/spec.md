@@ -77,7 +77,7 @@ The app SHALL open a running session's shell, offer Resume Session for an inacti
 - **THEN** it appears in the sidebar on the phone and on the desktop
 
 ### Requirement: Connected only while on screen
-The app SHALL connect while on screen and reconnect automatically, keeping the last known list readable. When backgrounded, it SHALL disconnect after 30 s unless notifications are on, permitted, and this phone is the host's last device used; then a silent foreground service SHALL keep a `visible = false` link until another device takes over. Its banner SHALL say "Reconnecting to <computer>…" while retrying, and "<computer> is offline" after 2 minutes, with the list's age.
+The app SHALL connect while on screen and reconnect automatically, keeping the last list readable. When backgrounded, it SHALL disconnect after 30 s unless notifications are on, permitted, and this phone was used last, in which case a silent foreground service SHALL keep a `visible = false` link until another device takes over. The banner SHALL read "Reconnecting to <computer>…" while retrying and "<computer> is offline" after 45 s (computer row: "offline") with the list's age.
 
 #### Scenario: Network lost
 - **WHEN** the phone loses its network while showing home
@@ -92,8 +92,8 @@ The app SHALL connect while on screen and reconnect automatically, keeping the l
 - **THEN** the silent watching service keeps the link open with `visible = false` and posts alerts as they arrive, and stops itself as soon as desktop takes over
 
 #### Scenario: Computer turned off
-- **WHEN** the phone has tried for more than 2 minutes to reach "MacBook", whose list it last had 5 minutes ago
-- **THEN** the banner reads "MacBook is offline · 5m"
+- **WHEN** the phone has tried for more than 45 seconds to reach "MacBook", whose list it last had 5 minutes ago
+- **THEN** the banner reads "MacBook is offline · 5m" and the computer row reads "offline"
 
 ### Requirement: App lock
 The app SHALL offer a lock, off by default, that the owner turns on in Settings. When it is on, the app SHALL lock itself when it opens and when it returns after more than a minute away, until the owner unlocks it with a fingerprint, face or the phone's PIN. While locked, the app SHALL NOT connect.

@@ -242,7 +242,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chrome = self.theme.chrome;
-        let can_shell = session.live && session.external.is_none();
+        let can_shell = matches!(self.pane, super::Pane::Terminal { .. })
+            && session.live
+            && session.external.is_none();
         let shell_open = self.shell_panels.contains(&session.id);
         let mut hover = hsla(chrome.selected);
         hover.a = 0.65;

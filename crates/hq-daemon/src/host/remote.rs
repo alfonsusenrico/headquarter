@@ -144,7 +144,7 @@ fn allowed(kind: DeviceKind, request: &Request) -> bool {
         | Request::Resize { .. }
         | Request::Focus {}
         | Request::Interact {}
-        | Request::Resume { .. }
+        | Request::Resume { cwd: None, .. }
         | Request::Add { .. }
         | Request::Seen { .. }
         | Request::Usage {}
@@ -154,6 +154,7 @@ fn allowed(kind: DeviceKind, request: &Request) -> bool {
         | Request::Upload { .. } => true,
         // What the desktop app does on its own computer, a paired desktop may do too.
         Request::New { .. }
+        | Request::Resume { cwd: Some(_), .. }
         | Request::Rename { .. }
         | Request::Kill { .. }
         | Request::BringIn { .. }
@@ -1102,6 +1103,11 @@ mod tests {
             assert!(allowed(DeviceKind::Desktop, request), "{request:?}");
         }
         let desktop_only = [
+            Request::Resume {
+                session: "s".into(),
+                term: None,
+                cwd: Some("/moved".into()),
+            },
             Request::CloseShell {
                 session: "s".into(),
             },

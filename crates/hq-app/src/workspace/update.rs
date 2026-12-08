@@ -8,9 +8,9 @@ use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AsyncWindowContext, Context, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled,
-    Task, WeakEntity, Window, div, px,
+    AnyElement, AsyncWindowContext, Context, Focusable, HighlightStyle, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, ScrollHandle,
+    StatefulInteractiveElement, Styled, StyledText, Task, WeakEntity, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::scroll::Scrollbar;
@@ -555,6 +555,21 @@ impl Workspace {
                 .clone()
                 .map(|date| div().text_size(px(12.5)).text_color(muted).child(date)),
         );
+        let preamble = release.preamble.iter().map(|paragraph| {
+            div()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(hsla(chrome.sidebar))
+                .border_1()
+                .border_color(hsla(chrome.sidebar_line))
+                .text_color(muted)
+                .child(render_inline_markdown(
+                    paragraph,
+                    hsla(chrome.text),
+                    hsla(chrome.track),
+                ))
+        });
         let changes = release.changes.iter().map(|change| {
             div()
                 .flex()
@@ -574,13 +589,19 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(change.lead.clone()),
-                        )
+                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(
+                            render_inline_markdown(
+                                &change.lead,
+                                hsla(chrome.text),
+                                hsla(chrome.track),
+                            ),
+                        ))
                         .when(!change.rest.is_empty(), |entry| {
-                            entry.child(div().text_color(muted).child(change.rest.clone()))
+                            entry.child(div().text_color(muted).child(render_inline_markdown(
+                                &change.rest,
+                                hsla(chrome.text),
+                                hsla(chrome.track),
+                            )))
                         }),
                 )
         });
@@ -589,6 +610,7 @@ impl Workspace {
             .flex_col()
             .gap(px(12.))
             .child(heading)
+            .children(preamble)
             .children(changes)
             .into_any_element()
     }
@@ -1159,6 +1181,48 @@ fn latest_version_text() -> String {
 
 fn latest_version_text_for(build: &str) -> String {
     format!("Headquarter {build} is the latest version.")
+}
+
+/// Renders inline Markdown (`**bold**` and `` `code` ``) with GPUI styled highlights so
+/// raw delimiters never leak into the What's new dialog.
+fn render_inline_markdown(text: &str, bold_color: gpui::Hsla, code_bg: gpui::Hsla) -> StyledText {
+    let spans = update::parse_inline_markdown(text);
+    let mut rendered = String::with_capacity(text.len());
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    for span in spans {
+        let start = rendered.len();
+        rendered.push_str(&span.text);
+        let end = rendered.len();
+        if start == end {
+            continue;
+        }
+        match span.kind {
+            update::SpanKind::Plain => {}
+            update::SpanKind::Bold => {
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                        color: Some(bold_color),
+                        ..HighlightStyle::default()
+                    },
+                ));
+            }
+            update::SpanKind::Code => {
+                let mut bg = code_bg;
+                bg.a = 0.55;
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        color: Some(bold_color),
+                        background_color: Some(bg),
+                        ..HighlightStyle::default()
+                    },
+                ));
+            }
+        }
+    }
+    StyledText::new(rendered).with_highlights(highlights)
 }
 
 #[cfg(test)]

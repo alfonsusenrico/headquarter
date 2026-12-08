@@ -32,7 +32,10 @@ pub fn discover() -> Discovered {
     };
     let (login_path, login_shell) = if settings.login_shell {
         match hq_discovery::shell::login_shell_path(hq_discovery::shell::LOGIN_SHELL_TIMEOUT) {
-            Some(path) => (Some(path), LoginShell::Read),
+            Some(path) => {
+                hq_discovery::shell::remember_login_path(&path);
+                (Some(path), LoginShell::Read)
+            }
             None => (None, LoginShell::Unavailable),
         }
     } else {

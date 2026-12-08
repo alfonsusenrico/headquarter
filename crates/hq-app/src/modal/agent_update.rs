@@ -2,13 +2,15 @@
 //! warning (`D3.3`), copyable command, and—on local Unix hosts only—an ephemeral
 //! interactive PTY terminal followed by an automatic `CheckAgents` verification.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
+    UTF16Selection, Window, canvas, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{Disableable, Sizable};
@@ -39,6 +41,7 @@ const HEIGHT: f32 = 540.0;
 const MARGIN: f32 = 24.0;
 const PTY_COLS: usize = 74;
 const PTY_ROWS: usize = 12;
+const MAX_SCROLLBACK_LINES: usize = 200;
 
 #[cfg_attr(windows, allow(dead_code))]
 pub enum AgentUpdateEvent {
@@ -63,13 +66,27 @@ enum RunState {
 enum PtyMsg {
     Output(Vec<u8>),
     Exited(i32),
-    Error(String),
 }
 
 #[cfg(not(windows))]
 struct LocalPty {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    killer: Arc<Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>>,
+    master: Arc<Mutex<Option<Box<dyn portable_pty::MasterPty + Send>>>>,
     _reader: Task<()>,
+}
+
+#[cfg(not(windows))]
+impl Drop for LocalPty {
+    fn drop(&mut self) {
+        if let Ok(mut killer) = self.killer.lock() {
+            let _ = killer.kill();
+        }
+        // Drop the master FD so a blocked PTY reader thread observes EOF/EIO and exits.
+        if let Ok(mut master) = self.master.lock() {
+            master.take();
+        }
+    }
 }
 
 pub struct AgentUpdateModal {
@@ -85,6 +102,7 @@ pub struct AgentUpdateModal {
     copied: bool,
     state: RunState,
     model: TerminalModel,
+    marked: Option<String>,
     #[cfg(not(windows))]
     pty: Option<LocalPty>,
 }
@@ -127,9 +145,14 @@ impl AgentUpdateModal {
             copied: false,
             state: RunState::Idle,
             model,
+            marked: None,
             #[cfg(not(windows))]
             pty: None,
         }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, RunState::Running | RunState::Checking)
     }
 
     pub fn set_theme(&mut self, chrome: Chrome, palette: Palette, cx: &mut Context<Self>) {
@@ -161,10 +184,15 @@ impl AgentUpdateModal {
     }
 
     #[cfg(not(windows))]
-    fn start_update(&mut self, cx: &mut Context<Self>) {
+    fn start_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_run_locally() || matches!(self.state, RunState::Running | RunState::Checking) {
             return;
         }
+        let Some((program, args, combined_path)) = build_update_command(&self.plan) else {
+            self.state = RunState::Failed("No update command available for this install.".into());
+            cx.notify();
+            return;
+        };
         self.model = TerminalModel::new(
             GridSize {
                 columns: PTY_COLS,
@@ -172,7 +200,7 @@ impl AgentUpdateModal {
             },
             self.palette.clone(),
         );
-        let command_line = self.plan.display_command.clone();
+        self.marked = None;
         let pty_system = portable_pty::native_pty_system();
         let pair = match pty_system.openpty(portable_pty::PtySize {
             rows: PTY_ROWS as u16,
@@ -188,13 +216,10 @@ impl AgentUpdateModal {
             }
         };
 
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|shell| !shell.is_empty())
-            .unwrap_or_else(|| "/bin/sh".to_owned());
-        let mut cmd = portable_pty::CommandBuilder::new(&shell);
-        cmd.args(["-l", "-c", &command_line]);
+        let mut cmd = portable_pty::CommandBuilder::new(&program);
+        cmd.args(&args);
         cmd.env("TERM", "xterm-256color");
+        cmd.env("PATH", &combined_path);
 
         let mut child = match pair.slave.spawn_command(cmd) {
             Ok(child) => child,
@@ -206,9 +231,12 @@ impl AgentUpdateModal {
         };
         drop(pair.slave);
 
+        let killer = Arc::new(Mutex::new(child.clone_killer()));
         let reader = match pair.master.try_clone_reader() {
             Ok(reader) => reader,
             Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 self.state = RunState::Failed(format!("Could not read terminal output: {error}"));
                 cx.notify();
                 return;
@@ -217,11 +245,15 @@ impl AgentUpdateModal {
         let writer = match pair.master.take_writer() {
             Ok(writer) => Arc::new(Mutex::new(writer)),
             Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 self.state = RunState::Failed(format!("Could not open terminal input: {error}"));
                 cx.notify();
                 return;
             }
         };
+        let master = Arc::new(Mutex::new(Some(pair.master)));
+        let master_for_thread = Arc::clone(&master);
 
         let (tx, mut rx) = unbounded::<PtyMsg>();
         std::thread::spawn(move || {
@@ -229,18 +261,15 @@ impl AgentUpdateModal {
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) => break,
+                    // Linux PTY masters return EIO when the last slave FD closes on normal exit.
+                    Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if tx
                             .unbounded_send(PtyMsg::Output(buf[..n].to_vec()))
                             .is_err()
                         {
-                            return;
+                            break;
                         }
-                    }
-                    Err(error) => {
-                        let _ = tx.unbounded_send(PtyMsg::Error(error.to_string()));
-                        break;
                     }
                 }
             }
@@ -249,7 +278,9 @@ impl AgentUpdateModal {
                 .map(|status| i32::try_from(status.exit_code()).unwrap_or(1))
                 .unwrap_or(1);
             let _ = tx.unbounded_send(PtyMsg::Exited(code));
-            drop(pair.master);
+            if let Ok(mut guard) = master_for_thread.lock() {
+                guard.take();
+            }
         });
 
         let task = cx.spawn(async move |this, cx| {
@@ -265,14 +296,19 @@ impl AgentUpdateModal {
 
         self.pty = Some(LocalPty {
             writer,
+            killer,
+            master,
             _reader: task,
         });
         self.state = RunState::Running;
+        // Clicking "Update now" focuses the button before disabling it; move focus back onto
+        // the modal so sudo password input and Ctrl+C work immediately.
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
     #[cfg(windows)]
-    fn start_update(&mut self, _cx: &mut Context<Self>) {}
+    fn start_update(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 
     #[cfg(not(windows))]
     fn handle_pty(&mut self, msg: PtyMsg, cx: &mut Context<Self>) -> bool {
@@ -285,14 +321,9 @@ impl AgentUpdateModal {
                 cx.notify();
                 true
             }
-            PtyMsg::Error(message) => {
-                self.pty = None;
-                self.state = RunState::Failed(message);
-                cx.notify();
-                false
-            }
             PtyMsg::Exited(code) => {
                 self.pty = None;
+                self.marked = None;
                 if code == 0 {
                     self.state = RunState::Checking;
                     cx.notify();
@@ -347,6 +378,20 @@ impl AgentUpdateModal {
         }
     }
 
+    #[cfg(not(windows))]
+    fn paste_clipboard(&self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(text) = item.text() else {
+            return;
+        };
+        if !text.is_empty() {
+            let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+            self.write_pty(normalized.as_bytes());
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
@@ -354,7 +399,24 @@ impl AgentUpdateModal {
         if matches!(self.state, RunState::Running) {
             #[cfg(not(windows))]
             {
-                let bytes = encode_modal_key(keystroke);
+                let is_paste = if cfg!(target_os = "macos") {
+                    modifiers.platform
+                        && !modifiers.control
+                        && !modifiers.alt
+                        && keystroke.key.eq_ignore_ascii_case("v")
+                } else {
+                    modifiers.control
+                        && modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.platform
+                        && keystroke.key.eq_ignore_ascii_case("v")
+                };
+                if is_paste {
+                    self.paste_clipboard(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                let bytes = encode_modal_control_key(keystroke);
                 if !bytes.is_empty() {
                     self.write_pty(&bytes);
                     cx.stop_propagation();
@@ -375,13 +437,14 @@ impl AgentUpdateModal {
 
         let term = self.model.term();
         let grid = term.grid();
-        let rows = grid.screen_lines();
+        let history = grid.history_size().min(MAX_SCROLLBACK_LINES) as i32;
+        let rows = grid.screen_lines() as i32;
         let cols = grid.columns();
-        let mut lines = Vec::with_capacity(rows);
-        for row in 0..rows {
+        let mut lines = Vec::with_capacity((history + rows) as usize);
+        for row in -history..rows {
             let mut text = String::with_capacity(cols);
             for col in 0..cols {
-                let cell = &grid[Line(row as i32)][Column(col)];
+                let cell = &grid[Line(row)][Column(col)];
                 text.push(cell.c);
             }
             lines.push(text.trim_end().to_owned());
@@ -393,13 +456,15 @@ impl AgentUpdateModal {
     }
 }
 
+/// Encodes non-text control keys for the running PTY. Printable characters (including Shift,
+/// Caps Lock, Option symbols, dead keys, and IME composition) flow through `EntityInputHandler`.
 #[cfg(not(windows))]
-fn encode_modal_key(keystroke: &gpui::Keystroke) -> Vec<u8> {
+fn encode_modal_control_key(keystroke: &gpui::Keystroke) -> Vec<u8> {
     let modifiers = keystroke.modifiers;
     if modifiers.platform {
         return Vec::new();
     }
-    if modifiers.control && keystroke.key.len() == 1 {
+    if modifiers.control && !modifiers.shift && !modifiers.alt && keystroke.key.len() == 1 {
         let b = keystroke.key.as_bytes()[0].to_ascii_lowercase();
         if b.is_ascii_lowercase() {
             return vec![b - b'a' + 1];
@@ -414,12 +479,144 @@ fn encode_modal_key(keystroke: &gpui::Keystroke) -> Vec<u8> {
         "down" => b"\x1b[B".to_vec(),
         "right" => b"\x1b[C".to_vec(),
         "left" => b"\x1b[D".to_vec(),
-        _ => keystroke
-            .key_char
-            .as_deref()
-            .filter(|text| !text.is_empty())
-            .map(|text| text.as_bytes().to_vec())
-            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Builds a direct `(program, args, PATH)` invocation from `plan` without wrapping through
+/// `$SHELL -l -c`. Preserves manager/binary directories in `PATH`, and passes `PATH` through
+/// `env` when elevating via `sudo` so `secure_path` still resolves `npm` and `node`.
+#[cfg(not(windows))]
+fn build_update_command(plan: &UpdatePlan) -> Option<(String, Vec<String>, String)> {
+    let program = plan.command.first()?.clone();
+    let rest: Vec<String> = plan.command[1..].to_vec();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut push_dir = |dir: &str| {
+        if !dir.is_empty() && !dirs.iter().any(|existing| existing == dir) {
+            dirs.push(dir.to_owned());
+        }
+    };
+    if let Some(parent) = plan.binary_path.as_ref().and_then(|p| p.parent()) {
+        push_dir(&parent.to_string_lossy());
+    }
+    if let Some(parent) = plan.resolved_path.as_ref().and_then(|p| p.parent()) {
+        push_dir(&parent.to_string_lossy());
+    }
+    if let Some(base) = plan
+        .binary_path
+        .as_deref()
+        .or(plan.resolved_path.as_deref())
+    {
+        for part in hq_discovery::shell::agent_path(base)
+            .to_string_lossy()
+            .split(':')
+        {
+            push_dir(part);
+        }
+    } else if let Ok(current) = std::env::var("PATH") {
+        for part in current.split(':') {
+            push_dir(part);
+        }
+    }
+    for standard in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        push_dir(standard);
+    }
+    let combined_path = dirs.join(":");
+    if program == "sudo" {
+        let mut elevated = Vec::with_capacity(rest.len() + 2);
+        elevated.push("env".to_owned());
+        elevated.push(format!("PATH={combined_path}"));
+        elevated.extend(rest);
+        Some((program, elevated, combined_path))
+    } else {
+        Some((program, rest, combined_path))
+    }
+}
+
+impl EntityInputHandler for AgentUpdateModal {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked
+            .as_ref()
+            .map(|text| 0..text.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = None;
+        #[cfg(not(windows))]
+        if matches!(self.state, RunState::Running) && !text.is_empty() {
+            self.write_pty(text.as_bytes());
+        }
+        #[cfg(windows)]
+        let _ = text;
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = Some(new_text.to_owned());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -434,7 +631,8 @@ impl Render for AgentUpdateModal {
         let chrome = self.chrome;
         let viewport = window.viewport_size();
         let fit = |want: f32, room: gpui::Pixels| want.min(f32::from(room) - 2. * MARGIN).max(360.);
-        let running = matches!(self.state, RunState::Running | RunState::Checking);
+        let running = self.is_running();
+        let accepting_input = matches!(self.state, RunState::Running);
         let version_line = match (
             self.plan.installed_version.as_deref(),
             self.plan.latest_version.as_deref(),
@@ -528,11 +726,20 @@ impl Render for AgentUpdateModal {
             RunState::Failed(message) => Some((chrome.amber, message.clone())),
         };
 
+        let input_focus = self.focus.clone();
+        let input_entity = cx.entity();
+
         div()
             .id("agent-update-modal")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .w(px(fit(WIDTH, viewport.width)))
             .h(px(fit(HEIGHT, viewport.height)))
             .flex()
@@ -667,6 +874,7 @@ impl Render for AgentUpdateModal {
                         body.child(
                             div()
                                 .id("agent-update-pty")
+                                .relative()
                                 .h(px(200.))
                                 .overflow_y_scroll()
                                 .p(px(10.))
@@ -680,6 +888,32 @@ impl Render for AgentUpdateModal {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        window.focus(&this.focus, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .when(accepting_input, |pty_box| {
+                                    pty_box.child(
+                                        canvas(
+                                            |_, _, _| (),
+                                            move |bounds, (), window, cx| {
+                                                window.handle_input(
+                                                    &input_focus,
+                                                    ElementInputHandler::new(
+                                                        bounds,
+                                                        input_entity.clone(),
+                                                    ),
+                                                    cx,
+                                                );
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                })
                                 .children(if lines.is_empty() {
                                     vec![div().child("Starting…").into_any_element()]
                                 } else {
@@ -740,8 +974,8 @@ impl Render for AgentUpdateModal {
                                         } else {
                                             "Update now"
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.start_update(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_update(window, cx);
                                         })),
                                 )
                             }),
@@ -755,5 +989,85 @@ fn check_label(result: CheckResult) -> &'static str {
         CheckResult::Ok => "ok",
         CheckResult::Failed => "failed",
         CheckResult::NotChecked => "not checked",
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use std::path::PathBuf;
+
+    use hq_discovery::update::InstallMethod;
+
+    use super::*;
+
+    fn dummy_plan(command: &[&str], binary: &str, resolved: &str) -> UpdatePlan {
+        UpdatePlan {
+            agent_id: "codex".into(),
+            agent_name: "Codex".into(),
+            installed_version: Some("0.173.0".into()),
+            latest_version: Some("0.174.0".into()),
+            update_available: true,
+            binary_path: Some(PathBuf::from(binary)),
+            resolved_path: Some(PathBuf::from(resolved)),
+            method: InstallMethod::NpmGlobal {
+                package: "@openai/codex".into(),
+                needs_sudo: command.first() == Some(&"sudo"),
+            },
+            command: command.iter().map(|s| (*s).to_owned()).collect(),
+            display_command: command.join(" "),
+            needs_sudo: command.first() == Some(&"sudo"),
+            can_run: true,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_update_command_preserves_manager_path_and_passes_path_through_sudo() {
+        let sudo_plan = dummy_plan(
+            &["sudo", "npm", "install", "-g", "@openai/codex@latest"],
+            "/usr/local/bin/codex",
+            "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+        );
+        let (prog, args, path) = build_update_command(&sudo_plan).unwrap();
+        assert_eq!(prog, "sudo");
+        assert_eq!(args[0], "env");
+        assert!(args[1].starts_with("PATH="));
+        assert!(args[1].contains("/usr/local/bin"));
+        assert_eq!(
+            &args[2..],
+            &["npm", "install", "-g", "@openai/codex@latest"]
+        );
+        assert!(path.contains("/usr/local/bin"));
+
+        let nvm_plan = dummy_plan(
+            &["npm", "install", "-g", "@openai/codex@latest"],
+            "/Users/me/.nvm/versions/node/v22/bin/codex",
+            "/Users/me/.nvm/versions/node/v22/lib/node_modules/@openai/codex/bin/codex.js",
+        );
+        let (prog, args, path) = build_update_command(&nvm_plan).unwrap();
+        assert_eq!(prog, "npm");
+        assert_eq!(args, vec!["install", "-g", "@openai/codex@latest"]);
+        assert!(path.starts_with("/Users/me/.nvm/versions/node/v22/bin:"));
+    }
+
+    #[test]
+    fn control_key_encoding_excludes_shift_for_ctrl_shift_v_paste() {
+        let ctrl_c = gpui::Keystroke {
+            modifiers: gpui::Modifiers::control(),
+            key: "c".into(),
+            key_char: None,
+        };
+        assert_eq!(encode_modal_control_key(&ctrl_c), vec![0x03]);
+
+        let ctrl_shift_v = gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                control: true,
+                shift: true,
+                ..gpui::Modifiers::default()
+            },
+            key: "v".into(),
+            key_char: None,
+        };
+        assert!(encode_modal_control_key(&ctrl_shift_v).is_empty());
     }
 }

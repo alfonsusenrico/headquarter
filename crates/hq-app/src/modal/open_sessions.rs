@@ -118,7 +118,7 @@ fn offerable(
             let remote = hosts
                 .get(&session.id)
                 .is_some_and(|host| *host != HostId::Local);
-            if !remote && !session.cwd.is_empty() && session.folder_exists {
+            if !remote && !session.cwd.is_empty() {
                 session.folder_exists = folder_exists(Path::new(&session.cwd));
             }
             session
@@ -235,7 +235,7 @@ fn pick_items_with_homes<'a>(
             ways: if session.live || session.external.is_some() {
                 Vec::new()
             } else {
-                removal_ways(session.agent).to_vec()
+                removal_ways(session.agent)
             },
             folder_missing: !session.folder_exists && !session.cwd.is_empty(),
         }));

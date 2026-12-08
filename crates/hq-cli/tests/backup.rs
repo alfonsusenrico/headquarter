@@ -80,7 +80,7 @@ fn backup_export_import_remaps_paths_and_excludes_keys_by_default() {
     store.add_device("peer-1", "Pixel", "phone", 30).unwrap();
     drop(store);
 
-    std::fs::write(src_cfg.join("config.toml"), "theme = \"dark\"\n").unwrap();
+    std::fs::write(src_cfg.join("config.toml"), "[updates]\ncheck = false\n").unwrap();
     std::fs::create_dir_all(src_cfg.join("themes")).unwrap();
     std::fs::write(src_cfg.join("themes/ocean.toml"), "name = \"Ocean\"\n").unwrap();
     std::fs::write(src_data.join("remote.key"), b"fake-key-material").unwrap();
@@ -144,7 +144,7 @@ fn backup_export_import_remaps_paths_and_excludes_keys_by_default() {
     assert!(!env.root.join("dst-data/remote.key").exists());
     assert_eq!(
         std::fs::read_to_string(env.root.join("dst-cfg/config.toml")).unwrap(),
-        "theme = \"dark\"\n"
+        "[updates]\ncheck = false\n"
     );
     assert_eq!(
         std::fs::read_to_string(env.root.join("dst-cfg/themes/ocean.toml")).unwrap(),
@@ -286,4 +286,197 @@ fn backup_import_rejects_tampered_archive_and_refuses_overwrite_without_force() 
     assert!(!rejected.status.success());
     let bad_stderr = String::from_utf8_lossy(&rejected.stderr);
     assert!(bad_stderr.contains("checksum mismatch"), "{bad_stderr}");
+}
+
+#[test]
+fn backup_import_rejects_symlink_escape_and_unmanifested_db() {
+    let env = BackupEnv::new("security");
+    let target_outside = env.root.join("outside.txt");
+    std::fs::write(&target_outside, "untouched").unwrap();
+
+    // 1. Archive containing a symlink named state.db pointing outside staging must fail before
+    // extraction even under `--dry-run`, leaving the symlink target untouched.
+    let sym_dir = env.root.join("sym-src");
+    std::fs::create_dir_all(&sym_dir).unwrap();
+    std::fs::write(
+        sym_dir.join("manifest.json"),
+        r#"{"schema_version":1,"headquarter_version":"0.6.0","created_at":"2026-12-08T00:00:00Z","includes_keys":false,"files":{}}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&target_outside, sym_dir.join("state.db")).unwrap();
+    let sym_archive = env.root.join("symlink.tar.gz");
+    let tar_sym = Command::new("tar")
+        .args([
+            "-czf",
+            sym_archive.to_str().unwrap(),
+            "-C",
+            sym_dir.to_str().unwrap(),
+            "manifest.json",
+            "state.db",
+        ])
+        .status()
+        .unwrap();
+    assert!(tar_sym.success());
+
+    let sym_res = env.run_hq(
+        "dst-data",
+        "dst-cfg",
+        &[
+            "backup",
+            "import",
+            sym_archive.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert!(!sym_res.status.success());
+    let sym_err = String::from_utf8_lossy(&sym_res.stderr);
+    assert!(sym_err.contains("non-regular"), "{sym_err}");
+    assert_eq!(
+        std::fs::read_to_string(&target_outside).unwrap(),
+        "untouched"
+    );
+
+    // 2. Archive containing state.db on disk without listing it in manifest.files is rejected.
+    let unman_dir = env.root.join("unmanifested-src");
+    std::fs::create_dir_all(&unman_dir).unwrap();
+    let store = Store::open(&unman_dir.join("state.db")).unwrap();
+    drop(store);
+    std::fs::write(
+        unman_dir.join("manifest.json"),
+        r#"{"schema_version":1,"headquarter_version":"0.6.0","created_at":"2026-12-08T00:00:00Z","includes_keys":false,"files":{}}"#,
+    )
+    .unwrap();
+    let unman_archive = env.root.join("unmanifested.tar.gz");
+    let tar_unman = Command::new("tar")
+        .args([
+            "-czf",
+            unman_archive.to_str().unwrap(),
+            "-C",
+            unman_dir.to_str().unwrap(),
+            "manifest.json",
+            "state.db",
+        ])
+        .status()
+        .unwrap();
+    assert!(tar_unman.success());
+
+    let unman_res = env.run_hq(
+        "dst-data",
+        "dst-cfg",
+        &[
+            "backup",
+            "import",
+            unman_archive.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert!(!unman_res.status.success());
+    let unman_err = String::from_utf8_lossy(&unman_res.stderr);
+    assert!(unman_err.contains("un-manifested"), "{unman_err}");
+}
+
+#[test]
+fn backup_import_strips_devices_without_include_keys_protects_config_and_allows_themes_dir() {
+    let env = BackupEnv::new("hardening");
+    let src_data = env.root.join("src-data");
+    let src_cfg = env.root.join("src-cfg");
+    let archive = env.root.join("with-keys.tar.gz");
+
+    let store = Store::open(&src_data.join("state.db")).unwrap();
+    store.add_device("peer-1", "Phone", "phone", 30).unwrap();
+    drop(store);
+    std::fs::write(src_cfg.join("config.toml"), "[updates]\ncheck = false\n").unwrap();
+    std::fs::create_dir_all(src_cfg.join("themes")).unwrap();
+    std::fs::write(src_cfg.join("themes/nord.toml"), "name = \"Nord\"\n").unwrap();
+    std::fs::write(src_data.join("remote.key"), b"key-bytes").unwrap();
+
+    let exp = env.run_hq(
+        "src-data",
+        "src-cfg",
+        &[
+            "backup",
+            "export",
+            archive.to_str().unwrap(),
+            "--include-keys",
+        ],
+    );
+    assert!(exp.status.success());
+
+    // Repack archive explicitly including the `themes/` directory entry.
+    let repack_dir = env.root.join("repack");
+    std::fs::create_dir_all(&repack_dir).unwrap();
+    assert!(
+        Command::new("tar")
+            .args([
+                "-xzf",
+                archive.to_str().unwrap(),
+                "-C",
+                repack_dir.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let repacked = env.root.join("repacked.tar.gz");
+    assert!(
+        Command::new("tar")
+            .args([
+                "-czf",
+                repacked.to_str().unwrap(),
+                "-C",
+                repack_dir.to_str().unwrap(),
+                "manifest.json",
+                "state.db",
+                "config.toml",
+                "remote.key",
+                "themes",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Pre-populate dst-cfg/config.toml (without state.db) -> must refuse without --force.
+    std::fs::write(env.root.join("dst-cfg/config.toml"), "theme = \"mine\"\n").unwrap();
+    let refused = env.run_hq(
+        "dst-data",
+        "dst-cfg",
+        &["backup", "import", repacked.to_str().unwrap()],
+    );
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--force"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(env.root.join("dst-cfg/config.toml")).unwrap(),
+        "theme = \"mine\"\n"
+    );
+
+    // Importing with --force but WITHOUT --include-keys restores config + themes and clears paired devices.
+    let imp = env.run_hq(
+        "dst-data",
+        "dst-cfg",
+        &["backup", "import", repacked.to_str().unwrap(), "--force"],
+    );
+    assert!(
+        imp.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+    assert!(!env.root.join("dst-data/remote.key").exists());
+    assert_eq!(
+        std::fs::read_to_string(env.root.join("dst-cfg/themes/nord.toml")).unwrap(),
+        "name = \"Nord\"\n"
+    );
+    let restored = Store::open(&env.root.join("dst-data/state.db")).unwrap();
+    assert!(restored.devices().unwrap().is_empty());
+}
+
+#[test]
+fn doctor_reports_invalid_config_toml() {
+    let env = BackupEnv::new("doctor-bad-config");
+    std::fs::write(env.root.join("dst-cfg/config.toml"), "theme = [invalid").unwrap();
+    let out = env.run_hq("dst-data", "dst-cfg", &["doctor"]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("INVALID"), "{stdout}");
 }

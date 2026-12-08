@@ -10,7 +10,7 @@ use super::{Conversation, LaunchContext, LaunchSpec, OwnerSettings, shell_quote}
 use crate::background::Background;
 use crate::paths;
 
-const HOOK_EVENTS: [&str; 10] = [
+const HOOK_EVENTS: [&str; 11] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -20,6 +20,7 @@ const HOOK_EVENTS: [&str; 10] = [
     "Notification",
     "Stop",
     "StopFailure",
+    "Interrupt",
     "SessionEnd",
 ];
 

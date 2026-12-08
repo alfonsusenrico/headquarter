@@ -47,6 +47,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,6 +75,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.alfonsusenrico.headquarter.Core
 import com.alfonsusenrico.headquarter.R
 import com.alfonsusenrico.headquarter.Route
@@ -108,24 +111,37 @@ fun HomeScreen(
         onDispose { core.io { phone.setHomeVisible(false) } }
     }
 
-    // Wake once right at CANT_REACH_MS while reconnecting so banner and computer row switch cleanly.
+    // Re-evaluate wall-clock elapsed time on every ON_RESUME (handles Doze / device sleep)
+    // and loop until the 45 s offline threshold is reached so ComputerRow and ConnectionBanner
+    // switch together from a single shared flag.
+    var resumeTick by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        resumeTick++
+    }
     var offline by remember(status) {
         mutableStateOf(
             status is LinkStatus.Reconnecting &&
                 isOfflineWait(System.currentTimeMillis() - status.sinceMs.toLong()),
         )
     }
-    LaunchedEffect(status) {
+    LaunchedEffect(status, resumeTick) {
         if (status is LinkStatus.Reconnecting) {
-            val remaining = CANT_REACH_MS - (System.currentTimeMillis() - status.sinceMs.toLong())
-            if (remaining > 0L) {
-                delay(remaining + 50L)
+            while (true) {
+                val waited = System.currentTimeMillis() - status.sinceMs.toLong()
+                if (isOfflineWait(waited)) {
+                    offline = true
+                    break
+                }
+                offline = false
+                delay((CANT_REACH_MS - waited).coerceAtLeast(50L) + 50L)
             }
-            offline = isOfflineWait(System.currentTimeMillis() - status.sinceMs.toLong())
         } else {
             offline = false
         }
     }
+    val isOffline =
+        status is LinkStatus.Reconnecting &&
+            (offline || isOfflineWait(System.currentTimeMillis() - status.sinceMs.toLong()))
 
     val open: (Row) -> Unit = { row ->
         if (row.status == RowStatus.INACTIVE) go(Route.Inactive(row.id)) else go(Route.Session(row.id))
@@ -174,7 +190,7 @@ fun HomeScreen(
             ComputerRow(
                 current?.name ?: "",
                 status,
-                offline = offline,
+                offline = isOffline,
                 onSwitch = { sheet = true },
                 onSettings = { go(Route.Settings) },
             )
@@ -214,7 +230,7 @@ fun HomeScreen(
                 }
 
                 else -> {
-                    ConnectionBanner(core, status, offline, version, current)
+                    ConnectionBanner(core, status, isOffline, version, current)
                     Sessions(home, status, folded, list, open)
                 }
             }
@@ -287,7 +303,7 @@ private fun ComputerRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Dot(status == LinkStatus.Connected, breathing = status != LinkStatus.Connected && !offline)
+            Dot(status == LinkStatus.Connected, breathing = isBreathingLink(status, offline))
             Text(
                 name,
                 fontSize = 14.5.sp,
@@ -323,6 +339,13 @@ internal fun linkWord(
     }
 
 internal fun isOfflineWait(waitedMs: Long): Boolean = waitedMs >= CANT_REACH_MS
+
+internal fun isBreathingLink(
+    status: LinkStatus,
+    offline: Boolean,
+): Boolean =
+    status == LinkStatus.Connecting ||
+        (status is LinkStatus.Reconnecting && !offline)
 
 internal fun reconnectBannerText(
     name: String,
@@ -381,11 +404,10 @@ private fun ConnectionBanner(
     if (status is LinkStatus.Reconnecting) {
         val since = remember(version) { core.phone.currentAt() }
         val now = System.currentTimeMillis()
-        val isOffline = offline || isOfflineWait(now - status.sinceMs.toLong())
         // How long the list has not been current, as the owner chose it short (owner, 2026-11-09).
         val age = since?.let { ageText(now - it.toLong()) }
         val name = current?.name ?: "The computer"
-        Banner(reconnectBannerText(name, isOffline, age), info = false)
+        Banner(reconnectBannerText(name, offline, age), info = false)
     }
     if (status == LinkStatus.Connecting) {
         Text(

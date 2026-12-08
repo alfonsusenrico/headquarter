@@ -6,7 +6,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -134,7 +133,7 @@ impl Host {
         loop {
             thread::sleep(LOOP);
             // Agents started before the login-shell PATH is known may not find `node`.
-            if !self.has_usage_subscribers() || !self.login_path_settled.load(Ordering::SeqCst) {
+            if !self.has_usage_subscribers() || !self.login_path_is_settled() {
                 continue;
             }
             let (codex_due, claude_due, screen_due, agy_due) = {
@@ -203,7 +202,7 @@ impl Host {
     pub(super) fn usage(self: &Arc<Self>, subscribed: bool) -> Vec<AgentUsage> {
         if subscribed {
             // Defer background spawns until login-shell PATH settles, matching usage_loop().
-            let settled = self.login_path_settled.load(Ordering::SeqCst);
+            let settled = self.login_path_is_settled();
             let codex_due = {
                 let book = lock(&self.usage);
                 subscribed_usage_due(
@@ -222,6 +221,7 @@ impl Host {
             }
             return self.usage_report();
         }
+        self.wait_for_login_path();
         let run_codex = self.agent_wanted(Agent::Codex) && {
             let mut book = lock(&self.usage);
             let due = !book.codex_reading
@@ -246,6 +246,7 @@ impl Host {
     /// returns once no read is under way, so the answer means the readings are in;
     /// subscribers get the result.
     pub(super) fn refresh_usage(self: &Arc<Self>) {
+        self.wait_for_login_path();
         let recent = {
             let book = lock(&self.usage);
             book.codex_reading
@@ -425,7 +426,7 @@ impl Host {
     /// A Claude session in another terminal finished a turn: its usage changed, so read
     /// `/usage` again unless that happened recently.
     pub(super) fn claude_turn_ended_elsewhere(self: &Arc<Self>) {
-        if !self.has_usage_subscribers() {
+        if !self.has_usage_subscribers() || !self.login_path_is_settled() {
             return;
         }
         let recent = lock(&self.usage)

@@ -32,6 +32,7 @@ pub fn export_snapshot(
         source_db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    source.busy_timeout(std::time::Duration::from_secs(5))?;
     let dest_str = dest_db
         .to_str()
         .ok_or_else(|| StoreError::Io("backup path is not valid UTF-8".to_owned()))?;
@@ -39,16 +40,30 @@ pub fn export_snapshot(
     drop(source);
 
     let dest = Connection::open(dest_db)?;
+    dest.busy_timeout(std::time::Duration::from_secs(5))?;
+    dest.pragma_update(None, "journal_mode", "DELETE")?;
     dest.execute(
         "UPDATE sessions SET status = 'inactive', needs_reason = NULL WHERE status != 'inactive'",
         [],
     )?;
-    if !include_devices {
-        // Ignore if exporting an older DB without remote_devices.
-        let _ = dest.execute("DELETE FROM remote_devices", []);
+    if !include_devices && table_exists(&dest, "remote_devices")? {
+        dest.execute("DELETE FROM remote_devices", [])?;
     }
     verify_integrity(&dest)?;
     read_stats(&dest)
+}
+
+/// Removes all rows from `remote_devices` in `db_path` (when the table exists), used when
+/// importing a `--include-keys` backup without `--include-keys` so no orphaned devices remain.
+pub fn clear_remote_devices(db_path: &Path) -> Result<usize, StoreError> {
+    let conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
+    if !table_exists(&conn, "remote_devices")? {
+        return Ok(0);
+    }
+    let deleted = conn.execute("DELETE FROM remote_devices", [])?;
+    Ok(deleted)
 }
 
 /// Checks SQLite integrity (`PRAGMA quick_check`) and counts sessions, groups, and devices.
@@ -57,6 +72,7 @@ pub fn inspect_db(db_path: &Path) -> Result<SnapshotStats, StoreError> {
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     verify_integrity(&conn)?;
     read_stats(&conn)
 }
@@ -68,6 +84,8 @@ pub fn remap_cwds(db_path: &Path, remaps: &[(String, String)]) -> Result<usize, 
         return Ok(0);
     }
     let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
     let tx = conn.transaction()?;
     let rows: Vec<(String, String)> = {
         let mut stmt = tx.prepare("SELECT id, cwd FROM sessions")?;
@@ -134,6 +152,17 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
         let _ = write!(hex, "{byte:02x}");
     }
     Ok(hex)
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .ok();
+    Ok(exists.is_some())
 }
 
 fn verify_integrity(conn: &Connection) -> Result<(), StoreError> {

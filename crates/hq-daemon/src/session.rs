@@ -254,7 +254,7 @@ impl Hosted {
         }
         let mut known = lock(&self.conversation);
         let restarted = match start {
-            Some("clear" | "compact") => true,
+            Some("clear" | "compact" | "resume" | "fork") => true,
             Some(_) => !known.started,
             None => false,
         };
@@ -389,9 +389,14 @@ impl Hosted {
 
     /// An event from the agent's hooks. Once the agent reports its own status, tool
     /// hooks only supplement it: Claude Code can deliver a tool hook after its turn has
-    /// ended, which must not mark the session working again.
+    /// ended, which must not mark the session working again. `SessionEnd` fires on
+    /// in-process transitions (`/clear`, `/compact`, `/resume`, `/restart`) while the
+    /// hosted PTY stays alive, so only `Host::on_exit` marks a hosted session inactive.
     pub fn apply_hook(&self, event: EventKind, now_ms: u64, source: &str) {
         self.has_spoken.store(true, Ordering::SeqCst);
+        if event == EventKind::Ended {
+            return;
+        }
         if event == EventKind::ToolActivity && self.program_status.load(Ordering::SeqCst) {
             return;
         }
@@ -589,14 +594,15 @@ impl Hosted {
     }
 
     /// Sizes the agent's terminal now, replacing any redraw in progress.
+    /// Lock order (`redraw` -> `buffer` -> `master`) matches `redraw_at` and `finish_redraw`
+    /// and resizes the host VT grid before `SIGWINCH` reaches the PTY.
     fn set_size(&self, cols: u16, rows: u16) {
-        {
-            let mut redraw = lock(&self.redraw);
-            redraw.generation += 1;
-            redraw.restore = None;
-            let _ = lock(&self.master).resize(size(cols, rows));
-        }
+        let mut redraw = lock(&self.redraw);
+        redraw.generation += 1;
+        redraw.restore = None;
         lock(&self.buffer).term.resize(cols, rows);
+        let _ = lock(&self.master).resize(size(cols, rows));
+        self.repainted.notify_all();
     }
 
     /// Makes the agent repaint at `cols` x `rows`, even when that is the size it has: one row
@@ -610,40 +616,35 @@ impl Hosted {
             redraw.generation += 1;
             redraw.restore = Some((cols, rows));
             redraw.repainted = false;
+            lock(&self.buffer).term.resize(cols, short_rows);
             let _ = lock(&self.master).resize(size(cols, short_rows));
+            self.repainted.notify_all();
             redraw.generation
         };
-        lock(&self.buffer).term.resize(cols, short_rows);
         let hosted = Arc::clone(self);
         std::thread::spawn(move || hosted.finish_redraw(generation));
     }
 
     fn finish_redraw(&self, generation: u64) {
         let deadline = Instant::now() + REDRAW_WAIT;
-        let restored = {
-            let mut redraw = lock(&self.redraw);
-            while redraw.generation == generation && !redraw.repainted {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                redraw = self
-                    .repainted
-                    .wait_timeout(redraw, left)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0;
+        let mut redraw = lock(&self.redraw);
+        while redraw.generation == generation && !redraw.repainted {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
             }
-            if redraw.generation != generation {
-                return;
-            }
-            let restored = redraw.restore.take();
-            if let Some((cols, rows)) = restored {
-                let _ = lock(&self.master).resize(size(cols, rows));
-            }
-            restored
-        };
-        if let Some((cols, rows)) = restored {
+            redraw = self
+                .repainted
+                .wait_timeout(redraw, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        if redraw.generation != generation {
+            return;
+        }
+        if let Some((cols, rows)) = redraw.restore.take() {
             lock(&self.buffer).term.resize(cols, rows);
+            let _ = lock(&self.master).resize(size(cols, rows));
         }
     }
 
@@ -669,5 +670,85 @@ fn size(cols: u16, rows: u16) -> PtySize {
         cols: cols.max(1),
         pixel_width: 0,
         pixel_height: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log::Log;
+    use hq_signals::status::Thresholds;
+    use portable_pty::native_pty_system;
+
+    fn dummy_claude(conversation: &str) -> Hosted {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        #[derive(Debug)]
+        struct NoopKiller;
+        impl ChildKiller for NoopKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+                Box::new(NoopKiller)
+            }
+        }
+        Hosted::new(HostedParts {
+            log: Arc::new(Log::open(
+                std::env::temp_dir().join(format!("hq-session-test-{}.log", std::process::id())),
+            )),
+            id: "sess-1".into(),
+            agent: Agent::Claude,
+            cwd: "/w".into(),
+            started_at_ms: 1000,
+            writer,
+            master: pair.master,
+            killer: Box::new(NoopKiller),
+            pid: None,
+            tracker: SessionTracker::new(true, Thresholds::default(), 1000),
+            conversation_known: true,
+            conversation: Some(conversation.into()),
+            shell: false,
+        })
+    }
+
+    #[test]
+    fn hook_session_end_does_not_mark_live_hosted_session_inactive() {
+        let hosted = dummy_claude("conv-1");
+        hosted.apply_program_status(EventKind::PromptSubmitted, 1100);
+        assert_eq!(hosted.status(), Status::Working);
+        hosted.apply_hook(EventKind::TurnComplete, 1200, "hook:Stop");
+        assert_eq!(hosted.status(), Status::DoneUnread);
+        // In-process /resume or /restart fires SessionEnd while the PTY stays alive.
+        hosted.apply_hook(EventKind::Ended, 1300, "hook:SessionEnd");
+        assert_ne!(hosted.status(), Status::Inactive);
+        // Real process exit still marks the session inactive.
+        hosted.apply(EventKind::Ended, 1400, "process");
+        assert_eq!(hosted.status(), Status::Inactive);
+    }
+
+    #[test]
+    fn report_from_adopts_resume_and_fork_transitions() {
+        let hosted = dummy_claude("conv-1");
+        assert_eq!(hosted.report_from("conv-1", Some("startup")), Report::Own);
+        assert_eq!(
+            hosted.report_from("conv-other", None),
+            Report::Foreign,
+            "unrelated conversation without restart source is foreign"
+        );
+        assert_eq!(
+            hosted.report_from("conv-2", Some("resume")),
+            Report::Adopted
+        );
+        assert_eq!(hosted.conversation_id().as_deref(), Some("conv-2"));
+        assert_eq!(hosted.report_from("conv-3", Some("fork")), Report::Adopted);
+        assert_eq!(hosted.conversation_id().as_deref(), Some("conv-3"));
     }
 }
