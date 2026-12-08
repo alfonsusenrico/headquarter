@@ -225,7 +225,7 @@ fn osc8_file_hyperlinks_survive_session_reattach() {
     let mut env = MiniEnv::new("osc8");
     env.stub(
         "agy",
-        r#"printf 'Previews: \033]8;;file:///tmp/demo%%20deck.pdf#L12\033\\Product\033]8;;\033\\ done\r\nready> '
+        r#"printf 'Previews: \033]8;;file:///tmp/demo%%20deck.pdf#L12\033\\Product\033]8;;\033\\ done\r\nready>\r\n'
 sleep 30"#,
     );
     env.start_daemon();
@@ -262,12 +262,12 @@ sleep 30"#,
     .unwrap();
     let mut seen = String::new();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && !seen.contains("ready> ") {
+    while Instant::now() < deadline && !seen.contains("ready>") {
         if let Ok(Some(Frame::Output(bytes))) = read_frame(&mut r1) {
             seen.push_str(&String::from_utf8_lossy(&bytes));
         }
     }
-    assert!(seen.contains("ready> "), "stub emitted link and prompt");
+    assert!(seen.contains("ready>"), "stub emitted link and prompt");
     drop((r1, w1));
 
     let (mut r2, mut w2) = env.connect();
