@@ -3468,6 +3468,7 @@ dependencies = [
 name = "hq-discovery"
 version = "0.6.0"
 dependencies = [
+ "rustix",
  "serde",
 ]
 

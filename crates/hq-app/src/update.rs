@@ -153,7 +153,75 @@ pub struct ReleaseNotes {
     pub version: Version,
     /// When it was published, as `26 Oct 2026`.
     pub date: Option<String>,
+    /// Optional non-bullet introductory paragraphs (such as protocol upgrade notes).
+    pub preamble: Vec<String>,
     pub changes: Vec<Change>,
+}
+
+/// Inline Markdown run inside a changelog heading, body, or preamble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanKind {
+    Plain,
+    Bold,
+    Code,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextSpan {
+    pub text: String,
+    pub kind: SpanKind,
+}
+
+/// Parses inline Markdown (`**bold**` and `` `code` ``) into styled text runs without
+/// dropping unmatched delimiters.
+pub fn parse_inline_markdown(input: &str) -> Vec<TextSpan> {
+    let mut spans: Vec<TextSpan> = Vec::new();
+    let mut plain = String::new();
+    let flush_plain = |plain: &mut String, spans: &mut Vec<TextSpan>| {
+        if !plain.is_empty() {
+            spans.push(TextSpan {
+                text: std::mem::take(plain),
+                kind: SpanKind::Plain,
+            });
+        }
+    };
+    let mut rest = input;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+            && end > 0
+        {
+            flush_plain(&mut plain, &mut spans);
+            let inner = &after[..end];
+            // Render inline backticks inside bold as clean text (still bold) rather than raw markers.
+            let cleaned = inner.replace('`', "");
+            spans.push(TextSpan {
+                text: cleaned,
+                kind: SpanKind::Bold,
+            });
+            rest = &after[end + 2..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`')
+            && end > 0
+        {
+            flush_plain(&mut plain, &mut spans);
+            spans.push(TextSpan {
+                text: after[..end].to_owned(),
+                kind: SpanKind::Code,
+            });
+            rest = &after[end + 1..];
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        plain.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    flush_plain(&mut plain, &mut spans);
+    spans
 }
 
 /// One changelog entry: its first sentence, shown as the headline, and the rest.
@@ -181,10 +249,16 @@ fn releases_between(json: &[u8], installed: Build, latest: Version) -> Option<Ve
         .filter(|release| release["draft"] != true && release["prerelease"] != true)
         .filter_map(|release| {
             let version = Version::parse(release["tag_name"].as_str()?)?;
-            (installed.is_older_than(version) && version <= latest).then(|| ReleaseNotes {
+            if !(installed.is_older_than(version) && version <= latest) {
+                return None;
+            }
+            let (preamble, changes) =
+                release_sections(release["body"].as_str().unwrap_or_default());
+            Some(ReleaseNotes {
                 version,
                 date: release["published_at"].as_str().and_then(display_date),
-                changes: changes_in(release["body"].as_str().unwrap_or_default()),
+                preamble,
+                changes,
             })
         })
         .collect();
@@ -192,12 +266,14 @@ fn releases_between(json: &[u8], installed: Build, latest: Version) -> Option<Ve
     Some(found)
 }
 
-/// The changelog entries in a release's notes: the "Release Notes" section the
-/// release workflow copies from `CHANGELOG.md`, up to the download tables. Entries are
-/// hard-wrapped with an indent; their lines are joined again.
-fn changes_in(body: &str) -> Vec<Change> {
+/// The preamble paragraphs and changelog entries in a release's notes: the "Release Notes"
+/// section the release workflow copies from `CHANGELOG.md`, up to the download tables.
+/// Entries are hard-wrapped with an indent; their lines are joined again.
+fn release_sections(body: &str) -> (Vec<String>, Vec<Change>) {
+    let mut preamble: Vec<String> = Vec::new();
     let mut entries: Vec<String> = Vec::new();
     let mut inside = false;
+    let mut in_preamble_paragraph = false;
     for line in body.lines() {
         if line.trim() == "## Release Notes" {
             inside = true;
@@ -210,6 +286,7 @@ fn changes_in(body: &str) -> Vec<Change> {
             break;
         }
         if let Some(entry) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            in_preamble_paragraph = false;
             entries.push(entry.trim().to_owned());
         } else if line.starts_with(' ')
             && !line.trim().is_empty()
@@ -217,25 +294,83 @@ fn changes_in(body: &str) -> Vec<Change> {
         {
             last.push(' ');
             last.push_str(line.trim());
+        } else if entries.is_empty() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                in_preamble_paragraph = false;
+            } else if in_preamble_paragraph && let Some(last) = preamble.last_mut() {
+                last.push(' ');
+                last.push_str(trimmed);
+            } else {
+                preamble.push(trimmed.to_owned());
+                in_preamble_paragraph = true;
+            }
         }
     }
-    entries.iter().map(|entry| split_lead(entry)).collect()
+    let changes = entries.iter().map(|entry| split_lead(entry)).collect();
+    (preamble, changes)
 }
 
-/// The first sentence, ending at a full stop or colon followed by a space, is the
-/// headline; an entry of one sentence is all headline.
+#[cfg(test)]
+fn changes_in(body: &str) -> Vec<Change> {
+    release_sections(body).1
+}
+
+/// The leading bold label (`**Title:** rest`) or first sentence outside inline Markdown
+/// becomes the headline; an entry of one sentence is all headline.
 fn split_lead(entry: &str) -> Change {
-    let end = entry
-        .char_indices()
-        .find(|&(index, c)| matches!(c, '.' | ':') && entry[index + 1..].starts_with(' '))
-        .map(|(index, _)| index + 1);
+    let trimmed = entry.trim();
+    if let Some(after) = trimmed.strip_prefix("**")
+        && let Some(close) = after.find("**")
+        && close > 0
+    {
+        let raw_lead = after[..close].trim();
+        let after_bold = after[close + 2..].trim_start();
+        let lead = raw_lead.trim_end_matches(':').trim_end().to_owned();
+        let rest = after_bold
+            .strip_prefix(':')
+            .or_else(|| after_bold.strip_prefix('—'))
+            .or_else(|| after_bold.strip_prefix("–"))
+            .or_else(|| after_bold.strip_prefix('-'))
+            .unwrap_or(after_bold)
+            .trim()
+            .to_owned();
+        return Change { lead, rest };
+    }
+    let mut in_bold = false;
+    let mut in_code = false;
+    let bytes = trimmed.as_bytes();
+    let mut index = 0;
+    let mut end = None;
+    while index < bytes.len() {
+        if !in_code && trimmed[index..].starts_with("**") {
+            in_bold = !in_bold;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b'`' {
+            in_code = !in_code;
+            index += 1;
+            continue;
+        }
+        if !in_bold
+            && !in_code
+            && matches!(bytes[index], b'.' | b':')
+            && trimmed[index + 1..].starts_with(' ')
+        {
+            end = Some(index + 1);
+            break;
+        }
+        let ch = trimmed[index..].chars().next().unwrap();
+        index += ch.len_utf8();
+    }
     match end {
         Some(end) => Change {
-            lead: entry[..end].to_owned(),
-            rest: entry[end..].trim().to_owned(),
+            lead: trimmed[..end].to_owned(),
+            rest: trimmed[end..].trim().to_owned(),
         },
         None => Change {
-            lead: entry.to_owned(),
+            lead: trimmed.to_owned(),
             rest: String::new(),
         },
     }
@@ -916,6 +1051,48 @@ mod tests {
         assert_eq!(
             phone_app_link(),
             "https://github.com/alfonsusenrico/headquarter/releases/latest/download/headquarter-android.apk"
+        );
+    }
+
+    #[test]
+    fn release_notes_preserve_preamble_and_parse_inline_markdown() {
+        let body = "## Release Notes\n\n**Protocol 18 upgrade:** Updating the desktop app also updates `hq`.\n\n- **Agent CLI updater:** Run `codex` updates with **live** output.\n- Plain lead. Rest with `code` and **strong** text.\n\n## Downloads\n";
+        let (preamble, changes) = release_sections(body);
+        assert_eq!(
+            preamble,
+            vec!["**Protocol 18 upgrade:** Updating the desktop app also updates `hq`."]
+        );
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].lead, "Agent CLI updater");
+        assert_eq!(changes[0].rest, "Run `codex` updates with **live** output.");
+        assert_eq!(changes[1].lead, "Plain lead.");
+        assert_eq!(changes[1].rest, "Rest with `code` and **strong** text.");
+
+        let spans = parse_inline_markdown(&changes[0].rest);
+        assert_eq!(
+            spans,
+            vec![
+                TextSpan {
+                    text: "Run ".into(),
+                    kind: SpanKind::Plain,
+                },
+                TextSpan {
+                    text: "codex".into(),
+                    kind: SpanKind::Code,
+                },
+                TextSpan {
+                    text: " updates with ".into(),
+                    kind: SpanKind::Plain,
+                },
+                TextSpan {
+                    text: "live".into(),
+                    kind: SpanKind::Bold,
+                },
+                TextSpan {
+                    text: " output.".into(),
+                    kind: SpanKind::Plain,
+                },
+            ]
         );
     }
 }

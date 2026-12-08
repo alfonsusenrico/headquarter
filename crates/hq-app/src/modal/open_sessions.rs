@@ -118,7 +118,7 @@ fn offerable(
             let remote = hosts
                 .get(&session.id)
                 .is_some_and(|host| *host != HostId::Local);
-            if !remote && !session.cwd.is_empty() && session.folder_exists {
+            if !remote && !session.cwd.is_empty() {
                 session.folder_exists = folder_exists(Path::new(&session.cwd));
             }
             session

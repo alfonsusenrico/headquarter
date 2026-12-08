@@ -261,8 +261,13 @@ fn detect_method(
     if let Some(package) = upstream_npm_package(agent_id) {
         for (needle, manager) in [
             ("/.nvm/", "nvm"),
+            ("/.fnm/", "fnm"),
+            ("/fnm_multishells/", "fnm"),
+            ("/Library/Application Support/fnm/", "fnm"),
             ("/.volta/", "volta"),
             ("/.bun/", "bun"),
+            ("/.yarn/", "yarn"),
+            ("/.config/yarn/global/", "yarn"),
             ("/pnpm/", "pnpm"),
             ("/Library/pnpm/", "pnpm"),
             ("/.local/share/pnpm/", "pnpm"),
@@ -278,10 +283,11 @@ fn detect_method(
             }
         }
 
-        // 3. Global node_modules (check directory writeability for sudo).
+        // 3. Global node_modules (check writeability of node_modules, installed package +
+        // scope directories, and binary symlink parent for sudo).
         if let Some(node_modules) = node_modules_root(resolved).or_else(|| node_modules_root(path))
         {
-            let needs_sudo = !writable(&node_modules);
+            let needs_sudo = !npm_global_writable(&node_modules, path, resolved, writable);
             return InstallMethod::NpmGlobal {
                 package: package.to_owned(),
                 needs_sudo,
@@ -289,13 +295,18 @@ fn detect_method(
         }
     }
 
-    // 4. Direct Homebrew bin symlink/binary (e.g., `/opt/homebrew/bin/codex` without Cellar).
-    if let Some(prefix) = &platform.homebrew
-        && (resolved.starts_with(prefix) || path.starts_with(prefix))
-    {
-        return InstallMethod::HomebrewFormula {
-            formula: default_brew_name(agent_id).to_owned(),
-        };
+    // 4. Direct Homebrew bin symlink/binary (e.g. `/opt/homebrew/bin/codex` or `<prefix>/opt/...`).
+    // Never match arbitrary `/usr/local/bin/*` symlinks on Intel macOS unless they resolve into
+    // Homebrew's Cellar/Caskroom/opt tree, because Intel `/usr/local` is shared with npm and manual installs.
+    if let Some(prefix) = &platform.homebrew {
+        let in_brew_opt = resolved.starts_with(prefix.join("opt"));
+        let non_usr_local = prefix != Path::new("/usr/local")
+            && (resolved.starts_with(prefix) || path.starts_with(prefix));
+        if in_brew_opt || non_usr_local {
+            return InstallMethod::HomebrewFormula {
+                formula: default_brew_name(agent_id).to_owned(),
+            };
+        }
     }
 
     // 5. Native self-updating CLIs (`claude update`, `agy update`).
@@ -305,12 +316,13 @@ fn detect_method(
         };
     }
 
-    // 6. Fallback when npm package is known (e.g. custom prefix).
+    // 6. Fallback when npm package is known (e.g. custom prefix or Intel `/usr/local/bin`).
     if let Some(package) = upstream_npm_package(agent_id) {
-        let dir = resolved.parent().unwrap_or(resolved);
+        let bin_dir = path.parent().unwrap_or(path);
+        let resolved_dir = resolved.parent().unwrap_or(resolved);
         return InstallMethod::NpmGlobal {
             package: package.to_owned(),
-            needs_sudo: !writable(dir),
+            needs_sudo: !writable(bin_dir) || !writable(resolved_dir),
         };
     }
 
@@ -332,6 +344,44 @@ fn node_modules_root(path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Checks whether a global `npm install -g` can replace the package and its binary symlink
+/// without `sudo`: requires write access to `node_modules`, the installed package directory
+/// (and its `@scope` directory when scoped), and the binary symlink's parent directory.
+fn npm_global_writable(
+    node_modules: &Path,
+    binary_path: &Path,
+    resolved: &Path,
+    writable: &dyn Fn(&Path) -> bool,
+) -> bool {
+    if !writable(node_modules) {
+        return false;
+    }
+    if let Some(bin_dir) = binary_path.parent()
+        && !writable(bin_dir)
+    {
+        return false;
+    }
+    if let Ok(rel) = resolved.strip_prefix(node_modules) {
+        let mut comps = rel.components();
+        if let Some(first) = comps.next() {
+            let first_dir = node_modules.join(first.as_os_str());
+            if !writable(&first_dir) {
+                return false;
+            }
+            // Scoped package (`@openai/codex`): check the package directory itself as well.
+            if first.as_os_str().to_string_lossy().starts_with('@')
+                && let Some(second) = comps.next()
+            {
+                let pkg_dir = first_dir.join(second.as_os_str());
+                if !writable(&pkg_dir) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn command_for_method(method: &InstallMethod) -> (Vec<String>, bool) {
@@ -370,6 +420,7 @@ fn command_for_method(method: &InstallMethod) -> (Vec<String>, bool) {
             let cmd = match manager.as_str() {
                 "pnpm" => vec!["pnpm".into(), "add".into(), "-g".into(), spec],
                 "bun" => vec!["bun".into(), "install".into(), "-g".into(), spec],
+                "yarn" => vec!["yarn".into(), "global".into(), "add".into(), spec],
                 _ => vec!["npm".into(), "install".into(), "-g".into(), spec],
             };
             (cmd, false)
@@ -393,25 +444,19 @@ fn format_command(command: &[String]) -> String {
         .join(" ")
 }
 
-/// Read-only writeability estimate for a directory on Unix (comparing ownership against
-/// the user's HOME directory and checking owner/world write bits).
+/// Accurate writeability check on Unix via POSIX `access(W_OK)`, respecting effective
+/// UID/GID, supplementary groups, ACLs, and read-only mounts. Falls back to the nearest
+/// existing ancestor if `dir` does not exist yet.
 #[cfg(unix)]
-fn is_dir_writable(dir: &Path, home: Option<&Path>) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::metadata(dir) else {
-        return false;
-    };
-    let mode = meta.mode();
-    let user_uid = home
-        .and_then(|home| std::fs::metadata(home).ok())
-        .map(|m| m.uid());
-    if user_uid == Some(0) {
-        return true;
+fn is_dir_writable(dir: &Path, _home: Option<&Path>) -> bool {
+    let mut current = Some(dir);
+    while let Some(path) = current {
+        if path.exists() {
+            return rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok();
+        }
+        current = path.parent();
     }
-    if user_uid == Some(meta.uid()) {
-        return (mode & 0o200) != 0;
-    }
-    (mode & 0o002) != 0
+    false
 }
 
 #[cfg(not(unix))]
@@ -617,5 +662,103 @@ mod tests {
         assert_eq!(plan.method, InstallMethod::PinnedOrCustom);
         assert!(!plan.can_run);
         assert!(plan.warnings.iter().any(|w| w.contains("pinned")));
+    }
+
+    #[test]
+    fn intel_usr_local_is_not_assumed_homebrew_and_partial_npm_ownership_requires_sudo() {
+        let intel_mac = Platform {
+            os: Os::Macos,
+            arch: "x86_64".into(),
+            distro: None,
+            wsl: false,
+            homebrew: Some(PathBuf::from("/usr/local")),
+        };
+        let codex_intel = report_with(
+            "codex",
+            Some("0.173.0"),
+            vec![Found {
+                path: PathBuf::from("/usr/local/bin/codex"),
+                target: Some(PathBuf::from("/usr/local/bin/codex")),
+                source: Source::ProcessPath,
+            }],
+            Some(0),
+        );
+        let plan = plan_update(&codex_intel, &intel_mac, Some("0.174.0".into()), &|_| false);
+        assert_eq!(
+            plan.method,
+            InstallMethod::NpmGlobal {
+                package: "@openai/codex".into(),
+                needs_sudo: true,
+            }
+        );
+
+        // Writable node_modules + bin, but root-owned @openai/codex still needs sudo.
+        let scoped_codex = report_with(
+            "codex",
+            Some("0.173.0"),
+            vec![Found {
+                path: PathBuf::from("/usr/local/bin/codex"),
+                target: Some(PathBuf::from(
+                    "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+                )),
+                source: Source::ProcessPath,
+            }],
+            Some(0),
+        );
+        let partial = plan_update(&scoped_codex, &intel_mac, Some("0.174.0".into()), &|dir| {
+            dir != Path::new("/usr/local/lib/node_modules/@openai/codex")
+        });
+        assert!(partial.needs_sudo);
+        assert_eq!(
+            partial.display_command,
+            "sudo npm install -g @openai/codex@latest"
+        );
+    }
+
+    #[test]
+    fn yarn_and_fnm_node_managers_are_detected() {
+        let yarn_report = report_with(
+            "codex",
+            Some("0.173.0"),
+            vec![Found {
+                path: PathBuf::from("/Users/me/.config/yarn/global/node_modules/.bin/codex"),
+                target: None,
+                source: Source::ProcessPath,
+            }],
+            Some(0),
+        );
+        let yarn_plan = plan_update(
+            &yarn_report,
+            &mac_platform(),
+            Some("0.174.0".into()),
+            &|_| false,
+        );
+        assert_eq!(
+            yarn_plan.display_command,
+            "yarn global add @openai/codex@latest"
+        );
+        assert!(!yarn_plan.needs_sudo);
+
+        let fnm_report = report_with(
+            "codex",
+            Some("0.173.0"),
+            vec![Found {
+                path: PathBuf::from("/Users/me/.fnm/node-versions/v22/installation/bin/codex"),
+                target: None,
+                source: Source::ProcessPath,
+            }],
+            Some(0),
+        );
+        let fnm_plan = plan_update(
+            &fnm_report,
+            &mac_platform(),
+            Some("0.174.0".into()),
+            &|_| false,
+        );
+        assert_eq!(
+            fnm_plan.display_command,
+            "npm install -g @openai/codex@latest"
+        );
+        assert!(!fnm_plan.needs_sudo);
     }
 }

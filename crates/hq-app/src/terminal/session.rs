@@ -171,6 +171,21 @@ impl TerminalSession {
                 {
                     break;
                 }
+                if batch.len() >= MAX_BATCH_EVENTS || bytes >= MAX_BATCH_BYTES {
+                    // Yield once to the foreground executor under sustained PTY output so
+                    // input events and paint ticks are never starved.
+                    let mut yielded = false;
+                    futures::future::poll_fn(|task_cx| {
+                        if yielded {
+                            std::task::Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            task_cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                }
             }
         });
         TerminalSession {
