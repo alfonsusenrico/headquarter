@@ -126,6 +126,7 @@ impl TerminalBuffer {
         };
         let mut out = String::with_capacity(4096);
         let mut active = Style::default();
+        let mut active_link: Option<String> = None;
 
         for row_idx in start..=last_row {
             let row = &grid[Line(row_idx)];
@@ -143,6 +144,16 @@ impl TerminalBuffer {
                     .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
                 {
                     continue;
+                }
+                let link = safe_hyperlink_uri(cell);
+                if link != active_link {
+                    if active_link.is_some() {
+                        out.push_str("\x1b]8;;\x07");
+                    }
+                    if let Some(ref uri) = link {
+                        let _ = write!(out, "\x1b]8;;{uri}\x07");
+                    }
+                    active_link = link;
                 }
                 let style = Style::from_cell(cell);
                 if style != active {
@@ -167,6 +178,9 @@ impl TerminalBuffer {
                     next_wrapped || row_content_len(next_row, cols) > 0
                 };
                 if !next_has_content {
+                    if active_link.take().is_some() {
+                        out.push_str("\x1b]8;;\x07");
+                    }
                     if active != Style::default() {
                         out.push_str("\x1b[0m");
                         active = Style::default();
@@ -176,7 +190,10 @@ impl TerminalBuffer {
             }
         }
 
-        // Reset SGR before positioning cursor relative to `last_row`.
+        // Close any active OSC 8 link and reset SGR before positioning cursor.
+        if active_link.take().is_some() {
+            out.push_str("\x1b]8;;\x07");
+        }
         if active != Style::default() {
             out.push_str("\x1b[0m");
         }
@@ -201,11 +218,19 @@ impl TerminalBuffer {
     }
 }
 
+fn safe_hyperlink_uri(cell: &Cell) -> Option<String> {
+    let link = cell.hyperlink()?;
+    let uri = link.uri();
+    let valid = !uri.is_empty() && !uri.chars().any(char::is_control);
+    valid.then(|| uri.to_owned())
+}
+
 fn row_content_len(row: &alacritty_terminal::grid::Row<Cell>, cols: usize) -> usize {
     for col in (0..cols).rev() {
         let cell = &row[Column(col)];
         let has_extra = cell.zerowidth().is_some_and(|extra| !extra.is_empty());
         let styled_blank = cell.bg != Color::Named(NamedColor::Background)
+            || cell.hyperlink().is_some()
             || cell.flags.intersects(
                 Flags::INVERSE | Flags::UNDERLINE | Flags::DOUBLE_UNDERLINE | Flags::STRIKEOUT,
             );
@@ -526,5 +551,58 @@ mod tests {
         let grid = dst.term.grid();
         assert_eq!(grid.cursor.point.line, Line(1));
         assert_eq!(grid.cursor.point.column, Column(0));
+    }
+
+    #[test]
+    fn osc8_hyperlinks_round_trip_across_rows_and_close_cleanly() {
+        let mut buf = TerminalBuffer::new();
+        buf.resize(20, 6);
+        buf.feed(
+            concat!(
+                "see \x1b]8;;file:///tmp/demo%20deck.pdf\x1b\\Product\x1b]8;;\x1b\\ ok\r\n",
+                "\x1b]8;;https://example.com/long\x07wrapped-hyperlink-label\x1b]8;;\x07 end"
+            )
+            .as_bytes(),
+        );
+        let snap = buf.snapshot(&Modes::new());
+
+        let mut dst = TerminalBuffer::new();
+        dst.resize(20, 6);
+        dst.feed(&snap);
+        let grid = dst.term.grid();
+
+        assert_eq!(grid[Line(0)][Column(3)].hyperlink(), None);
+        assert_eq!(
+            grid[Line(0)][Column(4)]
+                .hyperlink()
+                .as_ref()
+                .map(|link| link.uri()),
+            Some("file:///tmp/demo%20deck.pdf")
+        );
+        assert_eq!(
+            grid[Line(0)][Column(10)]
+                .hyperlink()
+                .as_ref()
+                .map(|link| link.uri()),
+            Some("file:///tmp/demo%20deck.pdf")
+        );
+        assert_eq!(grid[Line(0)][Column(11)].hyperlink(), None);
+
+        // Wrapped link spans row 1 col 0..20 and row 2 col 0..3, then closes before " end".
+        assert_eq!(
+            grid[Line(1)][Column(0)]
+                .hyperlink()
+                .as_ref()
+                .map(|link| link.uri()),
+            Some("https://example.com/long")
+        );
+        assert_eq!(
+            grid[Line(2)][Column(2)]
+                .hyperlink()
+                .as_ref()
+                .map(|link| link.uri()),
+            Some("https://example.com/long")
+        );
+        assert_eq!(grid[Line(2)][Column(3)].hyperlink(), None);
     }
 }

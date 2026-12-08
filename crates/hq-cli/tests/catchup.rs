@@ -217,3 +217,84 @@ sleep 30"#,
         "superseded spinner frames must be gone"
     );
 }
+
+/// OSC 8 `file://` hyperlinks printed by an agent survive catch-up snapshot replay when a
+/// viewer switches sessions and reattaches.
+#[test]
+fn osc8_file_hyperlinks_survive_session_reattach() {
+    let mut env = MiniEnv::new("osc8");
+    env.stub(
+        "agy",
+        r#"printf 'Previews: \033]8;;file:///tmp/demo%%20deck.pdf#L12\033\\Product\033]8;;\033\\ done\r\nready> '
+sleep 30"#,
+    );
+    env.start_daemon();
+
+    let (mut r1, mut w1) = env.connect();
+    write_frame(
+        &mut w1,
+        &Frame::request(&Request::New {
+            agent: Agent::Agy,
+            cwd: env.work().display().to_string(),
+            args: Vec::new(),
+            term: Some("xterm-256color".into()),
+            name: Some("osc8-check".into()),
+            group: None,
+        }),
+    )
+    .unwrap();
+    let session_id = match read_frame(&mut r1).unwrap() {
+        Some(Frame::Control(bytes)) => match Response::parse(&bytes).unwrap() {
+            Response::Created { session } => session.id,
+            other => panic!("unexpected response: {other:?}"),
+        },
+        other => panic!("unexpected frame: {other:?}"),
+    };
+
+    write_frame(
+        &mut w1,
+        &Frame::request(&Request::Attach {
+            session: session_id.clone(),
+            cols: 80,
+            rows: 24,
+        }),
+    )
+    .unwrap();
+    let mut seen = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !seen.contains("ready> ") {
+        if let Ok(Some(Frame::Output(bytes))) = read_frame(&mut r1) {
+            seen.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(seen.contains("ready> "), "stub emitted link and prompt");
+    drop((r1, w1));
+
+    let (mut r2, mut w2) = env.connect();
+    write_frame(
+        &mut w2,
+        &Frame::request(&Request::Attach {
+            session: session_id,
+            cols: 80,
+            rows: 24,
+        }),
+    )
+    .unwrap();
+    r2.get_ref()
+        .set_read_timeout(Some(Duration::from_millis(600)))
+        .unwrap();
+    let mut replay = Vec::new();
+    let collect_until = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < collect_until {
+        match read_frame(&mut r2) {
+            Ok(Some(Frame::Output(bytes))) => replay.extend_from_slice(&bytes),
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    let replay_text = String::from_utf8_lossy(&replay);
+    assert!(
+        replay_text.contains("\x1b]8;;file:///tmp/demo%20deck.pdf#L12\x07Product\x1b]8;;\x07"),
+        "catch-up snapshot must replay OSC 8 hyperlink cleanly: {replay_text:?}"
+    );
+}
