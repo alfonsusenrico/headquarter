@@ -43,7 +43,7 @@ The app SHALL show the selected computer's sessions as its desktop sidebar does,
 - **THEN** its unread mark clears on the phone
 
 ### Requirement: Session on the phone
-The app SHALL open a running session at the phone's width, show its terminal with scrollback, and send typed text, new lines, Enter and the key row's keys to it. Opening or typing SHALL make the phone the device in use, so the agent redraws at the phone's width. The terminal SHALL lay out a row's text again only when the row's content changes, not when the row only moves.
+The app SHALL open a session at the phone's width and resting keyboard-closed height, show its terminal with scrollback, and send typed text, Enter, and key-row keys. Opening or typing SHALL make the phone the device in use. Showing or hiding the keyboard SHALL pan a local viewport without sending PTY resizes, while pinch or rotation resizes SHALL settle first. Row layouts SHALL be reused when rows only move.
 
 #### Scenario: Answering a prompt
 - **WHEN** an agent shows a numbered permission prompt and the owner taps 1 in the key row
@@ -53,9 +53,13 @@ The app SHALL open a running session at the phone's width, show its terminal wit
 - **WHEN** the owner types a message into the agent's box and taps ⏎ in the key row
 - **THEN** the agent receives Enter after the typed text and sends the message
 
+#### Scenario: Showing and hiding the keyboard
+- **WHEN** the owner opens or closes the soft keyboard in an `agy` or other agent session on the phone
+- **THEN** no PTY resize is sent to the agent, the agent does not re-render, and the terminal pans locally so the active prompt and cursor stay visible above the keyboard with taps and drags mapped to their full-grid rows
+
 #### Scenario: Text size
 - **WHEN** the owner pinches the terminal larger
-- **THEN** the text grows, fewer columns fit, and the agent redraws at the new width
+- **THEN** the text grows, fewer columns fit, and once the pinch settles the agent redraws at the new width
 
 #### Scenario: Fast output
 - **WHEN** an agent prints lines quickly, so every row moves up each frame
