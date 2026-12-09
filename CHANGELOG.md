@@ -2,6 +2,18 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.7.1 (2026-12-09)
+
+Protocol stays at 18 so `0.6.0` and `0.7.0` hosts, desktops, and phones remain compatible.
+
+- **No terminal re-renders on Android keyboard show/hide**: the Android app now keeps the session
+  PTY at its resting keyboard-closed height instead of sending frame-by-frame resize events during
+  the soft keyboard animation, so `agy` and other agents no longer clear and re-render when the
+  keyboard opens or closes. While the keyboard is open, the terminal smoothly pans a local viewport
+  to keep the active prompt box and visible cursor above the key row, maps taps, links, and scroll
+  drags back to full-grid rows, and debounces pinch-to-zoom and rotation resizes so only one clean
+  resize is sent after settling.
+
 ## 0.7.0 (2026-12-08)
 
 Protocol stays at 18 so `0.6.0` hosts, desktops, and phones remain compatible. Update your desktop
