@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -55,6 +57,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,7 +73,9 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -148,6 +153,13 @@ fun SessionScreen(
     val ended = remember(version) { phone.terminalEnded() }
     val elsewhere = remember(version) { phone.inUseElsewhere() }
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.isImeVisible
+    val imeActive = imeVisible || WindowInsets.ime.getBottom(density) > 0
+    val extraKeyRowPx = with(density) { (48.dp + KeyGap).roundToPx() }
+    var restingKeyBarHeightPx by remember(shell) { mutableIntStateOf(0) }
+    var currentKeyBarHeightPx by remember(shell) { mutableIntStateOf(0) }
+    var snapToLiveNonce by remember(id, shell) { mutableIntStateOf(0) }
     var textSize by remember { mutableFloatStateOf(core.settings.textSize) }
     var grid by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var opened by remember { mutableStateOf(false) }
@@ -240,7 +252,7 @@ fun SessionScreen(
     val connected = status == LinkStatus.Connected
     // The agent's box may have changed while the link was down (D2).
     LaunchedEffect(connected) { typed.clearText() }
-    LaunchedEffect(grid != null, connected, problem) {
+    LaunchedEffect(id, shell, grid != null, connected, problem) {
         val size = grid
         if (size != null && !opened && connected && problem == null) {
             opened = true
@@ -248,7 +260,7 @@ fun SessionScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
         SessionHeader(row, shell, onBack, onShell = { go(Route.Shell(id)) })
         if (status is LinkStatus.Reconnecting) Banner("Reconnecting…", info = false)
         problem?.let { Banner(it, info = false, action = "Try again") { problem = null } }
@@ -261,60 +273,104 @@ fun SessionScreen(
         // Every key starts the next edit afresh: it may change or clear the agent's box (D2).
         val sendKey = { key: Key ->
             typed.clearText()
+            snapToLiveNonce++
             core.input { runCatching { phone.sendKey(key) } }
         }
         val linkAt = { row: Int, col: Int -> phone.linkAt(row.toUShort(), col.toUShort()) }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            TerminalView(
-                screen = screen,
-                textSize = textSize,
-                onTextSize = {
-                    textSize = it
-                    core.settings.textSize = it
-                },
-                onGrid = { cols, rows ->
-                    grid = cols to rows
-                    if (opened) core.terminal { phone.resize(cols.toUShort(), rows.toUShort()) }
-                },
-                onScroll = { lines, row, col -> core.io { phone.scroll(lines, row.toUShort(), col.toUShort()) } },
-                onTap = { row, col ->
-                    val link = linkAt(row, col)
-                    if (link != null) {
-                        openLink(context, link)
-                    } else {
-                        // On the agent's input line, the cursor goes where the owner tapped
-                        // (add-phone-cursor-movement D2); typing then starts there afresh.
-                        typed.clearText()
-                        core.input { runCatching { phone.moveCursorTo(row.toUShort(), col.toUShort()) } }
-                        typing.requestFocus()
-                        keyboard?.show()
-                    }
-                },
-                onLongPress = { row, col -> linkAt(row, col)?.let { copyLink(context, it) } },
-                modifier = Modifier.fillMaxSize(),
-            )
-            LiveInput(
-                state = typed,
-                shell = shell,
-                enterSends = enterSends(row?.agent, shell),
-                onEdit = { edit -> core.input { runCatching { phone.edit(edit.erase.toUInt(), edit.text) } } },
-                onEmptyBackspace = { core.input { runCatching { phone.edit(1u, "") } } },
-                onEnter = { sendKey(Key.ENTER) },
-                modifier = Modifier.align(Alignment.BottomStart).focusRequester(typing),
-            )
-        }
-        val keys = if (shell) ShellKeys else SessionKeys
-        Column(Modifier.background(LocalTokens.current.page).navigationBarsPadding().padding(bottom = 10.dp)) {
-            val pickImage =
-                if (shell) {
-                    null
+        // Keep the PTY at its resting keyboard-closed height while the IME opens or closes
+        // so inline agents such as agy do not re-render on keyboard show/hide
+        // (fix-android-keyboard-viewport-pan).
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val bodyHeightPx = constraints.maxHeight
+            val fullTerminalHeightPx =
+                if (imeActive) {
+                    restingTerminalHeightPx(
+                        bodyHeightPx = bodyHeightPx,
+                        visibleHeightPx = 1,
+                        restingKeyBarHeightPx = restingKeyBarHeightPx,
+                        currentKeyBarHeightPx = currentKeyBarHeightPx,
+                        imeActive = true,
+                        extraKeyRowPx = extraKeyRowPx,
+                    )
                 } else {
-                    { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                    null
                 }
-            if (WindowInsets.isImeVisible) {
-                FoldedKeys(keys, sendKey, pickImage)
-            } else {
-                KeyGrid(keys, if (shell) SHELL_COLUMNS else SESSION_COLUMNS, sendKey, pickImage)
+            Column(Modifier.fillMaxSize().imePadding()) {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    TerminalView(
+                        screen = screen,
+                        textSize = textSize,
+                        fullHeightPx = fullTerminalHeightPx,
+                        snapToLiveNonce = snapToLiveNonce,
+                        resetKey = id to shell,
+                        onTextSize = {
+                            textSize = it
+                            core.settings.textSize = it
+                        },
+                        onGrid = { cols, rows ->
+                            grid = cols to rows
+                            if (opened) core.terminal { phone.resize(cols.toUShort(), rows.toUShort()) }
+                        },
+                        onScroll = { lines, row, col ->
+                            core.io { phone.scroll(lines, row.toUShort(), col.toUShort()) }
+                        },
+                        onTap = { row, col ->
+                            val link = linkAt(row, col)
+                            if (link != null) {
+                                openLink(context, link)
+                            } else {
+                                // On the agent's input line, the cursor goes where the owner tapped
+                                // (add-phone-cursor-movement D2); typing then starts there afresh.
+                                typed.clearText()
+                                core.input { runCatching { phone.moveCursorTo(row.toUShort(), col.toUShort()) } }
+                                typing.requestFocus()
+                                keyboard?.show()
+                            }
+                        },
+                        onLongPress = { row, col -> linkAt(row, col)?.let { copyLink(context, it) } },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    LiveInput(
+                        state = typed,
+                        shell = shell,
+                        enterSends = enterSends(row?.agent, shell),
+                        onEdit = { edit ->
+                            snapToLiveNonce++
+                            core.input { runCatching { phone.edit(edit.erase.toUInt(), edit.text) } }
+                        },
+                        onEmptyBackspace = {
+                            snapToLiveNonce++
+                            core.input { runCatching { phone.edit(1u, "") } }
+                        },
+                        onEnter = { sendKey(Key.ENTER) },
+                        modifier = Modifier.align(Alignment.BottomStart).focusRequester(typing),
+                    )
+                }
+                val keys = if (shell) ShellKeys else SessionKeys
+                Column(
+                    Modifier
+                        .background(LocalTokens.current.page)
+                        .navigationBarsPadding()
+                        .padding(bottom = 10.dp)
+                        .onSizeChanged { size ->
+                            currentKeyBarHeightPx = size.height
+                            if (!imeActive) {
+                                restingKeyBarHeightPx = size.height
+                            }
+                        },
+                ) {
+                    val pickImage =
+                        if (shell) {
+                            null
+                        } else {
+                            { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                        }
+                    if (imeVisible) {
+                        FoldedKeys(keys, sendKey, pickImage)
+                    } else {
+                        KeyGrid(keys, if (shell) SHELL_COLUMNS else SESSION_COLUMNS, sendKey, pickImage)
+                    }
+                }
             }
         }
     }
