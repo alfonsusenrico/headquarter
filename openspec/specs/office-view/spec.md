@@ -1,4 +1,9 @@
-## ADDED Requirements
+# office-view Specification
+
+## Purpose
+Shows every sidebar session as a person in a small pixel-art office over the terminal pane, one room per group, so the owner sees at a glance who works, who waits for them and who is away, and can open a session from there. It shows only what the sidebar already knows and stores nothing.
+
+## Requirements
 
 ### Requirement: Opening and leaving the office
 The app SHALL show the office in place of the terminal pane, beside the sidebar, on Cmd-3 (Ctrl-Shift-3 on Linux and Windows), from a button in the full sidebar and in the icon rail, and from Window ▸ Office on macOS. The same shortcut or button, or Escape while the office has the keyboard, SHALL return to what the pane showed before. The shown session SHALL stay attached meanwhile.
