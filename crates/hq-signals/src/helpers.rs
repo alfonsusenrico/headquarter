@@ -20,7 +20,11 @@ pub fn hook_forward(socket: &Path, agent: &str, payload: Option<String>) {
     };
     let session = std::env::var(SESSION_ENV).ok();
     // Delivery failure (host gone, socket stale) is expected and ignored.
-    let _ = crate::forward::send(socket, agent, &raw, session.as_deref());
+    let _ = if crate::work::announces_background(&raw) {
+        crate::forward::deliver(socket, agent, &raw, session.as_deref())
+    } else {
+        crate::forward::send(socket, agent, &raw, session.as_deref())
+    };
 }
 
 fn read_stdin_text() -> String {
