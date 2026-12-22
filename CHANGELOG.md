@@ -5,8 +5,8 @@ All notable changes to Headquarter. Versions follow [Semantic Versioning](https:
 ## 0.8.0 (2026-12-22)
 
 Protocol stays at 18 so `0.6.0` and `0.7.x` hosts, desktops, and phones remain compatible. The new
-view is in the desktop app only; hosts and the Android app carry the new version number with no
-other changes.
+view is in the desktop app only. The background command fix is in the host, so update your servers
+too. The Android app carries the new version number with no other changes.
 
 - **Office view**: see your sessions as people in a small pixel-art office, one room per group.
   Working sessions type at their desks, those that need you queue in your office with a "?" or "!",
@@ -22,6 +22,9 @@ other changes.
   sessions on an Apple silicon laptop that came to about 6% of one core, against about 3% with the
   office closed. With macOS's Reduce Motion on, it is a still picture. Nothing about the office is
   stored or logged.
+- **Background commands always show**: on a busy machine, a command Claude Code started in the
+  background could be missed, so its session never showed it as background work. Headquarter now
+  takes in the start of a background command before the command runs.
 - **Known limits**: the office has not been tried on real Linux or Windows screens yet, and it does
   not read those systems' reduced motion setting, so it keeps moving there until you close it.
 
