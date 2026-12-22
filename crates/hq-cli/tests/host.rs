@@ -12,8 +12,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use hq_protocol::{
-    DeviceKind, ErrorCode, Frame, Holder, PROTOCOL_VERSION, Request, Response, SessionInfo,
-    read_frame, write_frame,
+    DeviceKind, ErrorCode, Footprint, Frame, Holder, PROTOCOL_VERSION, Request, Response,
+    SessionInfo, read_frame, write_frame,
 };
 use hq_signals::event::Agent;
 use hq_signals::forward::ForwardedPayload;
@@ -5460,14 +5460,21 @@ fn resources_cover_what_a_session_started_and_only_running_sessions() {
     wait_until("the busy child", || {
         footprint(&env).is_some_and(|footprint| footprint.processes >= 2)
     });
-    std::thread::sleep(Duration::from_secs(1));
-    let busy = footprint(&env).expect("a running session has figures");
+    // On Linux a process reads 0% until an earlier sample found CPU time on it, so a child
+    // first sampled as it started still reads 0% once more. Samples stay a second apart:
+    // each figure is the average since the one before.
+    let busy_now = |footprint: &Footprint| footprint.cpu.is_some_and(|cpu| cpu > 50.0);
+    let mut busy = Footprint::default();
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_secs(1));
+        busy = footprint(&env).expect("a running session has figures");
+        if busy_now(&busy) {
+            break;
+        }
+    }
     assert!(busy.processes >= 2, "the child counts: {busy:?}");
     assert!(busy.memory > 0);
-    assert!(
-        busy.cpu.is_some_and(|cpu| cpu > 50.0),
-        "the busy child shows on the second sample: {busy:?}"
-    );
+    assert!(busy_now(&busy), "the busy child's CPU shows: {busy:?}");
 
     assert!(matches!(
         env.connect().request(&Request::Kill {
