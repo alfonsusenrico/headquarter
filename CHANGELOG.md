@@ -2,6 +2,32 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.8.0 (2026-12-22)
+
+Protocol stays at 18 so `0.6.0` and `0.7.x` hosts, desktops, and phones remain compatible. The new
+view is in the desktop app only. The background command fix is in the host, so update your servers
+too. The Android app carries the new version number with no other changes.
+
+- **Office view**: see your sessions as people in a small pixel-art office, one room per group.
+  Working sessions type at their desks, those that need you queue in your office with a "?" or "!",
+  unread replies wait at the desk with an envelope, idle sessions wander off to the lounge, the
+  courtyard, the games or the campfire, and inactive ones are lit windows at home. Background agents
+  show as small robots beside the desk. Sessions running in another terminal, on a host that cannot
+  be reached, with an `agy` plan to review, or open on your phone each have their own look.
+- **Opening it**: press **Cmd-3** (Ctrl-Shift-3 on Linux and Windows), click the building button
+  beside the search field or in the icon rail, or choose **Window > Office** on macOS. Click a
+  person to open that session, or choose one with the arrow keys and Enter. Escape goes back. The
+  session you were looking at stays attached, and a reply that arrives meanwhile stays unread.
+- **What it costs**: it draws 12 times a second, only while it is open in a visible window. With 16
+  sessions on an Apple silicon laptop that came to about 6% of one core, against about 3% with the
+  office closed. With macOS's Reduce Motion on, it is a still picture. Nothing about the office is
+  stored or logged.
+- **Background commands always show**: on a busy machine, a command Claude Code started in the
+  background could be missed, so its session never showed it as background work. Headquarter now
+  takes in the start of a background command before the command runs.
+- **Known limits**: the office has not been tried on real Linux or Windows screens yet, and it does
+  not read those systems' reduced motion setting, so it keeps moving there until you close it.
+
 ## 0.7.1 (2026-12-09)
 
 Protocol stays at 18 so `0.6.0` and `0.7.0` hosts, desktops, and phones remain compatible.

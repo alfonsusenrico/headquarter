@@ -53,6 +53,9 @@ which finished while you were away.
   you look at other sessions; Cmd-T again puts it away.
 - **Your groups, your order.** Drag sessions into groups you make; the rest sit under
   Ungrouped. Collapse it all into an icon rail when you want the room.
+- **An office, for fun.** Cmd-3 shows your sessions as people in a pixel-art office, a
+  room per group: working at their desks, waiting in your office, or off to the lounge.
+  Click someone to open their session.
 - **Sessions that outlive the window.** A small background host owns your sessions:
   close the app, and they keep working. After a reboot or a crash, what was running
   starts again by itself, the session you were looking at first.
@@ -281,6 +284,7 @@ hq stop                       # end every session and the background host
 | Cmd-O | Ctrl-Shift-O | Add sessions to the sidebar |
 | Cmd-J | Ctrl-Shift-J | Show the next session that needs you |
 | Cmd-1 / Cmd-2 | Ctrl-Shift-1 / 2 | Move to the sidebar / the terminal |
+| Cmd-3 | Ctrl-Shift-3 | Show the office, or go back |
 | Cmd-T | Ctrl-Shift-T | Open or close the session's shell |
 | Cmd-B | Ctrl-Shift-B | Switch between the sidebar and the icon rail |
 | Cmd-G | Ctrl-Shift-G | Themes |
