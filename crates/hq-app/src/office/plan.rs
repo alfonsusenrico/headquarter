@@ -14,8 +14,12 @@ pub const TILE: i32 = 16;
 pub const STREET: i32 = 3;
 /// The campfire and the apartment building each take a square this wide.
 pub const CELL: i32 = 6;
+/// Your office, the lounge, the courtyard and the games beside each other.
 const COMMONS: i32 = 9;
 const MIN_WIDTH: i32 = 36;
+/// In a narrow pane the courtyard and the games go on a second line, this much lower.
+const SECOND_LINE: i32 = 7;
+const MIN_WIDTH_FOLDED: i32 = 23;
 const OWNER_OFFICE: i32 = 11;
 /// Lit windows beside each other in the apartment building.
 pub const WINDOWS_ACROSS: i32 = 7;
@@ -269,13 +273,15 @@ struct Arrangement {
     width: i32,
     /// Tiles from one desk to the next.
     pitch: i32,
+    /// The commons take two lines.
+    folded: bool,
 }
 
 fn ceil_div(a: i32, b: i32) -> i32 {
     (a + b - 1).div_euclid(b)
 }
 
-fn arrange(cast: &Cast, pitch: i32, most_across: i32) -> Arrangement {
+fn arrange(cast: &Cast, pitch: i32, most_across: i32, folded: bool) -> Arrangement {
     let wanted: Vec<Wanted> = cast
         .rooms
         .iter()
@@ -325,18 +331,27 @@ fn arrange(cast: &Cast, pitch: i32, most_across: i32) -> Arrangement {
     Arrangement {
         upper_height: height(&upper),
         lower_height: height(&lower),
-        width: width(&upper).max(width(&lower)).max(MIN_WIDTH),
+        width: width(&upper).max(width(&lower)).max(if folded {
+            MIN_WIDTH_FOLDED
+        } else {
+            MIN_WIDTH
+        }),
         upper,
         lower,
         pitch,
+        folded,
     }
 }
 
 impl Arrangement {
+    fn commons(&self) -> i32 {
+        COMMONS + if self.folded { SECOND_LINE } else { 0 }
+    }
+
     fn needs(&self) -> (i32, i32) {
         (
             self.width + CELL + 2,
-            self.upper_height + self.lower_height + COMMONS + 2 + STREET,
+            self.upper_height + self.lower_height + self.commons() + 2 + STREET,
         )
     }
 }
@@ -349,25 +364,34 @@ impl Plan {
             let (w, h) = arrangement.needs();
             (pane_w / (w * TILE)).min(pane_h / (h * TILE))
         };
+        // Never smaller than one point per art pixel: below that the pane shows a part.
+        let smallest = (frame.factor.ceil() as i32).max(1);
+        let hidden = |arrangement: &Arrangement| {
+            let (w, h) = arrangement.needs();
+            let over = |tiles: i32, pane: i32| (tiles - pane / (TILE * smallest)).max(0);
+            over(w, pane_w) + over(h, pane_h)
+        };
         let shape = f64::from(pane_w) / f64::from(pane_h);
         let score = |arrangement: &Arrangement| {
             let (w, h) = arrangement.needs();
-            f64::from(fitting(arrangement)) * 1e4
-                - f64::from(arrangement.upper_height + arrangement.lower_height) * 20.
+            f64::from(fitting(arrangement).max(smallest)) * 1e4
+                - f64::from(hidden(arrangement)) * 1e3
+                - f64::from(h - 2 - STREET) * 20.
                 + f64::from(arrangement.pitch) * 10.
                 - (f64::from(w) / f64::from(h) - shape).abs()
         };
-        let mut best = arrange(cast, 4, 2);
-        for pitch in [4, 3] {
-            for most_across in 2..=9 {
-                let other = arrange(cast, pitch, most_across);
-                if score(&other) > score(&best) {
-                    best = other;
+        let mut best = arrange(cast, 4, 2, false);
+        for folded in [false, true] {
+            for pitch in [4, 3] {
+                for most_across in 2..=9 {
+                    let other = arrange(cast, pitch, most_across, folded);
+                    if score(&other) > score(&best) {
+                        best = other;
+                    }
                 }
             }
         }
-        // Never smaller than one point per art pixel: below that the pane shows a part.
-        let fitted = fitting(&best).max(frame.factor.ceil() as i32).max(1);
+        let fitted = fitting(&best).max(smallest);
         let scale = (fitted + zoom).max(1);
         let laid_out = scale.min(fitted) * TILE;
         let (need_w, need_h) = best.needs();
@@ -377,8 +401,8 @@ impl Plan {
         // Spare room goes to the building first, then to the grass.
         let (spare_w, mut spare_h) = (width - need_w, height - need_h);
         let building_w = best.width + (spare_w - (spare_w / 3).min(5)).min(12);
-        let commons = COMMONS + ceil_div(spare_h, 2).min(3);
-        spare_h -= commons - COMMONS;
+        let commons = best.commons() + ceil_div(spare_h, 2).min(3);
+        spare_h -= commons - best.commons();
         let upper_h = best.upper_height + i32::from(spare_h > 0 && best.upper_height > 0);
         spare_h -= upper_h - best.upper_height;
         let lower_h = best.lower_height + i32::from(spare_h > 0 && best.lower_height > 0);
@@ -387,7 +411,7 @@ impl Plan {
         let tiles = (width * height) as usize;
         let (x, y) = (1, 1 + spare_h.max(0) / 2);
         let commons_y = y + upper_h;
-        let slack = (commons - COMMONS) / 2;
+        let slack = (commons - best.commons()) / 2;
         let office_y = commons_y + 1 + slack;
         let mut plan = Plan {
             width,
@@ -433,9 +457,17 @@ impl Plan {
         let gap = f64::from(x + building_w - 1 - from - 22) / 3.;
         let place = |tiles: i32, gaps: f64| from + tiles + (gap * gaps).round() as i32;
         let commons_top = commons_y + 2 + slack;
-        plan.lounge(place(0, 0.5), commons_top);
-        plan.courtyard(place(8, 1.5), commons_top);
-        plan.games(place(15, 2.5), commons_top);
+        if best.folded {
+            plan.lounge(from + (x + building_w - 1 - from - 8) / 2, commons_top);
+            let gap = (building_w - 2 - 14) / 3;
+            let second = commons_top + SECOND_LINE;
+            plan.courtyard(x + 1 + gap, second);
+            plan.games(x + building_w - 1 - gap - 7, second);
+        } else {
+            plan.lounge(place(0, 0.5), commons_top);
+            plan.courtyard(place(8, 1.5), commons_top);
+            plan.games(place(15, 2.5), commons_top);
+        }
         for row in [building.gate, building.gate + 1] {
             let wall = building.x + building.w;
             plan.gate((wall - 1, row), (wall, row));
@@ -877,13 +909,14 @@ pub mod tests {
     use super::super::route::route;
     use super::*;
 
-    pub const PANES: [Frame; 6] = [
+    pub const PANES: [Frame; 7] = [
         pane(1436, 914, 2.),
         pane(1160, 850, 2.),
         pane(1640, 1030, 1.),
         pane(820, 650, 1.25),
         pane(400, 760, 2.),
         pane(2200, 1300, 2.),
+        pane(567, 1063, 2.),
     ];
 
     const fn pane(width: i32, height: i32, factor: f32) -> Frame {
@@ -1010,6 +1043,15 @@ pub mod tests {
         assert_eq!(closer.scale, 6);
         assert_eq!(closer.building, plan.building);
         assert_eq!(Plan::new(&cast(16, 3, 3), frame, -9).scale, 1);
+    }
+
+    #[test]
+    fn a_narrow_window_shows_the_whole_office_too() {
+        // Half of a MacBook's screen, beside the sidebar.
+        let frame = PANES[6];
+        let plan = Plan::new(&cast(16, 2, 3), frame, 0);
+        assert!(plan.width * TILE * plan.scale < frame.width + TILE * plan.scale);
+        assert!(plan.height * TILE * plan.scale < frame.height + TILE * plan.scale);
     }
 
     #[test]

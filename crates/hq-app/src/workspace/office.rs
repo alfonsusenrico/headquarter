@@ -68,6 +68,7 @@ impl Workspace {
                     cx.notify();
                 }
                 OfficeEvent::Leave => this.close_office(window, cx),
+                OfficeEvent::Stepped(step) => this.follow_office_step(*step, cx),
             }
         });
         let follow = cx.observe_self(|this, cx| {
@@ -105,6 +106,21 @@ impl Workspace {
         };
         office.view.update(cx, |view, _| view.release(window));
         true
+    }
+
+    /// Whether the office's clock moves the sidebar too: two clocks would draw the window
+    /// up to 24 times a second (add-office-view D7).
+    pub(super) fn office_keeps_time(&self) -> bool {
+        self.office.is_some()
+    }
+
+    fn follow_office_step(&self, step: u64, cx: &mut Context<Self>) {
+        let Some((rate, _)) = &self.motion else {
+            return;
+        };
+        if step.is_multiple_of(rate.motion_steps()) {
+            cx.notify();
+        }
     }
 
     pub(super) fn set_office_visible(&self, visible: bool, cx: &mut Context<Self>) {

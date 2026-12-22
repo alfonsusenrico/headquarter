@@ -298,7 +298,8 @@ pub struct Workspace {
     sidebar_view: Entity<sidebar_view::SidebarView>,
     /// Steps sidebar motion while any is on screen (fix-sidebar-motion-redraw).
     /// The motion clock and the rate it runs at.
-    motion: Option<(model::MotionRate, Task<()>)>,
+    /// Without a task, the office's clock keeps the time.
+    motion: Option<(model::MotionRate, Option<Task<()>>)>,
     motion_epoch: Instant,
     rename: Option<Rename>,
     hover: HoverSlide,
@@ -1754,11 +1755,16 @@ impl Workspace {
             self.motion = None;
             return;
         };
+        let by_office = self.office_keeps_time();
         if self
             .motion
             .as_ref()
-            .is_some_and(|(running, _)| *running == rate)
+            .is_some_and(|(running, own)| *running == rate && own.is_none() == by_office)
         {
+            return;
+        }
+        if by_office {
+            self.motion = Some((rate, None));
             return;
         }
         let clock = cx.spawn_in(window, async move |this, cx| {
@@ -1769,7 +1775,7 @@ impl Workspace {
                 }
             }
         });
-        self.motion = Some((rate, clock));
+        self.motion = Some((rate, Some(clock)));
     }
 
     /// Which of a working row's dots is lit now, or `None` while motion is held still.

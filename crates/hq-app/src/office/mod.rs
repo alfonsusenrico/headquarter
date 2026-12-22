@@ -57,6 +57,8 @@ pub enum OfficeEvent {
     Open(String),
     /// Back to what the pane showed before.
     Leave,
+    /// Everyone moved a step. The sidebar's motion follows it, so both share a frame.
+    Stepped(u64),
 }
 
 struct Drag {
@@ -208,6 +210,7 @@ impl OfficeView {
                 cx.background_executor().timer(MOTION_STEP).await;
                 let moved = this.update(cx, |office, cx| {
                     office.world.advance();
+                    cx.emit(OfficeEvent::Stepped(u64::from(office.world.step)));
                     cx.notify();
                 });
                 if moved.is_err() {
@@ -512,7 +515,10 @@ impl OfficeView {
         );
         let height = px(text_size + 5.);
         let width = line.width() + px(8. + phone);
-        // A name at the edge of the pane stays readable.
+        // A name at the edge of the pane stays readable; one beyond it is not shown.
+        if !self.pane.contains(&at) {
+            return;
+        }
         let left = (at.x - width / 2.)
             .min(self.pane.right() - width - px(3.))
             .max(self.pane.left() + px(3.));
@@ -662,7 +668,8 @@ impl OfficeView {
         };
         div()
             .absolute()
-            .right(px(10.))
+            // The home building and the campfire are on the right.
+            .left(px(10.))
             .bottom(px(10.))
             .occlude()
             .flex()

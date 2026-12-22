@@ -376,6 +376,32 @@ fn after(member: &Member) -> String {
     }
 }
 
+/// The widest a name's tag gets, in art pixels, and the least it can always have.
+const WIDEST: i32 = 90;
+const SHORTEST: i32 = TILE * 3 - 5;
+
+/// Names of people who stay where they are get the room up to the next one, so fewer are
+/// shortened. Someone walking by changes nothing.
+fn give_room(labels: &mut [Label], world: &World) {
+    let still: Vec<(f32, f32)> = present(world)
+        .filter(|(walker, _)| !walker.walking())
+        .map(|(walker, _)| (walker.x, walker.y))
+        .collect();
+    for label in labels.iter_mut().filter(|l| l.kind == LabelKind::Name) {
+        let own = still
+            .iter()
+            .position(|(x, y)| *x == label.x && (label.y - y - 5.).abs() < 2.);
+        let Some(own) = own else { continue };
+        let nearest = still
+            .iter()
+            .enumerate()
+            .filter(|(index, (_, y))| *index != own && (y - still[own].1).abs() < 14.)
+            .map(|(_, (x, _))| (x - label.x).abs() as i32)
+            .min();
+        label.widest = nearest.map_or(WIDEST, |far| (far - 5).clamp(SHORTEST, WIDEST));
+    }
+}
+
 /// The room names with their counts, the people's names and "Home".
 pub fn labels(world: &World, chosen: &[Option<&str>]) -> Vec<Label> {
     let is_chosen = |id: &str| chosen.contains(&Some(id));
@@ -421,7 +447,7 @@ pub fn labels(world: &World, chosen: &[Option<&str>]) -> Vec<Label> {
             text: member.name.clone(),
             after: after(member),
             phone: member.phone.is_some(),
-            widest: if chosen { 90 } else { TILE * 3 - 5 },
+            widest: if chosen { WIDEST } else { SHORTEST },
             x: walker.x,
             y: walker.y + if sitting { 6. } else { 5. },
             kind: if chosen {
@@ -432,6 +458,7 @@ pub fn labels(world: &World, chosen: &[Option<&str>]) -> Vec<Label> {
         };
         if chosen { &mut last } else { &mut labels }.push(label);
     }
+    give_room(&mut labels, world);
     let home = Home::of(world);
     let residents: Vec<_> = residents(world).collect();
     if !residents.is_empty() {
@@ -439,7 +466,7 @@ pub fn labels(world: &World, chosen: &[Option<&str>]) -> Vec<Label> {
             text: format!("Home {}", residents.len()),
             after: String::new(),
             phone: false,
-            widest: 90,
+            widest: WIDEST,
             x: (home.left + 41) as f32,
             y: (home.top - 11) as f32,
             kind: LabelKind::Name,
@@ -452,7 +479,7 @@ pub fn labels(world: &World, chosen: &[Option<&str>]) -> Vec<Label> {
                 text: member.name.clone(),
                 after: String::new(),
                 phone: member.phone.is_some(),
-                widest: 90,
+                widest: WIDEST,
                 x: (home.left + x + 5) as f32,
                 y: (home.top + y - 7) as f32,
                 kind: LabelKind::Chosen,
