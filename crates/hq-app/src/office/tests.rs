@@ -307,3 +307,115 @@ fn the_whole_scene_is_drawn_in_both_modes() {
         }
     }
 }
+
+/// The scene over the whole window, without the names.
+#[cfg(target_os = "macos")]
+struct SceneOnly(Entity<OfficeView>);
+
+#[cfg(target_os = "macos")]
+impl Render for SceneOnly {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let view = self.0.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                view.update(cx, |office, _| {
+                    office.lay_out(bounds, window.scale_factor());
+                    office.paint_scene(bounds, window);
+                });
+            },
+        )
+        .size_full()
+    }
+}
+
+/// Drawn by the graphics card, every pixel is the one the artwork asks for: nothing is
+/// smoothed, shifted or cut (add-office-view D6). Rounding adds up to 3 of 255 where the
+/// lamps' glows overlap, each a stack of translucent layers.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_graphics_card_draws_every_pixel_as_the_artwork_has_it() {
+    use std::sync::Arc;
+
+    use gpui::{AppContext, HeadlessAppContext};
+
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui::NoopTextSystem::new()),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    for theme in [Theme::dark(), Theme::light()] {
+        let window = cx
+            .open_window(size(px(1100.), px(700.)), |_, cx| {
+                let office = cx.new(|cx| {
+                    let mut view = OfficeView::new(day_cast(), &theme, false, true, None, cx);
+                    (0..40).for_each(|_| view.world.advance());
+                    view
+                });
+                cx.new(|_| SceneOnly(office))
+            })
+            .expect("a window");
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .expect("drawn");
+        let shot = cx.capture_screenshot(window.into()).expect("a picture");
+        let (ideal, camera, by, held) = cx
+            .update_window(window.into(), |root, _, cx| {
+                let root = root.downcast::<SceneOnly>().expect("the scene");
+                let office = root.read(cx).0.clone();
+                office.update(cx, |office, _| {
+                    let plan = &office.world.plan;
+                    let (width, height) = (plan.width * TILE, plan.height * TILE);
+                    let floor = art::floor(plan, &office.palette);
+                    let mut ideal = pen::Picture::of(&floor, 0, 0, width, height);
+                    let (world, palette) = (&office.world, &office.palette);
+                    for item in scene::items(world, palette, &mut office.wardrobe, None) {
+                        ideal.draw(&item.rects, 0, 0);
+                    }
+                    (ideal, office.camera, plan.scale, office.pictures.held())
+                })
+            })
+            .expect("the ideal");
+        assert!(held > 20, "{held} pictures");
+        let (mut compared, mut wrong) = (0, 0);
+        for (x, y, pixel) in shot.enumerate_pixels() {
+            let art = |at: u32, from: i32| (at as i32 - from).div_euclid(by);
+            let (column, row) = (art(x, camera.0), art(y, camera.1));
+            if !(0..ideal.width).contains(&column) || !(0..ideal.height).contains(&row) {
+                continue;
+            }
+            compared += 1;
+            let wanted = ideal.pixels[(row * ideal.width + column) as usize];
+            let same = (0..3).all(|part| pixel.0[part].abs_diff(wanted[part]) <= 3);
+            wrong += usize::from(!same);
+        }
+        assert!(compared > 1_000_000, "{compared} pixels compared");
+        assert_eq!(wrong, 0, "of {compared} pixels");
+    }
+}
+
+/// At any scale factor, pictures start and end on whole device pixels.
+#[test]
+fn pictures_lie_on_whole_device_pixels() {
+    for factor in [1., 1.25, 1.5, 2.] {
+        let view = View {
+            left: 341,
+            top: -57,
+            scale: 3,
+            factor,
+        };
+        let area = view.area(17, 23, 11, 9);
+        let device = |value: Pixels| f32::from(value) * factor;
+        for (got, wanted) in [
+            (device(area.origin.x), 341. + 51.),
+            (device(area.origin.y), -57. + 69.),
+            (device(area.size.width), 33.),
+            (device(area.size.height), 27.),
+        ] {
+            assert!(
+                (got - wanted).abs() < 0.01,
+                "{got} for {wanted} at {factor}"
+            );
+        }
+    }
+}

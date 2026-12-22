@@ -427,6 +427,15 @@ impl OfficeView {
     // ---- drawing --------------------------------------------------------------------------
 
     fn paint(&mut self, pane: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let view = self.paint_scene(pane, window);
+        let chosen = [self.chosen.as_deref(), self.pointed.as_deref()];
+        for label in scene::labels(&self.world, &chosen) {
+            self.paint_label(&label, view, window, cx);
+        }
+    }
+
+    /// Everything but the names.
+    fn paint_scene(&mut self, pane: Bounds<Pixels>, window: &mut Window) -> View {
         let factor = window.scale_factor();
         let device = |value: Pixels| (f32::from(value) * factor).round() as i32;
         let view = View {
@@ -448,10 +457,7 @@ impl OfficeView {
         for item in items {
             self.pictures.draw(&item.rects, view, window);
         }
-        let chosen = [self.chosen.as_deref(), self.pointed.as_deref()];
-        for label in scene::labels(&self.world, &chosen) {
-            self.paint_label(&label, view, window, cx);
-        }
+        view
     }
 
     fn paint_label(&mut self, label: &Label, view: View, window: &mut Window, cx: &mut App) {
