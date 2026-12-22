@@ -206,6 +206,15 @@ impl WorkTracker {
     }
 }
 
+/// Whether a hook payload announces a background call. The host lists the agent's processes
+/// for it, so it has to be taken in before the call starts its own.
+pub fn announces_background(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw).is_ok_and(|raw| {
+        raw.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse")
+            && background_kind(&raw).is_some()
+    })
+}
+
 /// A background Bash call or a Monitor call; anything else is not followed.
 fn background_kind(raw: &Value) -> Option<Kind> {
     match raw.get("tool_name").and_then(Value::as_str)? {
@@ -285,6 +294,21 @@ mod tests {
         assert_eq!(work.summary().agents, 2);
         work.program_status(Agent::Claude, &report(ProgramState::Clear, None, None));
         assert_eq!(work.summary().agents, 0);
+    }
+
+    #[test]
+    fn only_the_start_of_a_background_call_is_announced() {
+        let call = |event: &str, tool: &str, background: bool| {
+            json!({"hook_event_name": event, "tool_name": tool, "tool_use_id": "t",
+                "tool_input": {"command": "x", "run_in_background": background}})
+            .to_string()
+        };
+        assert!(announces_background(&call("PreToolUse", "Bash", true)));
+        assert!(announces_background(&call("PreToolUse", "Monitor", false)));
+        assert!(!announces_background(&call("PreToolUse", "Bash", false)));
+        assert!(!announces_background(&call("PreToolUse", "Read", true)));
+        assert!(!announces_background(&call("PostToolUse", "Bash", true)));
+        assert!(!announces_background("not json"));
     }
 
     #[test]
