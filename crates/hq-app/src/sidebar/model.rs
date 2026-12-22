@@ -426,6 +426,14 @@ impl MotionRate {
             MotionRate::Pulse => MOTION_STEP,
         }
     }
+
+    /// The same step counted in [`MOTION_STEP`]s, for a clock that runs at that pace.
+    pub fn motion_steps(self) -> u64 {
+        match self {
+            MotionRate::Dots => 3,
+            MotionRate::Pulse => 1,
+        }
+    }
 }
 
 /// What the sidebar's motion needs: the waiting dot of a collapsed group waiting on the
@@ -1281,6 +1289,10 @@ mod tests {
         assert_eq!(at(1_000), Some(0), "one turn a second");
         assert_eq!(MotionRate::Dots.step(), Duration::from_millis(250));
         assert_eq!(MotionRate::Pulse.step(), MOTION_STEP);
+        for rate in [MotionRate::Dots, MotionRate::Pulse] {
+            let counted = MOTION_STEP * rate.motion_steps() as u32;
+            assert!(rate.step().abs_diff(counted) < Duration::from_micros(1));
+        }
     }
 
     #[test]

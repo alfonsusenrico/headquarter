@@ -15,6 +15,7 @@ mod menus;
 mod merged;
 mod modal;
 mod notifications;
+mod office;
 mod process;
 mod settings;
 mod setup;

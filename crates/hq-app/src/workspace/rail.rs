@@ -191,6 +191,7 @@ impl Workspace {
                 })
                 .on_click(cx.listener(|this, _, window, cx| this.show_open_sessions(window, cx)))
                 .into_any_element(),
+            self.render_office_button(true, cx),
         ];
         for item in model::rail_items(items) {
             out.push(match item {

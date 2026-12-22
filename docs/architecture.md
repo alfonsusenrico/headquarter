@@ -72,6 +72,10 @@ the behaviour.
   list, `merged.rs` merges the hosts' groups by name, `workspace/hosts.rs` is the Hosts
   menu; `workspace/groups.rs` draws the owner's groups and handles dragging sessions into
   them;
+  `office/` is the office view: `cast.rs` (who is in it), `plan.rs`, `route.rs` and
+  `seating.rs` (rooms, paths, places) and `scene.rs`, `people.rs` and `art.rs` (the
+  artwork) use no GPUI, `pictures.rs` keeps the enlarged pictures and `mod.rs` is the
+  view; `workspace/office.rs` shows it over the pane;
   `shortcuts.rs` keeps app shortcuts off the keys agents use; `menus.rs` (macOS menus),
   `notifications.rs` (when to notify); `setup.rs` is the first-run screen and
   `shell.rs` the root view that shows it before the workspace; `app_state.rs` keeps

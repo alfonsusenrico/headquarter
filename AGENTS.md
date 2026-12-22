@@ -35,8 +35,8 @@ and shows provider usage. Targets macOS and Linux; Windows runs as a remote clie
 - **Sent images (2026-11-06):** stored owner-only in `images/<session id>/`, deleted after 7 days or with the session (`host/images.rs`).
 
 Capabilities: database, deployed
-Design surface: desktop application (session sidebar, terminal pane, quota footer), and a phone
-app (Android: home mirroring the sidebar, session terminal with a key row, pairing, settings)
+Design surface: desktop application (session sidebar, terminal pane, quota footer, and an
+office view over the pane), and a phone app (Android: home mirroring the sidebar, session terminal with a key row, pairing, settings)
 Delivery: us
 Language: UI text English; relative ages as `0m`, `1m`, `3h`, `2d`, `5w` (no seconds); times in local 12-hour format.
 

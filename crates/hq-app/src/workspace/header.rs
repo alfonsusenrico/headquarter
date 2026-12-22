@@ -55,6 +55,9 @@ impl Workspace {
         if self.whats_new_shown() {
             return self.render_whats_new(cx);
         }
+        if let Some(office) = &self.office {
+            return office.element();
+        }
         let body = self.render_pane_body(cx);
         let Some(session) = self.shown_id().and_then(|id| self.session(id)).cloned() else {
             return body;

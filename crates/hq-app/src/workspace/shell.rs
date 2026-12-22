@@ -53,6 +53,14 @@ impl Workspace {
             return;
         };
         let id = id.clone();
+        // Out of sight behind the office, the panel is shown rather than closed.
+        if self.leave_office(window, cx) && self.shell_panels.contains(&id) {
+            if let Some(shell) = &self.shell {
+                window.focus(&shell.view.focus_handle(cx), cx);
+            }
+            cx.notify();
+            return;
+        }
         if self.shell_panels.contains(&id) {
             self.close_shell(&id, true, window, cx);
         } else {
