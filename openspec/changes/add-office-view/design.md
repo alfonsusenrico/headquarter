@@ -80,6 +80,10 @@ The sidebar and the office therefore cannot disagree.
 port the accepted preview's rules and are unit tested. Random choices (idle spots, the cat) use a
 small seeded generator, so tests repeat and no dependency is added.
 
+In a narrow pane, such as half a laptop screen beside the sidebar, the courtyard and the games move
+to a second line under your office and the lounge, so the whole office still shows. The plan picks
+whichever arrangement hides least and then draws largest (added while building, 2026-12-22).
+
 When the office opens, everyone is placed where they belong. Only later changes make people walk.
 If no path exists, a person is placed at the destination rather than left stuck.
 
@@ -101,9 +105,10 @@ processor (ten times the cost).
 
 ### D7. Motion
 
-The office view has its own clock at 12 frames a second (`MotionRate::Pulse`'s step), separate from
-the sidebar's. It runs only while the office is shown and `window_visible` is true. Closing the office
-drops it. Coming back to a visible window places everyone where they now belong.
+The office view has its own clock at 12 frames a second (`MotionRate::Pulse`'s step), and it
+keeps the time for the sidebar's motion too while the office is open. Two clocks drew the window up to
+16 times a second and cost 7.5 to 8.8% of a core instead of 5.7 to 5.9%. It runs only while the office
+is shown and `window_visible` is true. Closing the office drops it. Coming back to a visible window places everyone where they now belong.
 
 With reduced motion the clock never runs. The office is a still picture that is redrawn when a
 session changes, with people placed directly.
@@ -112,7 +117,8 @@ session changes, with people placed directly.
 Windows it is always false today, so the office moves there until it is closed. Reading that setting
 on those systems is a separate change.
 
-The clock notifies the office view, not the workspace, so the cached sidebar is reused between frames.
+The clock notifies the office view, and the workspace only on the steps the sidebar needs, so the
+cached sidebar is reused on the others.
 
 ### D8. Using it
 

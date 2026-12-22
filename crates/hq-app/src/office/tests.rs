@@ -419,3 +419,57 @@ fn pictures_lie_on_whole_device_pixels() {
         }
     }
 }
+
+/// WCAG AA for names and counts, on the tag over any floor and on the wall.
+#[test]
+fn names_are_readable_in_both_modes() {
+    let luminance = |Color([r, g, b, _]): Color| {
+        let part = |value: u8| {
+            let value = f64::from(value) / 255.;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(r) + 0.7152 * part(g) + 0.0722 * part(b)
+    };
+    let contrast = |one: Color, two: Color| {
+        let (one, two) = (luminance(one), luminance(two));
+        (one.max(two) + 0.05) / (one.min(two) + 0.05)
+    };
+    let over = |Color([r, g, b, a]): Color, under: Color| {
+        let mix = |top: u8, low: u8| {
+            let share = f64::from(a) / 255.;
+            (f64::from(top) * share + f64::from(low) * (1. - share)).round() as u8
+        };
+        Color([
+            mix(r, under.0[0]),
+            mix(g, under.0[1]),
+            mix(b, under.0[2]),
+            255,
+        ])
+    };
+    for theme in [Theme::dark(), Theme::light()] {
+        let palette = Palette::of(&theme);
+        let colors = LabelColors::of(&palette);
+        for (name, floor) in [
+            ("grass", palette.grass_a),
+            ("wood", palette.wood_a),
+            ("hall", palette.hall_a),
+            ("path", palette.path_b),
+            ("home", palette.home),
+        ] {
+            let tag = contrast(colors.text, over(palette.label, floor));
+            assert!(tag >= 4.5, "{:?} tag on {name}: {tag:.1}", palette.mode);
+        }
+        for (name, text, back) in [
+            ("room name", colors.text, palette.wall),
+            ("room count", colors.count, palette.wall),
+            ("chosen", colors.chosen, colors.text),
+        ] {
+            let found = contrast(text, back);
+            assert!(found >= 4.5, "{:?} {name}: {found:.1}", palette.mode);
+        }
+    }
+}
