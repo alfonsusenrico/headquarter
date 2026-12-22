@@ -7,6 +7,8 @@
 pub enum Shortcut {
     FocusSidebar,
     FocusTerminal,
+    /// Shows or leaves the office (add-office-view D9).
+    Office,
     NewSession,
     OpenSessions,
     NextNeedingYou,
@@ -98,7 +100,7 @@ const fn entry(
 }
 
 /// Every app shortcut, in the order the window lists them.
-pub const SHORTCUTS: [Entry; 14] = [
+pub const SHORTCUTS: [Entry; 15] = [
     entry(
         Shortcut::NewSession,
         "n",
@@ -145,6 +147,16 @@ pub const SHORTCUTS: [Entry; 14] = [
             Area::Window,
             "Focus Terminal",
             "Move the keyboard to the session's terminal.",
+        )
+    },
+    Entry {
+        shifted: Some("#"),
+        ..entry(
+            Shortcut::Office,
+            "3",
+            Area::Window,
+            "Office",
+            "See every session as a person in an office, or go back.",
         )
     },
     entry(
@@ -438,7 +450,7 @@ mod tests {
     }
 
     /// Every shortcut; the match fails to compile when one is added without a row here.
-    const ALL: [Shortcut; 14] = [
+    const ALL: [Shortcut; 15] = [
         Shortcut::FocusSidebar,
         Shortcut::FocusTerminal,
         Shortcut::NewSession,
@@ -453,6 +465,7 @@ mod tests {
         Shortcut::ToggleShell,
         Shortcut::KeyboardShortcuts,
         Shortcut::Usage,
+        Shortcut::Office,
     ];
 
     fn _every_shortcut_is_in_all(shortcut: Shortcut) {
@@ -470,7 +483,8 @@ mod tests {
             | Shortcut::Hide
             | Shortcut::ToggleShell
             | Shortcut::KeyboardShortcuts
-            | Shortcut::Usage => {}
+            | Shortcut::Usage
+            | Shortcut::Office => {}
         }
     }
 

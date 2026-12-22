@@ -57,6 +57,7 @@ mod header;
 mod hosts;
 mod in_use;
 mod notice;
+mod office;
 mod quit;
 mod rail;
 mod remote;
@@ -208,6 +209,8 @@ pub struct Workspace {
     home: Option<String>,
     selected: Option<String>,
     pane: Pane,
+    /// The office, while it covers the pane (add-office-view D2).
+    office: Option<office::Office>,
     sidebar_focus: FocusHandle,
     modal: Option<Modal>,
     /// The providers as discovery last reported them, for New session.
@@ -401,6 +404,7 @@ impl Workspace {
             home: hq_signals::paths::home().map(|home| home.to_string_lossy().into_owned()),
             selected: None,
             pane: Pane::Empty,
+            office: None,
             sidebar_focus: cx.focus_handle(),
             modal: None,
             providers: Vec::new(),
@@ -674,6 +678,7 @@ impl Workspace {
             return;
         }
         self.window_visible = visible;
+        self.set_office_visible(visible, cx);
         if visible {
             self.reload_settings(window, cx);
             self.start_reload_timer(window, cx);
@@ -1239,6 +1244,10 @@ impl Workspace {
         };
         self.pending_shown = None;
         self.leave_whats_new();
+        // The session already in the pane comes back too, so this redraws in every case.
+        if self.leave_office(window, cx) {
+            cx.notify();
+        }
         self.selected = Some(info.id.clone());
         if let Some(path) = crate::app_state::path() {
             // A lost write only means the next launch shows nothing in particular.
@@ -2592,11 +2601,17 @@ impl Workspace {
     fn run_shortcut(&mut self, shortcut: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
         match shortcut {
             Shortcut::FocusSidebar => window.focus(&self.sidebar_focus, cx),
-            Shortcut::FocusTerminal => match &self.pane {
-                Pane::Terminal { view, .. } => window.focus(&view.focus_handle(cx), cx),
-                Pane::Details(_) => window.focus(&self.pane_focus, cx),
-                Pane::Empty => {}
-            },
+            Shortcut::FocusTerminal => {
+                if self.leave_office(window, cx) {
+                    cx.notify();
+                }
+                match &self.pane {
+                    Pane::Terminal { view, .. } => window.focus(&view.focus_handle(cx), cx),
+                    Pane::Details(_) => window.focus(&self.pane_focus, cx),
+                    Pane::Empty => {}
+                }
+            }
+            Shortcut::Office => self.toggle_office(window, cx),
             Shortcut::NewSession => self.show_new_session(window, cx),
             Shortcut::OpenSessions => self.show_open_sessions(window, cx),
             Shortcut::NextNeedingYou => self.jump_to_next_needing(window, cx),
@@ -3687,9 +3702,14 @@ impl Workspace {
         div()
             .flex_none()
             .pb(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
             .child(
                 div()
                     .id("command-field")
+                    .flex_1()
+                    .min_w_0()
                     .h(px(34.))
                     .overflow_hidden()
                     .px(px(10.))
@@ -3733,6 +3753,7 @@ impl Workspace {
                         cx.listener(|this, _, window, cx| this.show_open_sessions(window, cx)),
                     ),
             )
+            .child(self.render_office_button(false, cx))
             .into_any_element()
     }
 
@@ -4186,6 +4207,9 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &menus::ToggleShell, window, cx| {
                 this.run_shortcut(Shortcut::ToggleShell, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menus::Office, window, cx| {
+                this.run_shortcut(Shortcut::Office, window, cx);
             }))
             .on_action(cx.listener(|this, _: &menus::UsageWindow, window, cx| {
                 this.show_resources_window(window, cx);

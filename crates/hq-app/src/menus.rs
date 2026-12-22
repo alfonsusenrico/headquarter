@@ -25,6 +25,7 @@ actions!(
         ToggleShell,
         KeyboardShortcuts,
         UsageWindow,
+        Office,
     ]
 );
 
@@ -73,6 +74,7 @@ pub fn install(cx: &mut App) {
             MenuItem::action("Open Sessions", OpenSessions),
             MenuItem::action("Shell", ToggleShell),
             MenuItem::action("Usage", UsageWindow),
+            MenuItem::action("Office", Office),
         ]),
     ]);
 }
@@ -88,6 +90,7 @@ fn binding(key: &str, shortcut: Shortcut) -> Option<KeyBinding> {
         Shortcut::NewSession => KeyBinding::new(&keystroke, NewSession, None),
         Shortcut::OpenSessions => KeyBinding::new(&keystroke, OpenSessions, None),
         Shortcut::ToggleShell => KeyBinding::new(&keystroke, ToggleShell, None),
+        Shortcut::Office => KeyBinding::new(&keystroke, Office, None),
         Shortcut::KeyboardShortcuts => KeyBinding::new(&keystroke, KeyboardShortcuts, None),
         // ⌘U opens the small popover, and Window ▸ Usage the full window
         // (add-usage-window D4), so the key stays a key handler and is not bound here.
@@ -127,7 +130,7 @@ mod tests {
             .iter()
             .filter(|entry| binding(entry.key, entry.shortcut).is_some())
             .collect();
-        assert_eq!(bound.len(), 8, "every shortcut a menu shows");
+        assert_eq!(bound.len(), 9, "every shortcut a menu shows");
         for entry in bound {
             let key = entry.key;
             assert_eq!(shortcut(key, cmd, true), Some(entry.shortcut), "cmd-{key}");
