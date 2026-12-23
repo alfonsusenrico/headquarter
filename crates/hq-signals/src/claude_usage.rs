@@ -4,7 +4,7 @@
 //! a screen without any all-models block is an error rather than a guess. Observed with
 //! Claude Code 2.1.304 to 2.1.306; 2.1.316 shows no "Current session" (five-hour) block,
 //! only the weeks, after the session's own cost and token totals
-//! (fix-claude-usage-week-only).
+//! (fix-claude-usage-week-only); 2.1.354 to 2.1.356 add a promotion's label to a heading.
 //!
 //! ```text
 //! Current session
@@ -64,8 +64,10 @@ pub fn parse_usage_screen(lines: &[String], now: &Zoned) -> Result<Vec<QuotaWind
     Ok(windows)
 }
 
-/// A block heading: the window's length, and its model for a per-model window.
+/// A block heading: the window's length, and its model for a per-model window. Claude Code
+/// may add a label to it, such as a promotion's "· Up to 2x", which says nothing here.
 fn heading(line: &str) -> Option<(u64, Option<String>)> {
+    let line = line.split(" · ").next()?.trim_end();
     if line == "Current session" {
         return Some((FIVE_HOURS_MINS, None));
     }
@@ -311,6 +313,45 @@ Esc to cancel";
             ]
         );
         assert!(windows.iter().all(|window| window.resets_at.is_some()));
+    }
+
+    /// Claude Code 2.1.356's Usage tab during a promotion, as observed 2026-12-23 (text only).
+    const SCREEN_2_1_356: &str = "Settings Status Config Usage Stats
+Session
+Estimated cost: $0.0000
+Usage: 0 input, 0 output, 0 cache read, 0 cache write
+Current week (all models) · Up to 2x
+████████████████████████▌ ┃                       49%used
+Resets Dec 26 at 3pm (Asia/Jakarta) · day 4 of 7
+Up to 2x usage until Jan 3, 4pm PT · Terms apply: clau.de/2x-terms
+Current week (Fable)
+██████████████            ┃                       28%used
+Resets Dec 26 at 3pm (Asia/Jakarta)
+What's contributing to your usage?
+Approximate · sessions on this computer only
+Usage credits are off · /usage-credits to turn them on
+Esc to close";
+
+    #[test]
+    fn a_label_after_a_heading_is_ignored() {
+        let windows = parse_usage_screen(&lines(SCREEN_2_1_356), &now()).unwrap();
+        let resets_at = jiff::civil::date(2026, 12, 26)
+            .at(15, 0, 0, 0)
+            .in_tz("Asia/Jakarta")
+            .unwrap()
+            .timestamp()
+            .as_second();
+        let week = |used_percent, model: Option<&str>| QuotaWindow {
+            duration_mins: Some(WEEK_MINS),
+            used_percent,
+            resets_at: u64::try_from(resets_at).ok(),
+            model: model.map(str::to_owned),
+        };
+        assert_eq!(windows, [week(49.0, None), week(28.0, Some("Fable"))]);
+
+        let session = "Current session · Up to 2x\n██ 15%used\nResets 11:30am";
+        let windows = parse_usage_screen(&lines(session), &now()).unwrap();
+        assert_eq!(windows[0].duration_mins, Some(FIVE_HOURS_MINS));
     }
 
     #[test]
