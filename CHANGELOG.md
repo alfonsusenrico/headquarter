@@ -2,6 +2,17 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.8.1 (2026-12-23)
+
+Protocol stays at 18 so `0.6.0`, `0.7.x` and `0.8.0` hosts, desktops, and phones remain compatible.
+The fix is in the host, so update your servers too. The Android app carries the new version number
+with no other changes.
+
+- **Claude usage reads again**: Claude Code now adds a note beside its weekly limit while a promotion
+  runs ("Up to 2x"), and Headquarter could no longer read that screen. The usage details stayed on
+  "Couldn't update since", and the weekly limit of a single model, such as Fable, stopped updating.
+  Headquarter now ignores such notes.
+
 ## 0.8.0 (2026-12-22)
 
 Protocol stays at 18 so `0.6.0` and `0.7.x` hosts, desktops, and phones remain compatible. The new
