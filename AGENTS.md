@@ -30,7 +30,7 @@ and shows provider usage. Targets macOS and Linux; Windows runs as a remote clie
 
 - **Owns:** launched PTYs, injected per-launch hooks, session index, groups, unread flags, and quota snapshots.
 - **Observes only:** external sessions (never attaches, signals, or writes to outside processes).
-- **Never:** edits agent home config (`.claude`, `.codex`, `.gemini`), passing integration per launch (`--settings`, `-c`, env), or persists prompt text or model output (index keeps metadata only).
+- **Never:** edits agent home config (`.claude`, `.codex`, `.gemini`), passing integration per launch (`--settings`, env), or persists prompt text or model output (index keeps metadata only).
 - **Removal exception (owner, 2026-10-23):** removing a past conversation in Add sessions sends Claude's transcript and sibling folder to Trash, uses Codex's own `archive`/`delete`, and never touches `agy` (`host/remove.rs`).
 - **Sent images (2026-11-06):** stored owner-only in `images/<session id>/`, deleted after 7 days or with the session (`host/images.rs`).
 
