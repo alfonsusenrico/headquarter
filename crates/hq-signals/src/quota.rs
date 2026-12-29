@@ -440,75 +440,162 @@ pub fn not_available_text(agent: Agent) -> String {
     format!("{name} usage not available")
 }
 
-/// Runs agy's usage command in `folder` and reads its windows. Prefers the faster
-/// `agy usage --json` subcommand (agy 1.5.22+) and falls back to the older
-/// `agy -p /usage --output-format json` when `usage --json` returns no windows within
-/// the remaining timeout budget.
-pub fn read_agy(executable: &Path, folder: &Path, timeout: Duration, now: u64) -> QuotaReport {
-    let unavailable = |reason: String| QuotaReport::Unavailable {
-        provider: Agent::Agy,
-        reason,
-    };
-    let deadline = Instant::now() + timeout;
-    let first = run_agy_usage_command(executable, &["usage", "--json"], folder, timeout);
-    match first {
-        Ok(text) => {
-            if let Some(windows) = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|answer| parse_agy_usage(&answer))
-            {
-                return QuotaReport::Available(QuotaReading {
-                    provider: Agent::Agy,
-                    windows,
-                    read_at: now,
-                });
-            }
-        }
-        Err(AgyCommandError::Spawn(reason)) | Err(AgyCommandError::Timeout(reason)) => {
-            return unavailable(reason);
+/// Why agy gave no usage, so the owner is told what to do and an agent's update is not
+/// blamed for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyFailureCause {
+    /// Google refuses the account until the owner acts: signed out, or it wants the
+    /// account verified.
+    Account,
+    /// agy could not reach its service.
+    Connection,
+    /// Anything else, including an answer Headquarter cannot read.
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyFailure {
+    pub cause: AgyFailureCause,
+    /// For the host log only.
+    pub reason: String,
+}
+
+impl AgyFailure {
+    fn other(reason: String) -> Self {
+        AgyFailure {
+            cause: AgyFailureCause::Other,
+            reason,
         }
     }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return unavailable(format!("agy did not answer within {}s", timeout.as_secs()));
-    }
-    let fallback = run_agy_usage_command(
-        executable,
-        &["-p", "/usage", "--output-format", "json"],
-        folder,
-        remaining,
-    );
-    match fallback {
-        Ok(text) => {
-            let windows = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|answer| parse_agy_usage(&answer));
-            match windows {
-                Some(windows) => QuotaReport::Available(QuotaReading {
-                    provider: Agent::Agy,
-                    windows,
-                    read_at: now,
-                }),
-                None => unavailable("agy's /usage answer had no usage windows".to_owned()),
-            }
-        }
-        Err(AgyCommandError::Spawn(reason)) | Err(AgyCommandError::Timeout(reason)) => {
-            unavailable(reason)
+
+    /// The failure agy describes in `errors`, its standard error, which it writes instead
+    /// of an answer.
+    fn described(errors: &str) -> Self {
+        let Some(line) = errors
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("Error:"))
+            .or_else(|| errors.lines().map(str::trim).find(|line| !line.is_empty()))
+        else {
+            return Self::other("agy's /usage answer had no usage windows".to_owned());
+        };
+        AgyFailure {
+            cause: agy_failure_cause(errors),
+            reason: format!("agy: {}", loggable(line)),
         }
     }
 }
 
-enum AgyCommandError {
-    Spawn(String),
-    Timeout(String),
+fn agy_failure_cause(errors: &str) -> AgyFailureCause {
+    const CONNECTION: [&str; 7] = [
+        "dial tcp",
+        "no such host",
+        "connection refused",
+        "network is unreachable",
+        "deadline exceeded",
+        "i/o timeout",
+        "handshake timeout",
+    ];
+    const ACCOUNT: [&str; 7] = [
+        "permission_denied",
+        "unauthenticated",
+        "verify your account",
+        "not eligible",
+        "not logged in",
+        "not signed in",
+        "sign in",
+    ];
+    let errors = errors.to_ascii_lowercase();
+    let says = |phrases: &[&str]| phrases.iter().any(|phrase| errors.contains(phrase));
+    // Offline, renewing the sign-in fails too: the connection is what to fix.
+    if says(&CONNECTION) {
+        AgyFailureCause::Connection
+    } else if says(&ACCOUNT) {
+        AgyFailureCause::Account
+    } else {
+        AgyFailureCause::Other
+    }
 }
+
+/// `line` for the host log: links and addresses can identify the account, so they are left
+/// out, and it is kept short.
+fn loggable(line: &str) -> String {
+    line.split_whitespace()
+        .map(|word| {
+            if word.contains("://") {
+                "<link>"
+            } else if word.contains('@') {
+                "<address>"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(200)
+        .collect()
+}
+
+/// Runs agy's usage command in `folder` and reads its windows. Prefers the faster
+/// `agy usage --json` subcommand (agy 1.5.22+) and falls back to the older
+/// `agy -p /usage --output-format json` within the remaining time, unless agy already said
+/// its account or connection is the trouble, which the other command would only repeat.
+pub fn read_agy(
+    executable: &Path,
+    folder: &Path,
+    timeout: Duration,
+    now: u64,
+) -> Result<QuotaReading, AgyFailure> {
+    let deadline = Instant::now() + timeout;
+    let mut failure = None;
+    for args in [
+        ["usage", "--json"].as_slice(),
+        ["-p", "/usage", "--output-format", "json"].as_slice(),
+    ] {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AgyFailure::other(format!(
+                "agy did not answer within {}s",
+                timeout.as_secs()
+            )));
+        }
+        let answer = run_agy_usage_command(executable, args, folder, remaining)
+            .map_err(AgyFailure::other)?;
+        let windows = serde_json::from_str::<Value>(&answer.output)
+            .ok()
+            .and_then(|answer| parse_agy_usage(&answer));
+        if let Some(windows) = windows {
+            return Ok(QuotaReading {
+                provider: Agent::Agy,
+                windows,
+                read_at: now,
+            });
+        }
+        let described = AgyFailure::described(&answer.errors);
+        if described.cause != AgyFailureCause::Other {
+            return Err(described);
+        }
+        failure = Some(described);
+    }
+    Err(failure.unwrap_or_else(|| AgyFailure::described("")))
+}
+
+struct AgyAnswer {
+    output: String,
+    errors: String,
+}
+
+/// How long agy's errors may take to arrive once its output has ended.
+const AGY_ERRORS_WAIT: Duration = Duration::from_secs(1);
 
 fn run_agy_usage_command(
     executable: &Path,
     args: &[&str],
     folder: &Path,
     timeout: Duration,
-) -> Result<String, AgyCommandError> {
+) -> Result<AgyAnswer, String> {
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -516,32 +603,40 @@ fn run_agy_usage_command(
         .env("PATH", hq_discovery::shell::agent_path(executable))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     for marker in crate::adapters::PARENT_SESSION_MARKERS {
         command.env_remove(marker);
     }
     let mut child = command
         .spawn()
-        .map_err(|error| AgyCommandError::Spawn(format!("cannot start agy: {error}")))?;
-    let Some(stdout) = child.stdout.take() else {
+        .map_err(|error| format!("cannot start agy: {error}"))?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(AgyCommandError::Spawn(
-            "agy's output is not readable".to_owned(),
-        ));
+        return Err("agy's output is not readable".to_owned());
     };
-    let (done_tx, done_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut BufReader::new(stdout), &mut text);
-        let _ = done_tx.send(text);
-    });
-    let text = done_rx.recv_timeout(timeout);
+    let output = read_in_background(stdout);
+    let errors = read_in_background(stderr);
+    let output = output.recv_timeout(timeout);
+    let errors = match &output {
+        Ok(_) => errors.recv_timeout(AGY_ERRORS_WAIT).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
     let _ = child.kill();
     let _ = child.wait();
-    text.map_err(|_| {
-        AgyCommandError::Timeout(format!("agy did not answer within {}s", timeout.as_secs()))
-    })
+    let output = output.map_err(|_| format!("agy did not answer within {}s", timeout.as_secs()))?;
+    Ok(AgyAnswer { output, errors })
+}
+
+/// Reads `source` to its end on a thread of its own and sends the text.
+fn read_in_background(mut source: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = source.read_to_end(&mut bytes);
+        let _ = done_tx.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    done_rx
 }
 
 /// The windows in agy's `/usage` answer: `command.data.groups[].buckets[]`, each with a
@@ -972,10 +1067,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&fast, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(
-            read_agy(&fast, &dir, Duration::from_secs(5), 100),
-            QuotaReport::Available(_)
-        ));
+        assert!(read_agy(&fast, &dir, Duration::from_secs(5), 100).is_ok());
 
         // Older agy: rejects `usage --json`, answers `-p /usage --output-format json`.
         let legacy = dir.join("agy-legacy");
@@ -987,10 +1079,43 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(
-            read_agy(&legacy, &dir, Duration::from_secs(5), 100),
-            QuotaReport::Available(_)
-        ));
+        assert!(read_agy(&legacy, &dir, Duration::from_secs(5), 100).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What agy 1.6.4 wrote without a connection on 2026-12-29, and the words its log had on
+    /// 2026-12-25 when Google wanted the account verified.
+    #[test]
+    fn an_agy_refusal_says_why_and_is_not_asked_twice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("agy-refusal");
+        let agy = dir.join("agy");
+        let failure = |script: &str| {
+            let _ = std::fs::remove_file(dir.join("runs"));
+            std::fs::write(&agy, format!("#!/bin/sh\necho run >> runs\n{script}\n")).unwrap();
+            std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let failure = read_agy(&agy, &dir, Duration::from_secs(5), 100).unwrap_err();
+            let runs = std::fs::read_to_string(dir.join("runs")).unwrap();
+            (failure.cause, failure.reason, runs.lines().count())
+        };
+
+        let (cause, reason, runs) = failure(
+            r#"echo 'Error: retrieving quota summary: Post "https://daily.example/v1:load?user=me": dial tcp: lookup daily.example: no such host' >&2; exit 1"#,
+        );
+        assert_eq!((cause, runs), (AgyFailureCause::Connection, 1));
+        assert!(reason.contains("no such host"), "{reason}");
+        assert!(!reason.contains("daily.example/v1"), "no links: {reason}");
+
+        let (cause, reason, runs) = failure(
+            "echo 'Error: PERMISSION_DENIED (code 403): Verify your account to continue. me@example.com' >&2; exit 1",
+        );
+        assert_eq!((cause, runs), (AgyFailureCause::Account, 1));
+        assert!(reason.contains("Verify your account"), "{reason}");
+        assert!(!reason.contains("me@example.com"), "{reason}");
+
+        let (cause, reason, runs) = failure("echo 'not json'");
+        assert_eq!((cause, runs), (AgyFailureCause::Other, 2));
+        assert_eq!(reason, "agy's /usage answer had no usage windows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -486,6 +486,41 @@ fn an_agy_artifact_review_is_a_finished_turn_not_a_wait() {
     env.wait_status(&session.id, Status::NeedsYou);
 }
 
+/// Codex 0.180.0 asking whether to trust its folder, beside its chat's own status
+/// (fix-engine-status-and-usage-reads).
+const CODEX_TRUST_STUB: &str = r#"printf '\033]7501;state=blocked:app=codex:kind=permission:id=startup/trust\033\\'
+printf 'Trust this folder?\n'
+read answer
+printf '\033]7501;state=clear:id=startup/trust\033\\'
+printf '\033]7501;state=idle:app=codex\033\\'
+sleep 30
+"#;
+
+#[test]
+fn a_codex_startup_question_needs_the_owner_until_answered() {
+    let mut env = TestEnv::new("codextrust");
+    env.stub("codex", CODEX_TRUST_STUB);
+    env.start_daemon();
+    let session = env.create(Agent::Codex);
+    env.wait_status(&session.id, Status::NeedsYou);
+    assert_eq!(
+        env.session(&session.id).needs_reason,
+        Some(hq_signals::event::NeedsReason::Permission)
+    );
+    let mut client = env.connect();
+    assert!(matches!(
+        client.request(&Request::Attach {
+            session: session.id.clone(),
+            cols: 100,
+            rows: 30
+        }),
+        Response::Attached { .. }
+    ));
+    client.output_until("Trust this folder?");
+    client.send_frame(&Frame::Input(b"yes\n".to_vec()));
+    env.wait_status(&session.id, Status::Done);
+}
+
 #[test]
 fn hosted_session_survives_detach_and_reports_status() {
     let mut env = TestEnv::new("attach");
@@ -5604,6 +5639,87 @@ fn a_new_agent_version_is_checked_once_and_a_failure_is_reported() {
     assert!(
         !env.log().contains("not json"),
         "nothing the agent showed is logged"
+    );
+}
+
+/// Codex is checked in its newest session folder that still exists, and agy's trouble with
+/// the owner's account is not its version's fault (fix-engine-status-and-usage-reads).
+#[test]
+fn a_check_skips_deleted_folders_and_does_not_blame_a_version_for_the_account() {
+    let mut env = TestEnv::new("checkfolders");
+    env.stub("claude", "exit 1");
+    env.stub(
+        "codex",
+        r#"case "$1" in
+  --version) echo "codex-cli 9.9.9" ;;
+  app-server) exit 1 ;;
+  *) printf '\033]7501;state=idle:app=codex\007'; sleep 30 ;;
+esac
+"#,
+    );
+    env.stub(
+        "agy",
+        r#"case "$1" in
+  --version) echo "1.0.0" ;;
+  usage|-p) echo 'Error: PERMISSION_DENIED (code 403): Verify your account to continue.' >&2; exit 1 ;;
+  *) printf '\033]7501;state=idle:app=antigravity\007'; sleep 30 ;;
+esac
+"#,
+    );
+    env.start_daemon();
+    let kept = env.create(Agent::Codex);
+    std::thread::sleep(Duration::from_millis(20));
+    let deleted = env.root.join("deleted");
+    std::fs::create_dir_all(&deleted).unwrap();
+    let newest = match env.connect().request(&Request::New {
+        agent: Agent::Codex,
+        cwd: deleted.to_string_lossy().into_owned(),
+        args: vec![],
+        term: None,
+        name: None,
+        group: None,
+    }) {
+        Response::Created { session } => session,
+        other => panic!("unexpected create answer {other:?}"),
+    };
+    assert!(newest.last_activity_at > kept.last_activity_at);
+    std::fs::remove_dir_all(&deleted).unwrap();
+
+    let output = env.hq(&["agents", "--check"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("codex   9.9.9  status at start: ok"),
+        "{text}\n{}",
+        env.log()
+    );
+    assert!(
+        text.contains("agy     1.0.0  status at start: ok           usage: not checked"),
+        "{text}"
+    );
+
+    assert!(matches!(
+        env.connect().request(&Request::RefreshUsage {}),
+        Response::Done
+    ));
+    let agy = match env.connect().request(&Request::Usage {}) {
+        Response::Usage { agents } => agents
+            .into_iter()
+            .find(|usage| usage.agent == Agent::Agy)
+            .expect("agy is listed"),
+        other => panic!("unexpected answer {other:?}"),
+    };
+    assert_eq!(
+        agy.problem.as_deref(),
+        Some(
+            "Google needs you to sign in or verify your account for agy. Open agy once and follow what it asks, then refresh."
+        )
+    );
+    assert_eq!(agy.check, None, "no notice about the version");
+    assert!(
+        env.log()
+            .contains("usage read agent=agy failed reason=agy: Error: PERMISSION_DENIED"),
+        "{}",
+        env.log()
     );
 }
 

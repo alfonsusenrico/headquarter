@@ -17,7 +17,7 @@ use hq_protocol::{AgentCheck, CheckResult};
 use hq_signals::adapters;
 use hq_signals::event::Agent;
 use hq_signals::now_ms;
-use hq_signals::quota::{self, QuotaReport};
+use hq_signals::quota::{self, AgyFailureCause, QuotaReport};
 use hq_signals::scanner::{PROGRAM_STATUS_SUPPORT_REPLY, Scanner, TerminalSignal};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
@@ -26,8 +26,8 @@ use super::{Host, lock};
 
 /// How long an agent may take to report its status as it starts (D2).
 const START_WAIT: Duration = Duration::from_secs(20);
-/// Once a folder-trust question is on screen, how long a report may still come: agy
-/// reports while it asks, Codex does not report until it is answered.
+/// Once a folder-trust question is on screen, how long a report may still come: agents
+/// report while they ask, though older ones do not.
 const AFTER_TRUST_WAIT: Duration = Duration::from_secs(3);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Hung up, an agent gets this long to exit before it is killed; agy leaves a crash log
@@ -277,7 +277,12 @@ impl Host {
             }
             Agent::Codex => windows_read(quota::read_codex(executable, CODEX_TIMEOUT, now).0),
             Agent::Agy => match self.agy_workspace() {
-                Ok(folder) => windows_read(quota::read_agy(executable, &folder, AGY_TIMEOUT, now)),
+                Ok(folder) => match quota::read_agy(executable, &folder, AGY_TIMEOUT, now) {
+                    Ok(reading) => Ok(reading.windows.len()),
+                    Err(failure) if failure.cause == AgyFailureCause::Other => Err(failure.reason),
+                    // The account or the connection, which says nothing about the version.
+                    Err(failure) => return self.not_checked(agent, "usage", &failure.reason),
+                },
                 Err(reason) => return self.not_checked(agent, "usage", &reason),
             },
         };
@@ -315,10 +320,11 @@ impl Host {
             .map_err(|error| format!("cannot list sessions: {error}"))?;
         rows.into_iter()
             .filter(|row| row.agent == agent)
-            .max_by_key(|row| row.last_activity_at)
-            .map(|row| PathBuf::from(row.cwd))
-            .filter(|folder| folder.is_dir())
-            .ok_or_else(|| format!("no folder {} was used in is known yet", agent.id()))
+            .map(|row| (row.last_activity_at, PathBuf::from(row.cwd)))
+            .filter(|(_, folder)| folder.is_dir())
+            .max_by_key(|(last_activity_at, _)| *last_activity_at)
+            .map(|(_, folder)| folder)
+            .ok_or_else(|| format!("no folder {} was used in still exists", agent.id()))
     }
 
     fn agy_workspace(&self) -> Result<PathBuf, String> {
@@ -356,7 +362,7 @@ fn result_text(result: CheckResult) -> &'static str {
 }
 
 /// Starts `program` in a terminal no one sees, answers its terminal's questions, and
-/// waits for a root OSC 7501 report in any state; then hangs it up (D2).
+/// waits for its own OSC 7501 report in any state; then hangs it up (D2).
 fn reports_at_start(agent: Agent, program: &Path, args: &[&str], folder: &Path) -> Start {
     let pair = match native_pty_system().openpty(PtySize {
         rows: ROWS,
@@ -384,7 +390,7 @@ fn reports_at_start(agent: Agent, program: &Path, args: &[&str], folder: &Path) 
     };
     drop(pair.slave);
     let start = match (pair.master.try_clone_reader(), pair.master.take_writer()) {
-        (Ok(reader), Ok(writer)) => watch_start(reader, writer),
+        (Ok(reader), Ok(writer)) => watch_start(agent, reader, writer),
         (Err(error), _) | (_, Err(error)) => Start::NotStarted(format!("pty: {error}")),
     };
     // Signal the PTY process group with SIGHUP without portable-pty's 200 ms SIGKILL so
@@ -408,7 +414,11 @@ fn reports_at_start(agent: Agent, program: &Path, args: &[&str], folder: &Path) 
     start
 }
 
-fn watch_start(mut reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Send>) -> Start {
+fn watch_start(
+    agent: Agent,
+    mut reader: Box<dyn Read + Send>,
+    mut writer: Box<dyn Write + Send>,
+) -> Start {
     let (chunks_tx, chunks) = mpsc::channel::<Vec<u8>>();
     // Reads until the terminal closes, so the agent can finish exiting.
     thread::spawn(move || {
@@ -438,7 +448,9 @@ fn watch_start(mut reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Sen
                 TerminalSignal::ProgramStatusQuery => {
                     let _ = writer.write_all(PROGRAM_STATUS_SUPPORT_REPLY);
                 }
-                TerminalSignal::ProgramStatus(status) if status.id.is_none() => {
+                TerminalSignal::ProgramStatus(status)
+                    if adapters::is_own_report(agent, &status) =>
+                {
                     return Start::Reported;
                 }
                 _ => {}
@@ -489,6 +501,19 @@ mod tests {
         );
         assert_eq!(
             reports_at_start(Agent::Agy, &agent, &[], &dir),
+            Start::Reported
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_codex_startup_question_is_a_report() {
+        let (dir, agent) = script(
+            "codexquestion",
+            r"printf '\033]7501;state=blocked:app=codex:kind=question:id=startup/update\007'; sleep 30",
+        );
+        assert_eq!(
+            reports_at_start(Agent::Codex, &agent, &[], &dir),
             Start::Reported
         );
         std::fs::remove_dir_all(dir).unwrap();

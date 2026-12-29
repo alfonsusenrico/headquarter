@@ -13,7 +13,9 @@ use hq_protocol::{AgentUsage, Frame, Response, UsageWindow};
 use hq_signals::adapters;
 use hq_signals::event::Agent;
 use hq_signals::now_ms;
-use hq_signals::quota::{self, Account, QuotaReading, QuotaReport, QuotaWindow};
+use hq_signals::quota::{
+    self, Account, AgyFailure, AgyFailureCause, QuotaReading, QuotaReport, QuotaWindow,
+};
 
 use super::{Host, lock};
 use crate::session::Outgoing;
@@ -53,7 +55,19 @@ const AGY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const AGY_AFTER_TURN: Duration = Duration::from_secs(10);
 const AGY_UNREPORTED: &str =
     "agy didn't report its usage. Open agy once to check it is signed in, then refresh.";
+const AGY_ACCOUNT: &str = "Google needs you to sign in or verify your account for agy. Open agy once and follow what it asks, then refresh.";
+const AGY_CONNECTION: &str =
+    "agy couldn't reach its service. Check the internet connection, then refresh.";
 const LOOP: Duration = Duration::from_secs(1);
+
+/// What the owner sees when agy gave no usage.
+fn agy_problem_text(cause: AgyFailureCause) -> &'static str {
+    match cause {
+        AgyFailureCause::Account => AGY_ACCOUNT,
+        AgyFailureCause::Connection => AGY_CONNECTION,
+        AgyFailureCause::Other => AGY_UNREPORTED,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct UsageBook {
@@ -382,10 +396,10 @@ impl Host {
         let report = match self.resolve_agent(Agent::Agy) {
             Ok(agy) => match std::fs::create_dir_all(&folder) {
                 Ok(()) => quota::read_agy(&agy, &folder, AGY_TIMEOUT, now_ms() / 1000),
-                Err(error) => QuotaReport::Unavailable {
-                    provider: Agent::Agy,
+                Err(error) => Err(AgyFailure {
+                    cause: AgyFailureCause::Other,
                     reason: format!("cannot make {}: {error}", folder.display()),
-                },
+                }),
             },
             Err(error) => {
                 self.log.line(&format!(
@@ -403,7 +417,7 @@ impl Host {
         let mut book = lock(&self.usage);
         book.agy_reading = false;
         match report {
-            QuotaReport::Available(reading) => {
+            Ok(reading) => {
                 if let Err(error) = quota::save_snapshot(&self.agy_file(), &reading) {
                     self.log
                         .line(&format!("usage snapshot not saved agent=agy error={error}"));
@@ -411,10 +425,10 @@ impl Host {
                 book.agy = Some(reading);
                 book.agy_problem = None;
             }
-            QuotaReport::Unavailable { reason, .. } => {
+            Err(AgyFailure { cause, reason }) => {
                 self.log
                     .line(&format!("usage read agent=agy failed reason={reason}"));
-                book.agy_problem = Some(AGY_UNREPORTED.to_owned());
+                book.agy_problem = Some(agy_problem_text(cause).to_owned());
             }
         }
         self.log.line(&format!(

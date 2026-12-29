@@ -27,6 +27,13 @@ pub fn quota() {
             &std::env::temp_dir(),
             AGY_TIMEOUT,
             now,
+        )
+        .map_or_else(
+            |failure| QuotaReport::Unavailable {
+                provider: Agent::Agy,
+                reason: failure.reason,
+            },
+            QuotaReport::Available,
         ),
     ];
     for report in reports {
