@@ -446,7 +446,7 @@ private class RowLayouts(
         spans.get(span)
             ?: measurer
                 .measure(
-                    AnnotatedString(span.text, spanStyle(span, tokens)),
+                    AnnotatedString(drawnText(span), spanStyle(span, tokens)),
                     style,
                     softWrap = false,
                     maxLines = 1,
@@ -476,11 +476,17 @@ fun rowText(
                 append(' ')
                 col++
             }
-            withStyle(styleOf(span)) { append(span.text) }
+            withStyle(styleOf(span)) { append(drawnText(span)) }
             col += span.cells.toInt()
         }
     }
 }
+
+/**
+ * The text to draw. The terminal's font has no U+23FA, the dot Claude Code starts a reply with,
+ * and Android would fall back to a colour emoji. The screen and its links keep the original.
+ */
+private fun drawnText(span: Span): String = span.text.replace('\u23FA', '\u25CF')
 
 private const val MIN_CONTRAST = 4.5
 
@@ -501,8 +507,17 @@ fun spanStyle(
         color = fg,
         fontWeight = if (span.bold) FontWeight.Bold else FontWeight.Normal,
         fontStyle = if (span.italic) FontStyle.Italic else FontStyle.Normal,
-        textDecoration = if (span.underline) TextDecoration.Underline else null,
+        textDecoration = decoration(span),
     )
+}
+
+private fun decoration(span: Span): TextDecoration? {
+    val lines =
+        listOfNotNull(
+            TextDecoration.Underline.takeIf { span.underline },
+            TextDecoration.LineThrough.takeIf { span.strike },
+        )
+    return if (lines.isEmpty()) null else TextDecoration.combine(lines)
 }
 
 /** WCAG 2.x relative luminance, matching desktop `theme::luminance`. */

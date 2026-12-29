@@ -1,6 +1,7 @@
 package com.alfonsusenrico.headquarter
 
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import com.alfonsusenrico.headquarter.ui.DarkTokens
 import com.alfonsusenrico.headquarter.ui.LightTokens
 import com.alfonsusenrico.headquarter.ui.contrast
@@ -21,7 +22,7 @@ class TerminalRowTest {
         fg: Paint = Paint.Foreground,
         bold: Boolean = false,
         dim: Boolean = false,
-    ) = Span(col.toUShort(), cells.toUShort(), text, fg, Paint.Background, bold, false, false, dim)
+    ) = Span(col.toUShort(), cells.toUShort(), text, fg, Paint.Background, bold, false, false, false, dim)
 
     private fun style(span: Span) = spanStyle(span, DarkTokens)
 
@@ -71,5 +72,18 @@ class TerminalRowTest {
     @Test
     fun anEmptyRowIsEmptyText() {
         assertEquals("", rowText(emptyList(), ::style)!!.text)
+    }
+
+    @Test
+    fun claudesReplyDotIsDrawnAsATextDot() {
+        assertEquals("● Done", rowText(listOf(span(0, "⏺ Done")), ::style)!!.text)
+    }
+
+    @Test
+    fun struckTextIsDrawnStruck() {
+        val struck = span(0, "old").copy(strike = true)
+        assertEquals(TextDecoration.LineThrough, style(struck).textDecoration)
+        val both = style(struck.copy(underline = true)).textDecoration!!
+        assertTrue(both.contains(TextDecoration.LineThrough) && both.contains(TextDecoration.Underline))
     }
 }

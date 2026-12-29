@@ -10,7 +10,7 @@ use hq_protocol::{ErrorCode, Frame, PROTOCOL_VERSION, Request, Response};
 use hq_remote::Relays;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::computers::Computer;
 use crate::{LinkStatus, MobileError, Shared, Taken};
@@ -38,6 +38,9 @@ pub(crate) enum Command {
     Input(Vec<u8>),
 }
 
+/// How long changes of the phone's network after the first are gathered into one. Android
+/// reports a switch as several.
+const NETWORK_SETTLES: Duration = Duration::from_millis(250);
 /// How long a stopping link may take to tell the computer it is leaving.
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -119,6 +122,7 @@ async fn run(
     let mut attempts = 0u32;
     let initial_started = hq_signals::now_ms();
     let mut since: Option<u64> = None;
+    let mut network = shared.network.subscribe();
     loop {
         if !shared.is_current_link(link_id) {
             return;
@@ -173,18 +177,10 @@ async fn run(
                 attempts,
             },
         );
-        let sleep = tokio::time::sleep(delay);
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                () = &mut sleep => break,
-                command = rx.recv() => match command {
-                    // Asked while away: the answer channel drops, so the app hears "not
-                    // connected" at once.
-                    Some(command) => drop(command),
-                    None => return,
-                },
-            }
+        match wait_to_retry(&mut rx, &mut network, delay).await {
+            Wait::Over => {}
+            Wait::NetworkChanged => delay = Duration::from_secs(1),
+            Wait::Stopped => return,
         }
         let cap = if shared.is_backgrounded() {
             BACKGROUND_MAX_DELAY
@@ -192,6 +188,39 @@ async fn run(
             MAX_DELAY
         };
         delay = (delay * 2).min(cap);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Wait {
+    Over,
+    /// Another network may reach the computer: the wait was for the old one.
+    NetworkChanged,
+    /// The app let the link go.
+    Stopped,
+}
+
+/// Waits `delay` before the next attempt, or until the phone's network changes.
+async fn wait_to_retry(
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    network: &mut watch::Receiver<u64>,
+    delay: Duration,
+) -> Wait {
+    // Changes until now were for the attempt before to follow.
+    network.mark_unchanged();
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = &mut sleep => return Wait::Over,
+            Ok(()) = network.changed() => return Wait::NetworkChanged,
+            command = rx.recv() => match command {
+                // Asked while away: the answer channel drops, so the app hears "not
+                // connected" at once.
+                Some(command) => drop(command),
+                None => return Wait::Stopped,
+            },
+        }
     }
 }
 
@@ -238,6 +267,27 @@ pub(crate) fn fallback_target(computer: &Computer) -> Option<(Relays, EndpointAd
     Some((Relays::Default, addr))
 }
 
+/// Does `work` on `endpoint` and meanwhile tells it when the phone's network changes, which
+/// iroh cannot see by itself on Android. It then looks for a new path at once instead of after
+/// the old one times out (fix-phone-link-and-screen D1).
+async fn following_network<T>(
+    mut network: watch::Receiver<u64>,
+    endpoint: &Endpoint,
+    work: impl Future<Output = T>,
+) -> T {
+    let follow = async {
+        while network.changed().await.is_ok() {
+            endpoint.network_change().await;
+            tokio::time::sleep(NETWORK_SETTLES).await;
+        }
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    tokio::select! {
+        done = work => done,
+        never = follow => match never {},
+    }
+}
+
 /// Binds and dials, then opens the one stream the gateway serves. Closes the endpoint
 /// cleanly on any failure so no relay sockets leak.
 pub(crate) async fn dial(
@@ -245,7 +295,9 @@ pub(crate) async fn dial(
     relays: &Relays,
     addr: EndpointAddr,
 ) -> Result<(Endpoint, Connection, SendStream, RecvStream), String> {
-    dial_within(key, relays, addr, DIAL_WAIT).await
+    // Pairing takes seconds on a network the owner is looking at: no changes to follow.
+    let (_, network) = watch::channel(0);
+    dial_within(key, relays, addr, DIAL_WAIT, network).await
 }
 
 async fn dial_within(
@@ -253,10 +305,11 @@ async fn dial_within(
     relays: &Relays,
     addr: EndpointAddr,
     wait: Duration,
+    network: watch::Receiver<u64>,
 ) -> Result<(Endpoint, Connection, SendStream, RecvStream), String> {
     let endpoint = hq_remote::bind(key.clone(), relays, &[]).await?;
-    let connected = match tokio::time::timeout(wait, endpoint.connect(addr, hq_remote::ALPN)).await
-    {
+    let dialling = tokio::time::timeout(wait, endpoint.connect(addr, hq_remote::ALPN));
+    let connected = match following_network(network, &endpoint, dialling).await {
         Ok(Ok(connection)) => connection,
         Ok(Err(error)) => {
             endpoint.close().await;
@@ -397,6 +450,7 @@ async fn connect(
     let Some(addr) = address(computer) else {
         return Ending::Final(LinkStatus::NotKnown);
     };
+    let network = || shared.network.subscribe();
     let relays = relays_for(computer.relay.as_deref());
     let fallback = fallback_target(computer);
     let first_wait = if fallback.is_some() {
@@ -404,20 +458,23 @@ async fn connect(
     } else {
         DIAL_WAIT
     };
-    let (endpoint, connection, send, recv) = match dial_within(key, &relays, addr, first_wait).await
-    {
-        Ok(dialled) => dialled,
-        Err(first_error) => match fallback {
-            Some((fallback_relays, fallback_addr)) => {
-                match dial_within(key, &fallback_relays, fallback_addr, DIAL_WAIT).await {
-                    Ok(dialled) => dialled,
-                    Err(error) => return lost(false, format!("dial: {error}")),
+    let (endpoint, connection, send, recv) =
+        match dial_within(key, &relays, addr, first_wait, network()).await {
+            Ok(dialled) => dialled,
+            Err(first_error) => match fallback {
+                Some((fallback_relays, fallback_addr)) => {
+                    match dial_within(key, &fallback_relays, fallback_addr, DIAL_WAIT, network())
+                        .await
+                    {
+                        Ok(dialled) => dialled,
+                        Err(error) => return lost(false, format!("dial: {error}")),
+                    }
                 }
-            }
-            None => return lost(false, format!("dial: {first_error}")),
-        },
-    };
-    let ending = serve_connection(shared, link_id, computer, &connection, send, recv, rx).await;
+                None => return lost(false, format!("dial: {first_error}")),
+            },
+        };
+    let serving = serve_connection(shared, link_id, computer, &connection, send, recv, rx);
+    let ending = following_network(network(), &endpoint, serving).await;
     shared.disconnected(link_id, &connection);
     connection.close(0u32.into(), b"bye");
     endpoint.close().await;
@@ -712,7 +769,24 @@ impl Session<'_> {
                     None => std::future::pending::<()>().await,
                 }
             };
+            let update_ends = self.shared.update_ends();
+            let update_timer = async {
+                match update_ends {
+                    Some(ends) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(ends)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
+                () = update_timer => {
+                    let replies = self.shared.end_stale_update(std::time::Instant::now());
+                    if !replies.is_empty()
+                        && let Err(error) = self.write(&Frame::Input(replies)).await
+                    {
+                        return lost(true, format!("write: {error}"));
+                    }
+                }
                 () = reply_timer => {
                     self.shared.flush_due_alerts(std::time::Instant::now());
                 }
@@ -999,5 +1073,29 @@ mod tests {
             ..n0_computer
         };
         assert!(fallback_target(&own_computer).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_changed_network_ends_the_wait_for_the_next_try() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let changes = watch::Sender::new(0u64);
+        let mut network = changes.subscribe();
+        changes.send_modify(|count| *count += 1);
+        assert_eq!(
+            wait_to_retry(&mut rx, &mut network, Duration::from_millis(20)).await,
+            Wait::Over,
+            "a change before the wait is not news"
+        );
+        let long = Duration::from_secs(600);
+        let (waited, ()) = tokio::join!(wait_to_retry(&mut rx, &mut network, long), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            changes.send_modify(|count| *count += 1);
+        });
+        assert_eq!(waited, Wait::NetworkChanged);
+        drop(tx);
+        assert_eq!(
+            wait_to_retry(&mut rx, &mut network, long).await,
+            Wait::Stopped
+        );
     }
 }

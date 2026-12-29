@@ -14,6 +14,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, StdSyncHandler};
 use hq_links::LinkFinder;
+use hq_signals::updates::UpdateLimit;
 
 /// Lines of output kept above the screen.
 const SCROLLBACK_LINES: usize = 2000;
@@ -163,6 +164,7 @@ pub struct Span {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strike: bool,
     pub dim: bool,
 }
 
@@ -243,6 +245,7 @@ pub(crate) struct Terminal {
     size: Size,
     links: LinkFinder,
     batch: ScrollBatch,
+    update: UpdateLimit,
 }
 
 impl Terminal {
@@ -263,6 +266,7 @@ impl Terminal {
             size,
             links: LinkFinder::new(),
             batch: ScrollBatch::default(),
+            update: UpdateLimit::default(),
         }
     }
 
@@ -312,6 +316,27 @@ impl Terminal {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.batch.observe_output(bytes.len());
         self.processor.advance(&mut self.term, bytes);
+        let inside = self.processor.sync_timeout().sync_timeout().is_some();
+        self.update.fed(inside, Instant::now());
+        self.take_replies()
+    }
+
+    /// When an update the agent has not ended must be shown anyway.
+    pub fn update_ends(&self) -> Option<Instant> {
+        self.update.ends()
+    }
+
+    /// Shows such an update once it is due. Returns the replies the terminal owes the agent,
+    /// or `None` when nothing was due.
+    pub fn end_stale_update(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if !self.update.over(now) {
+            return None;
+        }
+        self.processor.stop_sync(&mut self.term);
+        Some(self.take_replies())
+    }
+
+    fn take_replies(&self) -> Vec<u8> {
         std::mem::take(
             &mut *self
                 .replies
@@ -471,10 +496,14 @@ impl Terminal {
                 cell.flags.contains(Flags::BOLD),
                 cell.flags.contains(Flags::ITALIC),
                 cell.flags.intersects(Flags::ALL_UNDERLINES),
+                cell.flags.contains(Flags::STRIKEOUT),
                 cell.flags.contains(Flags::DIM),
             );
+            // Hidden text keeps its place and shows nothing, as in the desktop's pane.
+            let hidden = cell.flags.contains(Flags::HIDDEN);
+            let shown = if hidden { ' ' } else { cell.c };
             let wide = cell.flags.contains(Flags::WIDE_CHAR);
-            let extra = cell.zerowidth();
+            let extra = cell.zerowidth().filter(|_| !hidden);
             let simple = !wide && extra.is_none_or(<[char]>::is_empty);
             let col = indexed.point.column.0 as u16;
             let line = &mut lines[row];
@@ -484,15 +513,21 @@ impl Terminal {
                         && mergeable[row]
                         && last.fg == fg
                         && last.bg == bg
-                        && (last.bold, last.italic, last.underline, last.dim) == style
+                        && (
+                            last.bold,
+                            last.italic,
+                            last.underline,
+                            last.strike,
+                            last.dim,
+                        ) == style
                         && last.col + last.cells == col =>
                 {
-                    last.text.push(cell.c);
+                    last.text.push(shown);
                     last.cells += 1;
                 }
                 _ => {
                     let mut text = String::with_capacity(4);
-                    text.push(cell.c);
+                    text.push(shown);
                     if let Some(extra) = extra {
                         for ch in extra {
                             text.push(*ch);
@@ -507,7 +542,8 @@ impl Terminal {
                         bold: style.0,
                         italic: style.1,
                         underline: style.2,
-                        dim: style.3,
+                        strike: style.3,
+                        dim: style.4,
                     });
                     mergeable[row] = simple;
                 }
@@ -949,5 +985,35 @@ mod tests {
         assert_eq!(batch.pending, SCROLL_KEPT);
         batch.add(i32::MIN, 0, 0);
         assert_eq!(batch.pending, -SCROLL_KEPT);
+    }
+
+    #[test]
+    fn an_update_left_unfinished_is_shown_when_due() {
+        let mut terminal = Terminal::new(20, 3);
+        terminal.feed(b"\x1b[?2026hstuck");
+        let ends = terminal.update_ends().expect("inside an update");
+        assert_eq!(
+            terminal.end_stale_update(ends - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(terminal.text(), "\n\n");
+        assert_eq!(terminal.end_stale_update(ends), Some(Vec::new()));
+        assert_eq!(terminal.text(), "stuck\n\n");
+        assert_eq!(terminal.update_ends(), None);
+    }
+
+    #[test]
+    fn struck_and_hidden_text_reach_the_screen_as_sent() {
+        let mut terminal = Terminal::new(20, 2);
+        terminal.feed(b"\x1b[9mold\x1b[0m \x1b[8msecret\x1b[0m end");
+        let line = &terminal.screen().lines[0];
+        assert_eq!((line[0].text.as_str(), line[0].strike), ("old", true));
+        assert!(line[1..].iter().all(|span| !span.strike));
+        let shown: String = line.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(
+            shown.trim_end(),
+            "old        end",
+            "hidden text keeps its place"
+        );
     }
 }

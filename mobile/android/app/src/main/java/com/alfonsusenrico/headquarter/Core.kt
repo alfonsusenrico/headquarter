@@ -2,6 +2,8 @@ package com.alfonsusenrico.headquarter
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -67,6 +69,21 @@ class Core(
     init {
         AlertNotifier.ensureChannels(context)
         syncNotificationSettings()
+        followNetwork()
+    }
+
+    /**
+     * Tells the core when the phone's network changes, which it cannot see by itself on Android.
+     * Without it a session freezes until the old path times out (fix-phone-link-and-screen D1).
+     */
+    private fun followNetwork() {
+        context.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = phone.networkChanged()
+
+                override fun onLost(network: Network) = phone.networkChanged()
+            },
+        )
     }
 
     private fun openPhone(): Phone {
