@@ -103,6 +103,8 @@ pub struct TerminalSession {
     unstarted: bool,
     incoming: UnboundedSender<Incoming>,
     reconnecting: bool,
+    /// A timer waits for an update the agent has not ended.
+    update_timer: bool,
     _reader: Task<()>,
     _layout_wait: Task<()>,
 }
@@ -201,6 +203,7 @@ impl TerminalSession {
             unstarted: true,
             incoming: tx,
             reconnecting: false,
+            update_timer: false,
             _reader: reader,
             _layout_wait: layout_wait,
         }
@@ -226,7 +229,31 @@ impl TerminalSession {
         for incoming in batch.drain(..) {
             self.receive(incoming, cx);
         }
+        self.time_unfinished_update(cx);
         cx.notify();
+    }
+
+    /// Has an update shown in time when its agent does not end it
+    /// (fix-phone-link-and-screen D3).
+    fn time_unfinished_update(&mut self, cx: &mut Context<Self>) {
+        let Some(ends) = self.model.update_ends().filter(|_| !self.update_timer) else {
+            return;
+        };
+        self.update_timer = true;
+        cx.spawn(async move |this, cx| {
+            let wait = ends.saturating_duration_since(Instant::now());
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |session, cx| {
+                session.update_timer = false;
+                let replies = session.model.end_stale_update(Instant::now());
+                if !replies.is_empty() {
+                    session.send(&Frame::Input(replies));
+                }
+                session.time_unfinished_update(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn receive(&mut self, incoming: Incoming, cx: &mut Context<Self>) {

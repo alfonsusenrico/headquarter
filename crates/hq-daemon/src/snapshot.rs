@@ -4,6 +4,7 @@
 //! and CLI clients receive a compact, sequence-safe snapshot instead of a raw 1 MiB slice.
 
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
@@ -11,6 +12,8 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, StdSyncHandler};
+
+use hq_signals::updates::UpdateLimit;
 
 use crate::modes::Modes;
 
@@ -47,6 +50,7 @@ pub struct TerminalBuffer {
     term: Term<VoidListener>,
     processor: Processor<StdSyncHandler>,
     size: TermSize,
+    update: UpdateLimit,
 }
 
 impl TerminalBuffer {
@@ -63,11 +67,24 @@ impl TerminalBuffer {
             term: Term::new(config, &size, VoidListener),
             processor: Processor::new(),
             size,
+            update: UpdateLimit::default(),
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        let now = Instant::now();
+        self.end_stale_update(now);
         self.processor.advance(&mut self.term, bytes);
+        let inside = self.processor.sync_timeout().sync_timeout().is_some();
+        self.update.fed(inside, now);
+    }
+
+    /// Takes in what an agent printed in an update it has not ended in time, as viewers do
+    /// by then (fix-phone-link-and-screen D3).
+    pub fn end_stale_update(&mut self, now: Instant) {
+        if self.update.over(now) {
+            self.processor.stop_sync(&mut self.term);
+        }
     }
 
     /// Whether lines have scrolled off the screen.
@@ -686,5 +703,23 @@ mod tests {
         let phone = String::from_utf8_lossy(&phone);
         assert_eq!(phone.matches("chat ").count(), PHONE_HISTORY + 23);
         assert!(phone.contains("chat 5999."));
+    }
+
+    #[test]
+    fn an_update_left_unfinished_is_in_the_snapshot() {
+        let mut host = TerminalBuffer::new();
+        host.feed(b"before\r\n\x1b[?2026hinside");
+        let shown = |host: &TerminalBuffer| {
+            String::from_utf8_lossy(&host.snapshot(&Modes::new(), HISTORY)).contains("inside")
+        };
+        host.end_stale_update(Instant::now());
+        assert!(!shown(&host), "the agent may still end it");
+        host.end_stale_update(Instant::now() + std::time::Duration::from_secs(1));
+        assert!(shown(&host));
+        host.feed(b" and after");
+        assert!(
+            String::from_utf8_lossy(&host.snapshot(&Modes::new(), HISTORY))
+                .contains("inside and after")
+        );
     }
 }

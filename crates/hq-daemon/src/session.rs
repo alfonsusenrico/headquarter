@@ -615,7 +615,8 @@ impl Hosted {
         {
             // Hold the buffer lock while registering so no output falls between the
             // catch-up snapshot and live forwarding.
-            let buffer = lock(&self.buffer);
+            let mut buffer = lock(&self.buffer);
+            buffer.term.end_stale_update(Instant::now());
             // During a reprint the host's screen is unfinished; it goes to every viewer soon.
             if !buffer.reprint.keeping() {
                 viewer.send_output(&buffer.term.snapshot(&buffer.modes, viewer.history));

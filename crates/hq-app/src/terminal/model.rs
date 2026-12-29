@@ -3,6 +3,7 @@
 //! position, colour queries) are collected and returned for sending as input.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -10,6 +11,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor, Rgb, StdSyncHandler};
+use hq_signals::updates::UpdateLimit;
 
 use crate::theme::Palette;
 
@@ -131,6 +133,7 @@ pub struct TerminalModel {
     palette: Arc<Mutex<Palette>>,
     size: GridSize,
     default_cursor: Option<CursorShape>,
+    update: UpdateLimit,
 }
 
 impl TerminalModel {
@@ -151,12 +154,32 @@ impl TerminalModel {
             palette,
             size,
             default_cursor: None,
+            update: UpdateLimit::default(),
         }
     }
 
     /// Feeds agent output and returns the bytes the terminal must send back.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.processor.advance(&mut self.term, bytes);
+        let inside = self.processor.sync_timeout().sync_timeout().is_some();
+        self.update.fed(inside, Instant::now());
+        self.take_replies()
+    }
+
+    /// When an update the agent has not ended must be shown anyway.
+    pub fn update_ends(&self) -> Option<Instant> {
+        self.update.ends()
+    }
+
+    /// Shows such an update once it is due, and returns the bytes the terminal must send back.
+    pub fn end_stale_update(&mut self, now: Instant) -> Vec<u8> {
+        if self.update.over(now) {
+            self.processor.stop_sync(&mut self.term);
+        }
+        self.take_replies()
+    }
+
+    fn take_replies(&self) -> Vec<u8> {
         std::mem::take(
             &mut *self
                 .replies
@@ -462,6 +485,30 @@ mod tests {
         println!(
             "frame build: 120x40 screen in {:.1} us",
             started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    fn an_update_left_unfinished_is_shown_when_due() {
+        let mut model = model();
+        model.feed(b"\x1b[?2026hstuck\x1b[6n");
+        let ends = model.update_ends().expect("inside an update");
+        assert!(
+            model
+                .end_stale_update(ends - std::time::Duration::from_millis(1))
+                .is_empty()
+        );
+        assert_eq!(
+            model.end_stale_update(ends),
+            b"\x1b[1;6R",
+            "shown, and answered"
+        );
+        assert_eq!(model.update_ends(), None);
+        model.feed(b"\x1b[?2026hwhole\x1b[?2026l");
+        assert_eq!(
+            model.update_ends(),
+            None,
+            "an update that ended needs no limit"
         );
     }
 }
