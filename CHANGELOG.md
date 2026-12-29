@@ -2,6 +2,33 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.8.2 (2026-12-29)
+
+Protocol stays at 18 so `0.6.0` to `0.8.1` hosts, desktops, and phones remain compatible. Most of
+these fixes are in the host, so update your servers too. The Android fixes need the new Android app.
+
+- **Opening an `agy` session no longer scrolls through the whole chat**, on the desktop and the
+  phone. Headquarter no longer makes `agy` print everything again when the size has not changed, and
+  otherwise shows only the finished screen. The host now keeps up to 10,000 lines of each session
+  (1,500 before). A phone gets the latest 1,500. Resuming a stopped `agy` chat still prints it once.
+- **The Android app follows your network**: after leaving Wi-Fi, an open session continues in about 7
+  seconds instead of 15. Back on Wi-Fi, it returns to the direct connection in about 7 seconds
+  instead of 20 to 40.
+- **The Android app keeps your session open** when you rotate the phone or switch between light and
+  dark, with the text you have typed.
+- **Clearer text on Android**: the `⏺` mark is a plain dot instead of an emoji, strikethrough is
+  drawn, and hidden text stays hidden.
+- **No more frozen terminal**: when an agent starts a screen update and never finishes it, the desktop
+  and Android apps now show it instead of standing still.
+- **Codex's startup questions** (trusting a folder, hooks, an update) now show the session as needing
+  you.
+- **Usage details**: Claude's reset time is read when its date names a year, so Fable's week no longer
+  says "reset time unknown". When `agy` cannot read its usage, the details say whether Google wants
+  the account verified or the service cannot be reached.
+- **Checks after an agent update** no longer blame a new `agy` version for an account or connection
+  problem, and Codex's check is no longer skipped because its last folder was deleted.
+- **Security**: updated `zbus`, used on Linux, for RUSTSEC-2026-0724.
+
 ## 0.8.1 (2026-12-23)
 
 Protocol stays at 18 so `0.6.0`, `0.7.x` and `0.8.0` hosts, desktops, and phones remain compatible.
