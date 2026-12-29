@@ -13,7 +13,29 @@
 
 use super::{Conversation, LaunchSpec};
 use crate::event::{EventKind, NeedsReason, Source};
-use crate::scanner::TerminalSignal;
+use crate::scanner::{ProgramState, ProgramStatus, TerminalSignal};
+
+/// Codex reports the questions it asks before its chat starts (folder trust, hooks to
+/// review, an update) in records of their own: `startup/trust`, `startup/hooks` and
+/// `startup/update` (openai/codex#64384, seen with 0.180.0).
+const STARTUP_RECORD: &str = "startup/";
+
+/// Whether `status` is about one of Codex's startup questions.
+pub fn is_startup_question(status: &ProgramStatus) -> bool {
+    status
+        .id
+        .as_deref()
+        .is_some_and(|id| id.starts_with(STARTUP_RECORD))
+}
+
+/// The event of a startup question's record: open while blocked, closed by any other state.
+pub fn startup_event(status: &ProgramStatus) -> EventKind {
+    if status.state == ProgramState::Blocked {
+        EventKind::StartupQuestion(status.kind.unwrap_or(NeedsReason::Unknown))
+    } else {
+        EventKind::StartupQuestionClosed
+    }
+}
 
 /// A known conversation resumes with `resume <id>`. Without an id the session is one where
 /// nothing was sent (imported conversations always carry theirs), so it starts a new

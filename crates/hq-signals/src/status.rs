@@ -61,6 +61,8 @@ pub struct SessionTracker {
     alive: bool,
     working: bool,
     needs: Option<NeedsReason>,
+    /// A question asked beside the chat's own status, which its reports leave open.
+    startup_question: Option<NeedsReason>,
     unread: bool,
     /// Whether the owner has prompted or typed since launch. Agents report their own
     /// startup as a turn; nothing is unread until the owner has asked for something.
@@ -77,6 +79,7 @@ impl SessionTracker {
             alive: true,
             working: false,
             needs: None,
+            startup_question: None,
             unread: false,
             engaged: false,
             last_output_ms: now_ms,
@@ -85,7 +88,7 @@ impl SessionTracker {
     }
 
     pub fn needs_reason(&self) -> Option<NeedsReason> {
-        self.needs
+        self.startup_question.or(self.needs)
     }
 
     /// Whether the owner has prompted or typed since the agent started.
@@ -101,6 +104,7 @@ impl SessionTracker {
             EventKind::PromptSubmitted
                 | EventKind::ToolActivity
                 | EventKind::NeedsInput(_)
+                | EventKind::StartupQuestion(_)
                 | EventKind::TurnComplete
                 | EventKind::TurnFailed
                 | EventKind::Interrupted
@@ -112,6 +116,7 @@ impl SessionTracker {
                 self.alive = true;
                 self.working = false;
                 self.needs = None;
+                self.startup_question = None;
                 self.unread = false;
             }
             EventKind::PromptSubmitted | EventKind::ToolActivity => {
@@ -126,6 +131,8 @@ impl SessionTracker {
             // the reason in a notification and a reasonless OSC 7501 report).
             EventKind::NeedsInput(NeedsReason::Unknown) if self.needs.is_some() => {}
             EventKind::NeedsInput(reason) => self.needs = Some(reason),
+            EventKind::StartupQuestion(reason) => self.startup_question = Some(reason),
+            EventKind::StartupQuestionClosed => self.startup_question = None,
             EventKind::TurnComplete | EventKind::TurnFailed => {
                 // Only a turn that was running leaves something unread; agents also
                 // report completion when idle at startup or twice per turn.
@@ -143,6 +150,7 @@ impl SessionTracker {
                 self.alive = false;
                 self.working = false;
                 self.needs = None;
+                self.startup_question = None;
             }
             EventKind::OutputActivity => {
                 if self.structured {
@@ -189,7 +197,7 @@ impl SessionTracker {
     pub fn status(&self) -> Status {
         if !self.alive {
             Status::Inactive
-        } else if self.needs.is_some() {
+        } else if self.needs_reason().is_some() {
             Status::NeedsYou
         } else if self.working {
             Status::Working
@@ -300,6 +308,29 @@ mod tests {
         let mut t = tracker(true);
         t.apply(EventKind::TurnComplete, 10);
         assert_eq!(t.status(), Status::Done);
+    }
+
+    #[test]
+    fn a_startup_question_lasts_until_it_is_closed() {
+        let mut t = SessionTracker::new(true, Thresholds::default(), 0);
+        t.apply(EventKind::StartupQuestion(NeedsReason::Permission), 10);
+        assert_eq!(t.status(), Status::NeedsYou);
+        assert_eq!(t.needs_reason(), Some(NeedsReason::Permission));
+        // The chat reports its own status beside the question.
+        t.apply(EventKind::Interrupted, 20);
+        assert_eq!(t.status(), Status::NeedsYou);
+        t.apply(EventKind::StartupQuestionClosed, 30);
+        assert_eq!(t.status(), Status::Done, "nothing is left unread");
+
+        t.apply(EventKind::ToolActivity, 40);
+        t.apply(EventKind::StartupQuestion(NeedsReason::Question), 50);
+        t.apply(EventKind::StartupQuestionClosed, 60);
+        assert_eq!(t.status(), Status::Working, "the chat's status returns");
+
+        t.apply(EventKind::StartupQuestion(NeedsReason::Permission), 70);
+        t.apply(EventKind::Ended, 80);
+        assert_eq!(t.needs_reason(), None);
+        assert_eq!(t.status(), Status::Inactive);
     }
 
     #[test]

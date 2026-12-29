@@ -73,6 +73,10 @@ pub enum EventKind {
     PromptSubmitted,
     ToolActivity,
     NeedsInput(NeedsReason),
+    /// A question the agent asks before its chat starts, reported beside the chat's own
+    /// status; it lasts until `StartupQuestionClosed`.
+    StartupQuestion(NeedsReason),
+    StartupQuestionClosed,
     TurnComplete,
     TurnFailed,
     /// The owner cancelled the turn; they are present, so nothing is left unread.
