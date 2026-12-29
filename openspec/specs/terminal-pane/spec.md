@@ -256,3 +256,10 @@ When the link to a remote host is lost, the terminal pane SHALL show that it is 
 #### Scenario: Only the terminal stream closes
 - **WHEN** a remote agent attachment loses its stream while the host's sidebar feed stays connected
 - **THEN** the pane retries at its current size and consumes the new attachment's replay into a fresh terminal model
+
+### Requirement: Unfinished updates in the pane
+The pane SHALL show a synchronized update that has not ended once no output has come for 500 ms, or 5 s after it began, and what follows it.
+
+#### Scenario: The agent never ends its update
+- **WHEN** an agent starts a synchronized update, prints a line, and does not end it
+- **THEN** the pane shows the line within a second
