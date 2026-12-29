@@ -219,3 +219,18 @@ The host SHALL log each change of a session's status with the session id, the ol
 #### Scenario: No change
 - **WHEN** a session reports the status it already has
 - **THEN** no line is logged
+
+### Requirement: Questions before the chat starts
+The system SHALL show a Codex session as needs you, with the reason Codex gives, while Codex reports a question it asks before its chat starts (folder trust, hooks to review, an update), whatever the chat reports meanwhile, and SHALL return to the chat's own status when Codex closes the question.
+
+#### Scenario: Codex asks whether to trust the folder
+- **WHEN** Codex starts in a folder it does not know and reports `blocked`, kind permission, for `startup/trust`
+- **THEN** the session shows needs you
+
+#### Scenario: The owner answers
+- **WHEN** the owner answers and Codex clears `startup/trust`
+- **THEN** the session is idle, with nothing unread
+
+#### Scenario: Background work asks
+- **WHEN** an agent reports `blocked` for a record that belongs to its background work
+- **THEN** that report alone does not change the session's status

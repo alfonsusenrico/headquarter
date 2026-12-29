@@ -166,8 +166,16 @@ The system SHALL tell the owner, when a provider does not report its usage, whic
 - **THEN** the details read "Codex didn't report its usage. Open Codex once to check it is signed in, then refresh." and Codex is read again a minute later
 
 #### Scenario: agy does not report
-- **WHEN** agy's `/usage` read fails or times out
+- **WHEN** agy's `/usage` read times out, or fails without naming the account or the connection
 - **THEN** the details read "agy didn't report its usage. Open agy once to check it is signed in, then refresh."
+
+#### Scenario: Google wants agy's account verified
+- **WHEN** agy answers its `/usage` read with an error about the account, such as "Verify your account to continue"
+- **THEN** the details read "Google needs you to sign in or verify your account for agy. Open agy once and follow what it asks, then refresh.", and the host log has agy's error without links or addresses
+
+#### Scenario: agy has no connection
+- **WHEN** agy's `/usage` read fails because its service cannot be reached
+- **THEN** the details read "agy couldn't reach its service. Check the internet connection, then refresh."
 
 #### Scenario: An agent that does not share its usage
 - **WHEN** agy is enabled but Headquarter cannot find it
@@ -290,3 +298,10 @@ The system SHALL NOT lower a Claude window's share because of a hosted session's
 #### Scenario: Refresh reads a lower share
 - **WHEN** the owner presses Refresh and `/usage` reports the week at 57% after the status line reported 59% for the same week
 - **THEN** the details show 57%
+
+### Requirement: Reset dates in another year
+The system SHALL read a reset time from Claude Code's `/usage` screen whether or not its date names a year.
+
+#### Scenario: A week that ends in January
+- **WHEN** on 29 December 2026 the screen says "Resets Jan 2, 2027 at 3pm (Asia/Jakarta)" for Fable's week
+- **THEN** Fable's window shows its reset as 2 January 2027 at 3:00 PM
