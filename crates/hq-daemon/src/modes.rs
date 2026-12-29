@@ -34,6 +34,10 @@ pub struct Modes {
 struct ModeState {
     /// Index into `TRACKED`: whether the mode is set.
     set: [Option<bool>; TRACKED.len()],
+    /// The keyboard reports agy asks for, as `CSI = flags u` (kitty) and `CSI > 4 ; n m`
+    /// (xterm), for `hq attach` in a terminal that has them.
+    kitty_keys: Option<u16>,
+    other_keys: Option<u16>,
 }
 
 impl Modes {
@@ -60,15 +64,39 @@ impl Modes {
     /// The sequences that put a fresh terminal in the observed modes: only modes away
     /// from their reset state.
     pub fn preamble(&self) -> Vec<u8> {
+        self.sequences(false)
+    }
+
+    /// The sequences that put a terminal already in use in the observed modes, including
+    /// those the agent has reset since.
+    pub fn restate(&self) -> Vec<u8> {
+        self.sequences(true)
+    }
+
+    fn sequences(&self, reset_too: bool) -> Vec<u8> {
         let mut bytes = Vec::new();
         for (index, &(mode, reset)) in TRACKED.iter().enumerate() {
             match self.state.set[index] {
-                Some(set) if set != reset => {
+                Some(set) if reset_too || set != reset => {
                     let action = if set { 'h' } else { 'l' };
                     bytes.extend(format!("\x1b[?{mode}{action}").into_bytes());
                 }
                 _ => {}
             }
+        }
+        if let Some(flags) = self
+            .state
+            .kitty_keys
+            .filter(|&flags| reset_too || flags != 0)
+        {
+            bytes.extend(format!("\x1b[={flags};1u").into_bytes());
+        }
+        if let Some(level) = self
+            .state
+            .other_keys
+            .filter(|&level| reset_too || level != 0)
+        {
+            bytes.extend(format!("\x1b[>4;{level}m").into_bytes());
         }
         bytes
     }
@@ -76,7 +104,17 @@ impl Modes {
 
 impl Perform for ModeState {
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
-        if ignore || intermediates != b"?" || !matches!(action, 'h' | 'l') {
+        if ignore {
+            return;
+        }
+        let number = |index: usize| params.iter().nth(index).map_or(0, |param| param[0]);
+        match (intermediates, action) {
+            // The second number says how: 1, the default, replaces the flags.
+            (b"=", 'u') if number(1) <= 1 => self.kitty_keys = Some(number(0)),
+            (b">", 'm') if number(0) == 4 => self.other_keys = Some(number(1)),
+            _ => {}
+        }
+        if intermediates != b"?" || !matches!(action, 'h' | 'l') {
             return;
         }
         for param in params.iter() {
@@ -98,7 +136,7 @@ impl Perform for ModeState {
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
         // RIS (ESC c): a full reset puts every mode back.
         if intermediates.is_empty() && byte == b'c' {
-            self.set = Default::default();
+            *self = ModeState::default();
         }
     }
 }
@@ -156,6 +194,29 @@ mod tests {
     #[test]
     fn synchronized_updates_and_unknown_modes_are_left_out() {
         assert_eq!(preamble_after(&[b"\x1b[?2026h\x1b[?9999h\x1b[4h"]), "");
+    }
+
+    #[test]
+    fn keyboard_reports_are_replayed_until_turned_off() {
+        assert_eq!(
+            preamble_after(&[b"\x1b[>4;2m\x1b[=5;1u\x1b[?u"]),
+            "\x1b[=5;1u\x1b[>4;2m"
+        );
+        assert_eq!(
+            preamble_after(&[b"\x1b[>4;2m\x1b[=5;1u\x1b[>4m\x1b[=0u"]),
+            ""
+        );
+        assert_eq!(preamble_after(&[b"\x1b[=5;1u\x1bc"]), "");
+    }
+
+    #[test]
+    fn restating_includes_modes_the_agent_has_reset() {
+        let mut modes = Modes::new();
+        modes.observe(b"\x1b[?25l\x1b[?25h\x1b[?2004h\x1b[=5;1u\x1b[=0;1u");
+        assert_eq!(
+            String::from_utf8(modes.restate()).unwrap(),
+            "\x1b[?25h\x1b[?2004h\x1b[=0;1u"
+        );
     }
 
     #[test]

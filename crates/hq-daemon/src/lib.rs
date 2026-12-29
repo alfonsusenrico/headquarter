@@ -5,6 +5,7 @@ mod host;
 mod log;
 mod modes;
 pub mod paths;
+mod reprint;
 mod session;
 mod snapshot;
 
