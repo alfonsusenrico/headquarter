@@ -130,7 +130,16 @@ fn reset_time(text: &str, now: &Zoned) -> Option<u64> {
         Some(date) => {
             let (month, day) = date.split_once(' ')?;
             let month = month_number(month)?;
+            // Claude Code names the year once the reset falls in another one.
+            let (day, year) = match day.split_once(',') {
+                Some((day, year)) => (day, Some(year.trim().parse::<i16>().ok()?)),
+                None => (day, None),
+            };
             let day: i8 = day.trim().parse().ok()?;
+            if let Some(year) = year {
+                let at = local(Date::new(year, month, day).ok()?)?;
+                return u64::try_from(at.as_second()).ok();
+            }
             let at = local(Date::new(today.year(), month, day).ok()?)?;
             // "Jan 2" read in late December belongs to the next year.
             if now.timestamp().duration_since(at) > SignedDuration::from_hours(24) {
@@ -273,6 +282,29 @@ Esc to cancel";
         );
         assert_eq!(reset_time("12am", &now()), Some(at(22, 0, 0)));
         assert_eq!(reset_time("12pm", &now()), Some(at(21, 12, 0)));
+    }
+
+    /// Claude Code 2.1.358 on 2026-12-29: "Resets Jan 2, 2027 at 3pm (Asia/Jakarta) · day 3
+    /// of 7" for the week, and without the day count for Fable's.
+    #[test]
+    fn a_reset_in_the_next_year_names_it() {
+        let december = jiff::civil::date(2026, 12, 29)
+            .at(10, 21, 0, 0)
+            .in_tz("Asia/Jakarta")
+            .unwrap();
+        let expected = jiff::civil::date(2027, 1, 2)
+            .at(15, 0, 0, 0)
+            .in_tz("Asia/Jakarta")
+            .unwrap();
+        let expected = u64::try_from(expected.timestamp().as_second()).ok();
+        for text in [
+            "Jan 2, 2027 at 3pm (Asia/Jakarta) · day 3 of 7",
+            "Jan 2, 2027 at 3pm (Asia/Jakarta)",
+            "Jan 2 at 3pm (Asia/Jakarta)",
+        ] {
+            assert_eq!(reset_time(text, &december), expected, "{text}");
+        }
+        assert_eq!(reset_time("Jan 2, soon at 3pm", &december), None);
     }
 
     /// Claude Code 2.1.316's Usage tab, as observed 2026-11-02 (text only, no five-hour block).
