@@ -837,7 +837,8 @@ while :; do sleep 0.1; done
 
 /// The same, on the alternate screen as full-screen agents are.
 const FULL_SCREEN_SIZE_STUB: &str = r#"trap 'printf "size:%s\n" "$(stty size)"' WINCH
-printf '\033[?1049hstub-ready\n'
+printf '\033[?1049h'
+: > "$STUB_ARGS.ready"
 while :; do sleep 0.1; done
 "#;
 
@@ -875,9 +876,12 @@ fn a_viewer_leaving_returns_the_session_to_the_size_still_shown() {
     app.output_until("size:50 120");
 }
 
-/// Attaches once and waits until the stub agent handles size changes and that attach's
-/// redraw is over, so a test measures only its own attaches.
+/// Waits until the full-screen stub agent handles size changes, then attaches once and lets
+/// that attach's redraw end, so a test measures only its own attaches. The stub says so in
+/// `$STUB_ARGS.ready`: a viewer gets no text a full-screen agent printed before it attached.
 fn wait_for_stub(env: &TestEnv, session: &str, cols: u16, rows: u16) {
+    let ready = env.root.join("stub-args.txt.ready");
+    wait_until("the stub agent", || ready.exists());
     let mut warm = env.connect();
     assert!(matches!(
         warm.request(&Request::Attach {
@@ -887,7 +891,6 @@ fn wait_for_stub(env: &TestEnv, session: &str, cols: u16, rows: u16) {
         }),
         Response::Attached { .. }
     ));
-    warm.output_until("stub-ready");
     std::thread::sleep(Duration::from_millis(700));
 }
 
@@ -895,7 +898,8 @@ fn wait_for_stub(env: &TestEnv, session: &str, cols: u16, rows: u16) {
 /// agents do, and notes each size it handled in `$STUB_ARGS.sizes`. It handles signals only between 0.1 s sleeps, like a busy agent, so two size
 /// changes in the same instant reach it as one.
 const REPAINT_STUB: &str = r#"trap 'size=$(stty size); echo "$size" >> "$STUB_ARGS.sizes"; printf "\033[2J"' WINCH
-printf '\033[?1049hstub-ready\n'
+printf '\033[?1049h'
+: > "$STUB_ARGS.ready"
 while :; do sleep 0.1; done
 "#;
 
