@@ -17,12 +17,15 @@ use hq_signals::work::{BackgroundWork, WorkTracker};
 use portable_pty::{ChildKiller, MasterPty, PtySize};
 
 use crate::modes::Modes;
+use crate::reprint::{Part, Reprint};
 use crate::snapshot::TerminalBuffer;
 
 const CATCH_UP_CHUNK: usize = 64 * 1024;
 /// The longest a redraw keeps the agent's terminal one row short (fix-reattach-redraw).
 const REDRAW_WAIT: Duration = Duration::from_millis(500);
-/// Screen/display erases: how full-screen and inline TUIs start a repaint on resize.
+/// How often a reprint being kept is checked for its end (fix-agy-reprint-on-open).
+const REPRINT_CHECK: Duration = Duration::from_millis(20);
+/// Screen/display erases: how full-screen TUIs start a repaint on resize.
 const REPAINT_MARKERS: [&[u8]; 3] = [b"\x1b[2J", b"\x1b[J", b"\x1b[0J"];
 
 /// A redraw in progress (fix-reattach-redraw): the size to restore once the agent has
@@ -68,6 +71,16 @@ pub struct Viewer {
     /// The paired phone this viewer is on, named by the remote gateway; `None` for a
     /// client on the computer (fix-terminal-in-use-elsewhere D2).
     pub device: Option<String>,
+    /// The most scrollback lines it is sent.
+    pub history: usize,
+}
+
+impl Viewer {
+    fn send_output(&self, bytes: &[u8]) {
+        for chunk in bytes.chunks(CATCH_UP_CHUNK) {
+            let _ = self.tx.send(Outgoing::Frame(Frame::Output(chunk.to_vec())));
+        }
+    }
 }
 
 /// Tells every viewer which of them the terminal is sized for, each from its own side
@@ -157,6 +170,28 @@ pub struct Hosted {
 struct CatchUp {
     term: TerminalBuffer,
     modes: Modes,
+    reprint: Reprint,
+    /// Whether the conversation had scrolled before the reprint being kept erased it.
+    had_scrolled: bool,
+}
+
+impl CatchUp {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.modes.observe(bytes);
+        self.term.feed(bytes);
+    }
+
+    /// Follows the agent's terminal to a new size, before the agent hears of it. On the
+    /// normal screen it may answer by printing its conversation again.
+    fn resize(&mut self, cols: u16, rows: u16) {
+        if self.term.size() == (cols.max(1), rows.max(1)) {
+            return;
+        }
+        self.term.resize(cols, rows);
+        if !self.modes.alternate_screen() {
+            self.reprint.expect(Instant::now());
+        }
+    }
 }
 
 /// A poisoned lock only means another thread panicked mid-update; the data is
@@ -222,6 +257,8 @@ impl Hosted {
             buffer: Mutex::new(CatchUp {
                 term: TerminalBuffer::new(),
                 modes: Modes::new(),
+                reprint: Reprint::default(),
+                had_scrolled: false,
             }),
             viewers: Mutex::new(Vec::new()),
             in_use: Mutex::new(InUse::default()),
@@ -489,19 +526,71 @@ impl Hosted {
     }
 
     /// Records agent output in the host's in-memory terminal state for late attachers and
-    /// forwards raw bytes to current viewers. Lock order is buffer, then viewers, here and
-    /// in `attach`, so a viewer sees each byte exactly once.
-    pub fn output(&self, bytes: &[u8]) {
+    /// forwards raw bytes to current viewers, except a reprint, which they get finished
+    /// (fix-agy-reprint-on-open D3). Lock order is buffer, then viewers, here and in
+    /// `attach`, so a viewer sees each byte exactly once.
+    pub fn output(self: &Arc<Self>, bytes: &[u8]) {
         let mut buffer = lock(&self.buffer);
-        buffer.modes.observe(bytes);
-        buffer.term.feed(bytes);
-        for viewer in lock(&self.viewers).iter() {
-            let _ = viewer
-                .tx
-                .send(Outgoing::Frame(Frame::Output(bytes.to_vec())));
+        for part in buffer.reprint.split(bytes, Instant::now()) {
+            match part {
+                Part::Show(bytes) => {
+                    buffer.feed(bytes);
+                    self.show(bytes);
+                }
+                Part::Begin => {
+                    buffer.had_scrolled = buffer.term.scrolled();
+                    let generation = buffer.reprint.generation();
+                    let hosted = Arc::clone(self);
+                    std::thread::spawn(move || hosted.finish_reprint(generation));
+                }
+                Part::Keep(bytes) => {
+                    buffer.feed(bytes);
+                    if buffer.term.scrolled() || !buffer.had_scrolled {
+                        buffer.reprint.conversation_back(Instant::now());
+                    }
+                }
+                Part::Ask(question) => self.show(&question),
+                Part::Finish(cut) => {
+                    self.show_screen(&buffer);
+                    self.show(&cut);
+                }
+            }
         }
         drop(buffer);
         self.note_repaint(bytes);
+    }
+
+    fn show(&self, bytes: &[u8]) {
+        for viewer in lock(&self.viewers).iter() {
+            viewer.send_output(bytes);
+        }
+    }
+
+    /// Replaces what every viewer shows with the host's screen and history.
+    fn show_screen(&self, buffer: &CatchUp) {
+        for viewer in lock(&self.viewers).iter() {
+            viewer.send_output(&buffer.term.replacement(&buffer.modes, viewer.history));
+        }
+    }
+
+    /// Shows a reprint once the agent pauses, or has printed for too long.
+    fn finish_reprint(&self, generation: u64) {
+        loop {
+            let left = {
+                let mut buffer = lock(&self.buffer);
+                let Some(left) = buffer.reprint.time_left(generation, Instant::now()) else {
+                    return;
+                };
+                if left.is_zero() {
+                    buffer.reprint.end();
+                    self.show_screen(&buffer);
+                    return;
+                }
+                left
+            };
+            // In short steps: the time left shrinks once the conversation is back.
+            std::thread::sleep(left.min(REPRINT_CHECK));
+        }
     }
 
     /// While a redraw waits, the agent erasing its screen or display marks its repaint.
@@ -519,19 +608,18 @@ impl Hosted {
     }
 
     /// Adds a viewer, which is then in use: sends a clean VT snapshot of the host's terminal
-    /// (only the modes for a full-screen agent), then has the agent redraw at the viewer's size.
+    /// (only the modes for a full-screen agent), then has the agent draw at the viewer's size.
     pub fn attach(self: &Arc<Self>, viewer: Viewer) {
         let (cols, rows) = (viewer.cols, viewer.rows);
         let id = viewer.id;
         {
             // Hold the buffer lock while registering so no output falls between the
             // catch-up snapshot and live forwarding.
-            let buffer = lock(&self.buffer);
-            let snapshot = buffer.term.snapshot(&buffer.modes);
-            for chunk in snapshot.chunks(CATCH_UP_CHUNK) {
-                let _ = viewer
-                    .tx
-                    .send(Outgoing::Frame(Frame::Output(chunk.to_vec())));
+            let mut buffer = lock(&self.buffer);
+            buffer.term.end_stale_update(Instant::now());
+            // During a reprint the host's screen is unfinished; it goes to every viewer soon.
+            if !buffer.reprint.keeping() {
+                viewer.send_output(&buffer.term.snapshot(&buffer.modes, viewer.history));
             }
             let viewers = &mut *lock(&self.viewers);
             viewers.push(viewer);
@@ -539,7 +627,7 @@ impl Hosted {
             in_use.use_viewer(id);
             announce_in_use(viewers, in_use.active);
         }
-        self.redraw_at(cols, rows);
+        self.draw_at(cols, rows);
         self.mark_viewed();
     }
 
@@ -566,7 +654,7 @@ impl Hosted {
             }
         };
         if let Some((cols, rows)) = next {
-            self.redraw_at(cols, rows);
+            self.draw_at(cols, rows);
         }
     }
 
@@ -600,9 +688,23 @@ impl Hosted {
         let mut redraw = lock(&self.redraw);
         redraw.generation += 1;
         redraw.restore = None;
-        lock(&self.buffer).term.resize(cols, rows);
+        lock(&self.buffer).resize(cols, rows);
         let _ = lock(&self.master).resize(size(cols, rows));
         self.repainted.notify_all();
+    }
+
+    /// Gives the agent's terminal the size of a viewer that attached or took over. A
+    /// full-screen agent must repaint, since viewers are sent only its modes. On the normal
+    /// screen the snapshot is the screen, and an agent asked to repaint could print its whole
+    /// conversation again, so its size changes only when it differs
+    /// (fix-agy-reprint-on-open D1, D2).
+    fn draw_at(self: &Arc<Self>, cols: u16, rows: u16) {
+        let full_screen = lock(&self.buffer).modes.alternate_screen();
+        if full_screen {
+            self.redraw_at(cols, rows);
+        } else {
+            self.set_size(cols, rows);
+        }
     }
 
     /// Makes the agent repaint at `cols` x `rows`, even when that is the size it has: one row
@@ -616,7 +718,7 @@ impl Hosted {
             redraw.generation += 1;
             redraw.restore = Some((cols, rows));
             redraw.repainted = false;
-            lock(&self.buffer).term.resize(cols, short_rows);
+            lock(&self.buffer).resize(cols, short_rows);
             let _ = lock(&self.master).resize(size(cols, short_rows));
             self.repainted.notify_all();
             redraw.generation
@@ -643,7 +745,7 @@ impl Hosted {
             return;
         }
         if let Some((cols, rows)) = redraw.restore.take() {
-            lock(&self.buffer).term.resize(cols, rows);
+            lock(&self.buffer).resize(cols, rows);
             let _ = lock(&self.master).resize(size(cols, rows));
         }
     }
@@ -654,6 +756,11 @@ impl Hosted {
             session: self.id.clone(),
             exit_code,
         };
+        let mut buffer = lock(&self.buffer);
+        if buffer.reprint.keeping() {
+            buffer.reprint.end();
+            self.show_screen(&buffer);
+        }
         for viewer in lock(&self.viewers).drain(..) {
             let _ = viewer.tx.send(Outgoing::Frame(Frame::response(&ended)));
         }

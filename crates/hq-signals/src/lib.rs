@@ -23,6 +23,7 @@ pub mod resources;
 pub mod scanner;
 pub mod status;
 pub mod subagents;
+pub mod updates;
 pub mod work;
 
 /// Milliseconds since the Unix epoch, the time unit used by every record.

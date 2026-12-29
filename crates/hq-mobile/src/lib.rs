@@ -256,6 +256,8 @@ pub(crate) struct Shared {
     /// Wakes `wait_change` when `version` moves. The mutex guards nothing else.
     moved: (Mutex<()>, Condvar),
     state: Mutex<State>,
+    /// Moves when Android says the phone's network changed (fix-phone-link-and-screen D1).
+    network: tokio::sync::watch::Sender<u64>,
 }
 
 impl Shared {
@@ -759,6 +761,24 @@ impl Shared {
         }
     }
 
+    /// When the open terminal must show an update its agent has not ended.
+    pub(crate) fn update_ends(&self) -> Option<Instant> {
+        self.lock().terminal.as_ref()?.update_ends()
+    }
+
+    /// Shows such an update once it is due. Returns the terminal's replies.
+    pub(crate) fn end_stale_update(&self, now: Instant) -> Vec<u8> {
+        let ended = self
+            .lock()
+            .terminal
+            .as_mut()
+            .and_then(|terminal| terminal.end_stale_update(now));
+        if ended.is_some() {
+            self.changed();
+        }
+        ended.unwrap_or_default()
+    }
+
     /// Feeds output to the open terminal. Returns its replies.
     pub(crate) fn output(&self, link_id: u64, bytes: &[u8]) -> Vec<u8> {
         let mut state = self.lock();
@@ -912,6 +932,7 @@ impl Phone {
             shared: Arc::new(Shared {
                 folder,
                 version: AtomicU64::new(0),
+                network: tokio::sync::watch::Sender::new(0),
                 moved: (Mutex::new(()), Condvar::new()),
                 state: Mutex::new(State {
                     computers,
@@ -952,6 +973,12 @@ impl Phone {
     /// Moves whenever anything below changes.
     pub fn version(&self) -> u64 {
         self.shared.version.load(Ordering::SeqCst)
+    }
+
+    /// Android says the phone's network changed: the link looks for a new path to the
+    /// computer, or tries again at once if it was waiting to.
+    pub fn network_changed(&self) {
+        self.shared.network.send_modify(|changes| *changes += 1);
     }
 
     /// The connection events since the last call, oldest first, for the app's log

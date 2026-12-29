@@ -14,7 +14,7 @@ class TerminalViewportTest {
     private fun span(
         text: String,
         bg: Paint = Paint.Background,
-    ) = Span(0u, text.length.toUShort(), text, Paint.Foreground, bg, false, false, false, false)
+    ) = Span(0u, text.length.toUShort(), text, Paint.Foreground, bg, false, false, false, false, false)
 
     @Test
     fun restingTerminalHeightStaysConstantAcrossImeAnimation() {

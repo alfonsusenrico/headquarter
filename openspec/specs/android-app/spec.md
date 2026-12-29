@@ -410,3 +410,43 @@ The app SHALL offer notification toggles in Settings (master toggle off by defau
 #### Scenario: Do Not Disturb active
 - **WHEN** the phone's system Do Not Disturb is active and an agent replies
 - **THEN** the app posts through the normal alert channel without bypassing Do Not Disturb
+
+### Requirement: The link follows the phone's network
+When Android reports that the phone's network changed, the app SHALL look for a new path to the computer at once, and while waiting to reconnect SHALL try again at once.
+
+#### Scenario: Leaving Wi-Fi
+- **WHEN** Wi-Fi ends while a session is open and mobile data is on
+- **THEN** the session's output continues within 10 s, without the owner doing anything
+
+#### Scenario: Coming home
+- **WHEN** the phone joins the computer's Wi-Fi with a session open over the relay
+- **THEN** the link is direct within 15 s and the session never stops
+
+#### Scenario: Waiting to reconnect
+- **WHEN** the phone gets a network while it waits 15 s for its next try
+- **THEN** it tries at once
+
+### Requirement: Rotation and theme keep the screen
+The app SHALL keep the open screen, its terminal and what was typed when the phone rotates or switches between light and dark.
+
+#### Scenario: Rotating
+- **WHEN** the owner rotates the phone with a session open
+- **THEN** the same session stays open at the new width
+
+#### Scenario: Dark at sunset
+- **WHEN** Android switches to dark while a session is open
+- **THEN** the session stays open in the dark theme
+
+### Requirement: Terminal text drawn as sent
+The phone's terminal SHALL draw `⏺` as a one-colour dot in the text's own colour, SHALL strike through text sent so, and SHALL leave hidden text blank.
+
+#### Scenario: Claude Code's reply
+- **WHEN** Claude Code starts a reply with `⏺`
+- **THEN** the phone shows a dot in the text's colour, one cell wide, not an emoji
+
+### Requirement: Unfinished updates on the phone
+The phone's terminal SHALL show a synchronized update that has not ended once no output has come for 500 ms, or 5 s after it began, and what follows it.
+
+#### Scenario: The agent never ends its update
+- **WHEN** an agent starts a synchronized update, prints a line, and does not end it
+- **THEN** the phone shows the line within a second

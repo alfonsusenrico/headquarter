@@ -48,6 +48,7 @@ use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
 use crate::log::Log;
 use crate::paths::HostPaths;
 use crate::session::{Hosted, HostedParts, Outgoing, Report, Viewer};
+use crate::snapshot::{HISTORY, PHONE_HISTORY};
 
 const TICK: Duration = Duration::from_millis(250);
 /// Output activity is fed to the status machine at most this often.
@@ -400,6 +401,19 @@ enum DeviceIdentity {
     Remote { id: String, kind: DeviceKind },
 }
 
+impl DeviceIdentity {
+    /// The most scrollback lines this client is sent when it attaches.
+    fn history(&self) -> usize {
+        match self {
+            DeviceIdentity::Remote {
+                kind: DeviceKind::Phone,
+                ..
+            } => PHONE_HISTORY,
+            _ => HISTORY,
+        }
+    }
+}
+
 /// A client receiving changes; `usage` also gets usage readings.
 struct Subscriber {
     /// The connection subscribed; its subscriptions end with it.
@@ -699,6 +713,7 @@ impl Host {
                                             cols,
                                             rows,
                                             device: device.clone(),
+                                            history: identity.history(),
                                         });
                                     });
                                     self.refresh(&hosted);
@@ -732,6 +747,7 @@ impl Host {
                                         cols,
                                         rows,
                                         device: device.clone(),
+                                        history: identity.history(),
                                     });
                                     attached = Some((shell, viewer));
                                 }

@@ -1,9 +1,10 @@
 //! Host-side in-memory terminal state and VT snapshot serializer for late attachers
-//! (`fix-inline-catchup-replay` D1, D2). Keeps at most [`CATCH_UP_HISTORY`] lines of
+//! (`fix-inline-catchup-replay` D1, D2). Keeps at most [`HISTORY`] lines of
 //! scrollback in RAM only (never written to disk or logs) so reattaching desktop, phone,
 //! and CLI clients receive a compact, sequence-safe snapshot instead of a raw 1 MiB slice.
 
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
@@ -12,10 +13,16 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, StdSyncHandler};
 
+use hq_signals::updates::UpdateLimit;
+
 use crate::modes::Modes;
 
-/// Bounded in-memory scrollback lines kept per live hosted session (D1.1: ~1.5 MB RAM).
-pub const CATCH_UP_HISTORY: usize = 1500;
+/// Scrollback lines kept in memory per live session: as many as the desktop's pane keeps,
+/// since the host's copy is all an attaching client gets (fix-agy-reprint-on-open D4).
+/// About 29 MB at 120 columns when full, taken only as lines are printed.
+pub const HISTORY: usize = 10_000;
+/// The latest lines a phone is sent.
+pub const PHONE_HISTORY: usize = 1500;
 const INITIAL_COLS: u16 = 80;
 const INITIAL_ROWS: u16 = 24;
 
@@ -43,6 +50,7 @@ pub struct TerminalBuffer {
     term: Term<VoidListener>,
     processor: Processor<StdSyncHandler>,
     size: TermSize,
+    update: UpdateLimit,
 }
 
 impl TerminalBuffer {
@@ -52,18 +60,51 @@ impl TerminalBuffer {
             rows: INITIAL_ROWS,
         };
         let config = Config {
-            scrolling_history: CATCH_UP_HISTORY,
+            scrolling_history: HISTORY,
             ..Config::default()
         };
         TerminalBuffer {
             term: Term::new(config, &size, VoidListener),
             processor: Processor::new(),
             size,
+            update: UpdateLimit::default(),
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        let now = Instant::now();
+        self.end_stale_update(now);
         self.processor.advance(&mut self.term, bytes);
+        let inside = self.processor.sync_timeout().sync_timeout().is_some();
+        self.update.fed(inside, now);
+    }
+
+    /// Takes in what an agent printed in an update it has not ended in time, as viewers do
+    /// by then (fix-phone-link-and-screen D3).
+    pub fn end_stale_update(&mut self, now: Instant) {
+        if self.update.over(now) {
+            self.processor.stop_sync(&mut self.term);
+        }
+    }
+
+    /// Whether lines have scrolled off the screen.
+    pub fn scrolled(&self) -> bool {
+        self.term.grid().history_size() > 0
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (self.size.cols, self.size.rows)
+    }
+
+    /// The screen and history for viewers that already show an earlier state: it replaces
+    /// what they have in one go, so nothing scrolls past (fix-agy-reprint-on-open D3).
+    pub fn replacement(&self, modes: &Modes, history: usize) -> Vec<u8> {
+        // Back to plain text, no margins and autowrap, which the snapshot counts on.
+        let mut bytes = b"\x1b[?2026h\x1b[0m\x1b[?6l\x1b[r\x1b[?7h\x1b[H\x1b[2J\x1b[3J".to_vec();
+        bytes.extend(self.snapshot(modes, history));
+        bytes.extend(modes.restate());
+        bytes.extend(b"\x1b[?2026l");
+        bytes
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -79,15 +120,16 @@ impl TerminalBuffer {
     }
 
     /// Produces a self-contained VT byte stream reproducing the current primary screen
-    /// and scrollback, or only `modes.preamble()` when the agent is on the alternate screen.
-    pub fn snapshot(&self, modes: &Modes) -> Vec<u8> {
+    /// and up to `history` lines of scrollback, or only `modes.preamble()` when the agent is
+    /// on the alternate screen.
+    pub fn snapshot(&self, modes: &Modes, history: usize) -> Vec<u8> {
         let preamble = modes.preamble();
         if modes.alternate_screen() {
             return preamble;
         }
 
         let grid = self.term.grid();
-        let history = i32::try_from(grid.history_size()).unwrap_or(0);
+        let history = i32::try_from(grid.history_size().min(history)).unwrap_or(0);
         let screen_lines = i32::try_from(grid.screen_lines()).unwrap_or(0);
         let cols = grid.columns();
         let cursor = grid.cursor.point;
@@ -410,7 +452,7 @@ mod tests {
         }
         feed(b"\r\x1b[2K\x1b[38;2;74;222;128mDone.\x1b[0m\r\n> ");
 
-        let snap = buf.snapshot(&modes);
+        let snap = buf.snapshot(&modes, HISTORY);
         assert!(
             snap.len() < 4096,
             "snapshot should drop superseded spinner frames, got {} bytes",
@@ -436,7 +478,7 @@ mod tests {
         buf.resize(80, 24);
         let long = "a".repeat(95);
         buf.feed(format!("{long}\r\nnext\r\n").as_bytes());
-        let snap = buf.snapshot(&Modes::new());
+        let snap = buf.snapshot(&Modes::new(), HISTORY);
 
         // Replay into a narrow 48-column phone terminal: wrapped row has no hard break.
         let phone = rendered_lines(&snap, 48, 24);
@@ -450,7 +492,7 @@ mod tests {
     fn wide_cjk_and_truecolor_sgr_round_trip() {
         let mut buf = TerminalBuffer::new();
         buf.feed("\x1b[1;38;2;36;87;197m你好 world\x1b[0m\r\n".as_bytes());
-        let snap = buf.snapshot(&Modes::new());
+        let snap = buf.snapshot(&Modes::new(), HISTORY);
 
         let mut dst = TerminalBuffer::new();
         dst.feed(&snap);
@@ -473,7 +515,7 @@ mod tests {
     fn cursor_above_bottom_line_is_restored_accurately() {
         let mut buf = TerminalBuffer::new();
         buf.feed(b"prompt > \r\nstatus footer\x1b[1A\r\x1b[9C");
-        let snap = buf.snapshot(&Modes::new());
+        let snap = buf.snapshot(&Modes::new(), HISTORY);
 
         let mut dst = TerminalBuffer::new();
         dst.feed(&snap);
@@ -489,7 +531,7 @@ mod tests {
         modes.observe(data);
         buf.feed(data);
 
-        let snap = buf.snapshot(&modes);
+        let snap = buf.snapshot(&modes, HISTORY);
         let text = String::from_utf8_lossy(&snap);
         assert!(!text.contains("fullscreen body"));
         assert!(text.contains("\x1b[?1049h"));
@@ -502,7 +544,7 @@ mod tests {
         buf.resize(40, 10);
         // Move to row 4 (1-based), write content, then place cursor on row 1, col 5.
         buf.feed(b"\x1b[4;1Hhello\x1b[1;5H");
-        let snap = buf.snapshot(&Modes::new());
+        let snap = buf.snapshot(&Modes::new(), HISTORY);
 
         let mut dst = TerminalBuffer::new();
         dst.resize(40, 10);
@@ -524,7 +566,7 @@ mod tests {
             buf.feed(format!("line-{i}\r\n").as_bytes());
         }
         buf.feed(b"\x1b[3;1H\x1b[J\x1b[2;4H");
-        let snap = buf.snapshot(&Modes::new());
+        let snap = buf.snapshot(&Modes::new(), HISTORY);
 
         let mut dst = TerminalBuffer::new();
         dst.resize(40, 6);
@@ -543,7 +585,7 @@ mod tests {
         // Fill row 0 completely, wrap one char onto row 1, then erase row 1 leaving WRAPLINE
         // set on row 0 while row 1 is blank and cursor sits on row 1, col 0.
         buf.feed(b"0123456789X\x1b[2K\r");
-        let snap = buf.snapshot(&Modes::new());
+        let snap = buf.snapshot(&Modes::new(), HISTORY);
 
         let mut dst = TerminalBuffer::new();
         dst.resize(10, 6);
@@ -564,7 +606,7 @@ mod tests {
             )
             .as_bytes(),
         );
-        let snap = buf.snapshot(&Modes::new());
+        let snap = buf.snapshot(&Modes::new(), HISTORY);
 
         let mut dst = TerminalBuffer::new();
         dst.resize(20, 6);
@@ -604,5 +646,80 @@ mod tests {
             Some("https://example.com/long")
         );
         assert_eq!(grid[Line(2)][Column(3)].hyperlink(), None);
+    }
+
+    /// Every line of a terminal, oldest first, with where its cursor is.
+    fn everything(buffer: &TerminalBuffer) -> (Vec<String>, (i32, usize)) {
+        let grid = buffer.term.grid();
+        let history = i32::try_from(grid.history_size()).unwrap();
+        let lines = i32::try_from(grid.screen_lines()).unwrap();
+        let text = (-history..lines)
+            .map(|line| {
+                (0..grid.columns())
+                    .map(|column| grid[Line(line)][Column(column)].c)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        (text, (grid.cursor.point.line.0, grid.cursor.point.column.0))
+    }
+
+    #[test]
+    fn a_replacement_leaves_a_viewer_with_the_hosts_screen_and_history() {
+        let mut host = TerminalBuffer::new();
+        let mut viewer = TerminalBuffer::new();
+        let mut modes = Modes::new();
+        // What the viewer shows from before: other lines, a style, margins and a hidden cursor.
+        let before = b"\x1b[?25l\x1b[?2004hold\r\nold\r\nold\x1b[7m\x1b[2;5r\x1b[?7l";
+        viewer.feed(before);
+        modes.observe(before);
+        let mut chat = b"\x1b[?25h\x1b[?7h".to_vec();
+        for line in 0..300 {
+            chat.extend(format!("chat {line}\r\n").bytes());
+        }
+        chat.extend(b"\r\nready> \x1b[2A\r");
+        host.feed(&chat);
+        modes.observe(&chat);
+
+        let bytes = host.replacement(&modes, HISTORY);
+        viewer.feed(&bytes);
+        assert_eq!(everything(&viewer), everything(&host));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("\x1b[?25h"), "the cursor is shown again");
+        assert!(text.contains("\x1b[?2004h"));
+        assert!(text.ends_with("\x1b[?2026l"));
+    }
+
+    #[test]
+    fn a_phone_gets_the_latest_lines_only() {
+        let mut host = TerminalBuffer::new();
+        for line in 0..6000 {
+            host.feed(format!("chat {line}.\r\n").as_bytes());
+        }
+        let all = host.snapshot(&Modes::new(), HISTORY);
+        assert!(String::from_utf8_lossy(&all).contains("chat 0."));
+        let phone = host.snapshot(&Modes::new(), PHONE_HISTORY);
+        let phone = String::from_utf8_lossy(&phone);
+        assert_eq!(phone.matches("chat ").count(), PHONE_HISTORY + 23);
+        assert!(phone.contains("chat 5999."));
+    }
+
+    #[test]
+    fn an_update_left_unfinished_is_in_the_snapshot() {
+        let mut host = TerminalBuffer::new();
+        host.feed(b"before\r\n\x1b[?2026hinside");
+        let shown = |host: &TerminalBuffer| {
+            String::from_utf8_lossy(&host.snapshot(&Modes::new(), HISTORY)).contains("inside")
+        };
+        host.end_stale_update(Instant::now());
+        assert!(!shown(&host), "the agent may still end it");
+        host.end_stale_update(Instant::now() + std::time::Duration::from_secs(1));
+        assert!(shown(&host));
+        host.feed(b" and after");
+        assert!(
+            String::from_utf8_lossy(&host.snapshot(&Modes::new(), HISTORY))
+                .contains("inside and after")
+        );
     }
 }

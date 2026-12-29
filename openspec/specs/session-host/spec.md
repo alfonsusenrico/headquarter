@@ -275,18 +275,22 @@ The system SHALL size a session's terminal for the client in use: the client tha
 - **THEN** the terminal keeps the phone's size, and the desktop's new size applies once the desktop is in use
 
 ### Requirement: Redraws the agent notices
-When a viewer attaches to a session or takes it over, the system SHALL change the agent's terminal size in two steps the agent sees separately, one row fewer and then the viewer's size, restoring the size once the agent has repainted at the smaller size (it erases the screen) or after 500 ms, so the agent repaints at the viewer's size.
+When a viewer attaches to a full-screen session or takes it over, the system SHALL change the agent's terminal size in two steps the agent sees separately, one row fewer and then the viewer's size, restoring it once the agent has repainted at the smaller size (it erases the screen) or after 500 ms. A session on the normal screen SHALL change size once when it differs from the viewer's, and not otherwise.
 
 #### Scenario: Attach at the agent's current size
-- **WHEN** the app attaches to a session at the size the agent already has
+- **WHEN** the app attaches to a full-screen agent's session at the size the agent already has
 - **THEN** the agent sees one row fewer and then its size again, and repaints at that size
+
+#### Scenario: Attach agy at its current size
+- **WHEN** the app attaches to an agy session at the size agy already has
+- **THEN** the session's recent output is shown and agy is sent no size change
 
 #### Scenario: Two attaches in quick succession
 - **WHEN** two viewers attach to a session within 100 ms
 - **THEN** the agent ends at the size of the viewer that attached last
 
 #### Scenario: Agent writes nothing after a resize
-- **WHEN** a viewer attaches to a shell that prints nothing after a size change
+- **WHEN** a viewer attaches to a full-screen program that prints nothing after a size change
 - **THEN** the size is restored after 500 ms
 
 ### Requirement: Claude sessions follow their conversation
@@ -406,3 +410,32 @@ The host SHALL report whether each session's folder currently exists (`folder_ex
 #### Scenario: Refusing relocation for path-locked Claude Code
 - **WHEN** the owner asks to resume a Claude Code session with a different folder path
 - **THEN** the host refuses with an explanation that Claude Code ties conversations to their original folder and leaves `~/.claude` untouched
+
+### Requirement: Reprints shown finished
+When an agent erases its scrollback after a size change and prints its conversation again, the system SHALL NOT forward the reprint, and SHALL send viewers the finished screen and history once the conversation is back and output pauses, at most 2 s after the erase. A question to the terminal in the reprint SHALL be forwarded at once.
+
+#### Scenario: Opening a long agy chat on the phone
+- **WHEN** an agy chat of 500 lines last shown at 120 columns is opened on the phone at 54
+- **THEN** the phone shows the end of the chat, then the same place laid out for 54 columns, no earlier line scrolls past, and under 100 KB is sent
+
+#### Scenario: Resizing the window
+- **WHEN** the owner changes the desktop window's width with a long agy chat open
+- **THEN** the pane goes from the old layout to the new one without the chat scrolling past
+
+#### Scenario: Agent keeps printing
+- **WHEN** the agent streams an answer while its terminal changes size
+- **THEN** viewers see the new screen within 2 s, and no output is lost or shown twice
+
+### Requirement: History for a viewer that attaches
+The system SHALL keep up to 10,000 lines of a normal-screen session's history in memory, SHALL send them to a client on a computer that attaches, and SHALL send a phone the latest 1,500.
+
+#### Scenario: Scrolling back after opening
+- **WHEN** the desktop opens an agy session with 6,000 lines
+- **THEN** the owner can scroll back to its first line
+
+### Requirement: Unfinished updates in the snapshot
+The host SHALL include in what it sends a client that attaches any output of a synchronized update that has not ended once no output has come for 500 ms, or 5 s after it began.
+
+#### Scenario: Opening during an unfinished update
+- **WHEN** an agent started a synchronized update a second ago, has not ended it, and the app attaches
+- **THEN** the app shows what the agent printed in it

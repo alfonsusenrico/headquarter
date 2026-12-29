@@ -298,3 +298,181 @@ sleep 30"#,
         "catch-up snapshot must replay OSC 8 hyperlink cleanly: {replay_text:?}"
     );
 }
+
+/// Prints like agy: 500 lines of chat, and all of them again after every size change. It
+/// erases the screen and the scrollback first, asks for the keyboard mode, then lays the
+/// chat out for a while. Notes each size in `sizes`.
+const REPRINT_STUB: &str = r#"chat() { awk -v total=500 'BEGIN {
+  for (i = 1; i <= total; i++) printf "chat line %d and some more words to fill it\033[K\r\n", i
+  printf "ready> "
+}'; }
+trap 'stty size >> sizes; printf "\r\033[m\033[2J\033[3J\033[H\033[=5;1u\033[?u"; sleep 0.25; chat' WINCH
+chat
+while :; do sleep 0.1; done"#;
+
+/// A viewer that only counts what it is sent.
+struct Watcher {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+impl Watcher {
+    fn attach(env: &MiniEnv, session: &str, cols: u16, rows: u16) -> Watcher {
+        let (reader, writer) = env.connect();
+        let mut watcher = Watcher { reader, writer };
+        watcher.send(&Request::Attach {
+            session: session.to_owned(),
+            cols,
+            rows,
+        });
+        watcher
+    }
+
+    fn send(&mut self, request: &Request) {
+        write_frame(&mut self.writer, &Frame::request(request)).unwrap();
+    }
+
+    /// Everything sent until nothing has come for `quiet`.
+    fn output(&mut self, quiet: Duration) -> String {
+        self.reader.get_ref().set_read_timeout(Some(quiet)).unwrap();
+        let mut seen = Vec::new();
+        while let Ok(Some(frame)) = read_frame(&mut self.reader) {
+            if let Frame::Output(bytes) = frame {
+                seen.extend_from_slice(&bytes);
+            }
+        }
+        String::from_utf8_lossy(&seen).into_owned()
+    }
+}
+
+fn start_agy(env: &mut MiniEnv, stub: &str) -> String {
+    env.stub("agy", stub);
+    env.start_daemon();
+    let (mut reader, mut writer) = env.connect();
+    write_frame(
+        &mut writer,
+        &Frame::request(&Request::New {
+            agent: Agent::Agy,
+            cwd: env.work().display().to_string(),
+            args: Vec::new(),
+            term: Some("xterm-256color".into()),
+            name: None,
+            group: None,
+        }),
+    )
+    .unwrap();
+    match read_frame(&mut reader).unwrap() {
+        Some(Frame::Control(bytes)) => match Response::parse(&bytes).unwrap() {
+            Response::Created { session } => session.id,
+            other => panic!("unexpected response: {other:?}"),
+        },
+        other => panic!("unexpected frame: {other:?}"),
+    }
+}
+
+const QUIET: Duration = Duration::from_millis(1300);
+
+fn sizes(env: &MiniEnv) -> Vec<String> {
+    std::fs::read_to_string(env.work().join("sizes"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The chat scrolled past on every open, because the agent was made to repaint and prints
+/// its whole chat to do so (fix-agy-reprint-on-open).
+#[test]
+fn opening_a_chat_at_its_own_size_leaves_the_agent_alone() {
+    let mut env = MiniEnv::new("samesize");
+    let session = start_agy(&mut env, REPRINT_STUB);
+    let first = Watcher::attach(&env, &session, 100, 30).output(QUIET);
+    assert!(first.contains("ready>"));
+    let before = sizes(&env);
+
+    let opened = Watcher::attach(&env, &session, 100, 30).output(QUIET);
+    assert_eq!(sizes(&env), before, "no size change");
+    assert_eq!(opened.matches("chat line 1 and").count(), 1, "one copy");
+    assert_eq!(opened.matches("chat line 500 and").count(), 1);
+    assert!(opened.contains("ready>"));
+}
+
+/// At another size the agent has to print again, and its viewers get the finished screen.
+#[test]
+fn a_reprint_reaches_viewers_finished() {
+    let mut env = MiniEnv::new("reprint");
+    let session = start_agy(&mut env, REPRINT_STUB);
+    let mut desktop = Watcher::attach(&env, &session, 100, 30);
+    desktop.output(QUIET);
+
+    let mut phone = Watcher::attach(&env, &session, 54, 40);
+    let opened = phone.output(QUIET);
+    assert_eq!(sizes(&env).last().map(String::as_str), Some("40 54"));
+    assert_eq!(
+        opened.matches("\x1b[3J").count(),
+        1,
+        "the finished screen, not the reprint and its erases: {} bytes",
+        opened.len()
+    );
+    assert!(opened.contains("\x1b[?2026h"), "drawn in one go");
+    assert!(
+        opened.contains("\x1b[?u"),
+        "the agent's question is passed on"
+    );
+    assert_eq!(opened.matches("ready>").count(), 2, "before and after");
+
+    let seen = desktop.output(QUIET);
+    assert_eq!(seen.matches("\x1b[3J").count(), 1);
+    assert_eq!(seen.matches("chat line 500 and").count(), 1);
+
+    // A resize and another device taking over are the same.
+    phone.send(&Request::Resize { cols: 90, rows: 30 });
+    let resized = phone.output(QUIET);
+    assert_eq!(resized.matches("\x1b[3J").count(), 1);
+    assert_eq!(resized.matches("chat line 500 and").count(), 1);
+    desktop.output(QUIET);
+    drop(phone);
+    let back = desktop.output(QUIET);
+    assert_eq!(sizes(&env).last().map(String::as_str), Some("30 100"));
+    assert_eq!(back.matches("chat line 500 and").count(), 1);
+}
+
+/// An agent that never pauses still shows within about a second, with nothing lost.
+#[test]
+fn a_reprint_that_never_pauses_is_shown_after_a_second() {
+    let mut env = MiniEnv::new("streams");
+    let session = start_agy(
+        &mut env,
+        r#"trap 'printf "\033[2J\033[3J\033[Hreprinted\r\n"; exec awk "BEGIN { for (i = 1; i <= 200; i++) { printf \"answer %d.\r\n\", i; fflush(); system(\"sleep 0.01\") } while (1) system(\"sleep 1\") }"' WINCH
+printf 'stub-ready\r\n'
+while :; do sleep 0.1; done"#,
+    );
+    let mut viewer = Watcher::attach(&env, &session, 80, 24);
+    viewer.output(Duration::from_millis(400));
+    viewer.send(&Request::Resize { cols: 70, rows: 24 });
+    let started = Instant::now();
+    viewer
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut seen = String::new();
+    while !seen.contains("reprinted") {
+        if let Some(Frame::Output(bytes)) = read_frame(&mut viewer.reader).unwrap() {
+            seen.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    let shown = started.elapsed();
+    assert!(
+        shown > Duration::from_millis(900) && shown < Duration::from_millis(2500),
+        "after {shown:?}"
+    );
+    seen.push_str(&viewer.output(QUIET));
+    for line in 1..=200 {
+        assert_eq!(
+            seen.matches(&format!("answer {line}.")).count(),
+            1,
+            "line {line}"
+        );
+    }
+}
