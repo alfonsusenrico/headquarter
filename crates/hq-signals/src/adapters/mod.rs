@@ -120,10 +120,19 @@ pub fn close_keys(agent: Agent) -> CloseKeys {
     agent.spec().close_keys
 }
 
+/// Whether `status` shows that `agent` itself reports: its chat's own record, or a question
+/// it asks before the chat starts. Records of background work do not count.
+pub fn is_own_report(agent: Agent, status: &crate::scanner::ProgramStatus) -> bool {
+    status.id.is_none() || (agent == Agent::Codex && codex::is_startup_question(status))
+}
+
 /// Interprets a terminal signal for `agent`. Signal text is inspected here and
 /// discarded; only the resulting event kind leaves this function.
 pub fn terminal_event(agent: Agent, signal: &TerminalSignal) -> Option<(Source, EventKind)> {
     if let TerminalSignal::ProgramStatus(status) = signal {
+        if agent == Agent::Codex && codex::is_startup_question(status) {
+            return Some((Source::ProgramStatus, codex::startup_event(status)));
+        }
         if status.id.is_some() {
             return None;
         }
@@ -141,6 +150,8 @@ pub fn terminal_event(agent: Agent, signal: &TerminalSignal) -> Option<(Source, 
             // Every agent ends a turn with done (Codex since 0.164.0); idle is a stop with
             // nothing to read, such as Codex's `/new` (fix-codex-new-unread D1).
             ProgramState::Idle => EventKind::Interrupted,
+            // Clearing the root record clears every record (Program Status 0.4).
+            ProgramState::Clear if agent == Agent::Codex => EventKind::StartupQuestionClosed,
             ProgramState::Clear => return None,
         };
         return Some((Source::ProgramStatus, event));
@@ -185,6 +196,34 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn codex_startup_questions_need_the_owner_until_closed() {
+        let report = |bytes: &str| {
+            crate::scanner::Scanner::new()
+                .feed(bytes.as_bytes())
+                .remove(0)
+        };
+        let event = |agent, bytes: &str| terminal_event(agent, &report(bytes));
+        // As Codex 0.180.0 sent it on 2026-12-29.
+        let trust = "\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/trust\x1b\\";
+        let update = "\x1b]7501;state=blocked:app=codex:kind=question:id=startup/update\x1b\\";
+        let closed = "\x1b]7501;state=clear:id=startup/trust\x1b\\";
+        let open = |reason| Some((Source::ProgramStatus, EventKind::StartupQuestion(reason)));
+        assert_eq!(event(Agent::Codex, trust), open(NeedsReason::Permission));
+        assert_eq!(event(Agent::Codex, update), open(NeedsReason::Question));
+        for clear in [closed, "\x1b]7501;state=clear\x1b\\"] {
+            assert_eq!(
+                event(Agent::Codex, clear),
+                Some((Source::ProgramStatus, EventKind::StartupQuestionClosed))
+            );
+        }
+        let background = "\x1b]7501;state=blocked:kind=permission:id=a8d59\x1b\\";
+        for agent in Agent::ALL {
+            assert_eq!(event(agent, background), None, "background work's record");
+        }
+        assert_eq!(event(Agent::Claude, trust), None, "only Codex uses it");
     }
 
     #[test]

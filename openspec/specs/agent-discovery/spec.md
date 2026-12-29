@@ -69,8 +69,20 @@ When an installed agent's version changes, the system SHALL check, without sendi
 - **THEN** no prompt is sent to any agent
 
 #### Scenario: A check that cannot run
-- **WHEN** Codex's most recent session folder asks whether to trust it
+- **WHEN** an agent asks whether to trust its folder and reports nothing while it asks
 - **THEN** the status check is recorded as not checked, and no notice appears
+
+#### Scenario: A question is a report
+- **WHEN** Codex starts by asking about an update, folder trust or hooks and reports that question
+- **THEN** the status check passes
+
+#### Scenario: The newest folder was deleted
+- **WHEN** the folder of Codex's most recent session no longer exists
+- **THEN** Codex is checked in the most recent session folder that still exists
+
+#### Scenario: The account or the connection is the trouble
+- **WHEN** agy updates while Google wants the account verified, or while there is no connection
+- **THEN** its usage check is recorded as not checked, and no notice blames the version
 
 #### Scenario: Once per version
 - **WHEN** a failed check's notice was shown for Claude Code 2.1.316 and the host restarts
