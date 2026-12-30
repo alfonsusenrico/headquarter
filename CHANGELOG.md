@@ -2,6 +2,19 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.8.4 (2026-12-30)
+
+Protocol stays at 18 so `0.6.0` to `0.8.3` hosts, desktops, and phones remain compatible. Sending files
+other than images needs both the new Android app and an updated computer.
+
+- **Send several files of any kind from the Android app**: the attach key now opens Android's file
+  picker for photos and any other file, up to 10 at once and 100 MB each. Long-press the first one to
+  choose several. A banner shows the progress, with Cancel, and says when a file didn't arrive and
+  why. Leaving the session stops the rest.
+- **Photos** still go as images the agents can read, and work with a computer that is not updated yet.
+- **Other files** keep their name, and their path lands in the agent's input box. The computer keeps
+  them private and deletes them after 7 days, or when you close the session.
+
 ## 0.8.3 (2026-12-30)
 
 Protocol stays at 18 so `0.6.0` to `0.8.2` hosts, desktops, and phones remain compatible. The copy fix
