@@ -20,7 +20,6 @@ private const val COUNT_BUFFER = 64 * 1024
 class HeldPick(
     val session: String,
     val picked: List<Uri>,
-    val images: Boolean,
 )
 
 /** What the banner says while a pick is on its way. */
@@ -30,49 +29,28 @@ fun sendingText(sending: Sending): String {
     return if (sending.total > 0uL) "$which ${sending.sent * 100uL / sending.total}%" else which
 }
 
-/** What the owner should know about a finished pick, or null when all is well. */
+/** What the owner should know about a finished pick, or null when all is well or they cancelled it. */
 fun sendProblem(
     report: SendReport,
-    images: Boolean,
     leftOut: Boolean,
 ): String? {
-    val noun = if (images) "image" else "file"
+    if (report.cancelled) return null
     val missing = report.count - report.arrived
     val problem =
         when {
             missing == 0u -> null
-            report.count == 1u -> if (report.cancelled) null else report.reason ?: "The $noun didn't arrive"
-            else -> "$missing of ${report.count} ${noun}s didn't arrive" + (report.reason?.let { ": $it" } ?: "")
+            report.count == 1u -> report.reason ?: "The file didn't arrive"
+            else -> "$missing of ${report.count} files didn't arrive" + (report.reason?.let { ": $it" } ?: "")
         }
     val limit = if (leftOut) "Only the first $MAX_PICK were sent" else null
     return listOfNotNull(problem, limit).joinToString(". ").ifEmpty { null }
 }
 
-/** A photo, made one the agents read when its turn comes (D1). The computer names it. */
-class PickedPhoto(
-    private val context: Context,
-    private val uri: Uri,
-) : PickedFile {
-    private var left: InputStream? = null
-
-    @Synchronized
-    override fun open(): PickedDetails =
-        orUnreadable("The image couldn't be opened") {
-            val bytes = prepareImage(context, uri)
-            left = bytes.inputStream()
-            PickedDetails(name = null, size = bytes.size.toULong())
-        }
-
-    @Synchronized
-    override fun read(max: UInt): ByteArray = left?.readUpTo(max.toInt()) ?: ByteArray(0)
-
-    @Synchronized
-    override fun finished() {
-        left = null
-    }
-}
-
-/** Any other file, exactly as it is, read piece by piece and never kept on the phone (D6). */
+/**
+ * A chosen file, opened when its turn comes and never kept on the phone (D6). An image goes as
+ * one the agents read, and the computer names it. Everything else goes exactly as it is, piece
+ * by piece, an image this phone cannot read included (D1).
+ */
 class PickedDocument(
     private val context: Context,
     private val uri: Uri,
@@ -82,10 +60,16 @@ class PickedDocument(
     @Synchronized
     override fun open(): PickedDetails =
         orUnreadable("The file couldn't be opened") {
-            val (name, size) = describe()
-            val counted = size ?: opened().use(::count)
-            stream = opened()
-            PickedDetails(name = name, size = counted.toULong())
+            val image = image()
+            if (image != null) {
+                stream = image.inputStream()
+                PickedDetails(name = null, size = image.size.toULong())
+            } else {
+                val (name, size) = describe()
+                val counted = size ?: opened().use(::count)
+                stream = opened()
+                PickedDetails(name = name, size = counted.toULong())
+            }
         }
 
     @Synchronized
@@ -103,6 +87,16 @@ class PickedDocument(
     }
 
     private fun opened(): InputStream = context.contentResolver.openInputStream(uri) ?: throw IOException("no stream")
+
+    /** The file as an image the agents read, or null when it is none this phone can read. */
+    private fun image(): ByteArray? {
+        if (context.contentResolver.getType(uri)?.startsWith("image/") != true) return null
+        return try {
+            prepareImage(context, uri)
+        } catch (_: ImageProblem) {
+            null
+        }
+    }
 
     /** The file's name, and its size when its provider knows it. */
     private fun describe(): Pair<String, Long?> {
@@ -149,8 +143,6 @@ private fun <T> orUnreadable(
 ): T =
     try {
         read()
-    } catch (problem: ImageProblem) {
-        throw FileException.Unreadable(problem.message ?: reason)
     } catch (_: IOException) {
         throw FileException.Unreadable(reason)
     } catch (_: SecurityException) {

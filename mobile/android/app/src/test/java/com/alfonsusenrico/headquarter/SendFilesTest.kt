@@ -28,16 +28,18 @@ class SendFilesTest {
 
     @Test
     fun onlyProblemsAreTold() {
-        assertNull(sendProblem(report(5, 5), images = false, leftOut = false))
-        assertEquals("The image didn't arrive", sendProblem(report(1, 0), images = true, leftOut = false))
-        assertEquals("Too big", sendProblem(report(1, 0, "Too big"), images = false, leftOut = false))
-        assertNull(sendProblem(report(1, 0, cancelled = true), images = false, leftOut = false))
-        assertEquals("2 of 5 files didn't arrive", sendProblem(report(5, 3), images = false, leftOut = false))
-        assertEquals(
-            "1 of 5 images didn't arrive: Too big",
-            sendProblem(report(5, 4, "Too big"), images = true, leftOut = false),
-        )
-        assertEquals("Only the first 10 were sent", sendProblem(report(10, 10), images = false, leftOut = true))
+        assertNull(sendProblem(report(5, 5), leftOut = false))
+        assertEquals("The file didn't arrive", sendProblem(report(1, 0), leftOut = false))
+        assertEquals("Too big", sendProblem(report(1, 0, "Too big"), leftOut = false))
+        assertEquals("2 of 5 files didn't arrive", sendProblem(report(5, 3), leftOut = false))
+        assertEquals("1 of 5 files didn't arrive: Too big", sendProblem(report(5, 4, "Too big"), leftOut = false))
+        assertEquals("Only the first 10 were sent", sendProblem(report(10, 10), leftOut = true))
+    }
+
+    @Test
+    fun aCancelledPickIsNoProblem() {
+        assertNull(sendProblem(report(1, 0, cancelled = true), leftOut = false))
+        assertNull(sendProblem(report(10, 4, cancelled = true), leftOut = true))
     }
 
     @Test

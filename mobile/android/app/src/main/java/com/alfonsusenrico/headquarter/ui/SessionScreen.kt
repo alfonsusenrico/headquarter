@@ -8,11 +8,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -53,8 +50,6 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.placeCursorAtEnd
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -94,7 +89,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.PopupProperties
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -178,14 +172,13 @@ fun SessionScreen(
     var sendProblem by remember { mutableStateOf<String?>(null) }
     // Sends a pick, each path landing in the agent's box as its file arrives
     // (send-files-from-phone D5).
-    val sendNow = { picked: List<Uri>, images: Boolean ->
+    val sendNow = { picked: List<Uri> ->
         sendProblem = null
-        val files =
-            picked.take(MAX_PICK).map { if (images) PickedPhoto(context, it) else PickedDocument(context, it) }
+        val files = picked.take(MAX_PICK).map { PickedDocument(context, it) }
         core.io {
             val told =
                 try {
-                    sendProblem(phone.sendFiles(id, files), images, leftOut = picked.size > MAX_PICK)
+                    sendProblem(phone.sendFiles(id, files), leftOut = picked.size > MAX_PICK)
                 } catch (error: MobileException) {
                     error.ownerText()
                 }
@@ -194,23 +187,19 @@ fun SessionScreen(
     }
     // Long in the picker, the app may be locked on return: the pick waits for the owner, who
     // comes back to a new screen of this session.
-    val send = { picked: List<Uri>, images: Boolean ->
-        if (core.locked.value) core.heldPick = HeldPick(id, picked, images) else sendNow(picked, images)
+    val send = { picked: List<Uri> ->
+        if (core.locked.value) core.heldPick = HeldPick(id, picked) else sendNow(picked)
     }
     LaunchedEffect(screen != null) {
         val held = core.heldPick
         if (screen != null && held != null) {
             core.heldPick = null
-            if (held.session == id && !shell) sendNow(held.picked, held.images)
+            if (held.session == id && !shell) sendNow(held.picked)
         }
     }
-    val photoPicker =
-        rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PICK)) {
-            if (it.isNotEmpty()) send(it, true)
-        }
     val filePicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
-            if (it.isNotEmpty()) send(it, false)
+            if (it.isNotEmpty()) send(it)
         }
     // A pasted path changes the agent's box, so the next edit starts afresh (D2).
     LaunchedEffect(sending?.arrived) { typed.clearText() }
@@ -372,19 +361,8 @@ fun SessionScreen(
                             }
                         },
                 ) {
-                    val attach =
-                        if (shell) {
-                            null
-                        } else {
-                            Attach(
-                                photos = {
-                                    photoPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                                    )
-                                },
-                                files = { filePicker.launch(arrayOf("*/*")) },
-                            )
-                        }
+                    // Any file, images among them (send-files-from-phone D1).
+                    val attach = if (shell) null else ({ filePicker.launch(arrayOf("*/*")) })
                     if (imeVisible) {
                         FoldedKeys(keys, sendKey, attach)
                     } else {
@@ -477,7 +455,7 @@ private fun KeyGrid(
     keys: List<Pair<String, Key>>,
     columns: Int,
     onKey: (Key) -> Unit,
-    attach: Attach?,
+    attach: (() -> Unit)?,
 ) {
     val tokens = LocalTokens.current
     Row(
@@ -509,7 +487,7 @@ private fun KeyGrid(
 private fun FoldedKeys(
     keys: List<Pair<String, Key>>,
     onKey: (Key) -> Unit,
-    attach: Attach?,
+    attach: (() -> Unit)?,
 ) {
     val tokens = LocalTokens.current
     Row(
@@ -526,7 +504,7 @@ private fun FoldedKeys(
             keys.forEach { (label, key) -> KeyButton(label, Modifier.widthIn(min = 48.dp)) { onKey(key) } }
         }
         // Pinned beside Enter, so it never scrolls out of sight (add-image-upload D6).
-        attach?.let { AttachKey(Modifier.width(56.dp), it, keepKeyboard = true) }
+        attach?.let { AttachKey(Modifier.width(56.dp), it) }
         EnterKey(Modifier.width(56.dp)) { onKey(Key.ENTER) }
     }
 }
@@ -597,66 +575,24 @@ private fun LiveInput(
     )
 }
 
-/** What the attach key offers. */
-private class Attach(
-    val photos: () -> Unit,
-    val files: () -> Unit,
-)
-
-/**
- * Offers photos or files to send to the session (send-files-from-phone D1). [keepKeyboard]
- * leaves the focus where the owner types, so the keyboard stays while the choice is open.
- */
+/** Opens the picker for files to send to the session (send-files-from-phone D1). */
 @Composable
 private fun AttachKey(
     modifier: Modifier,
-    attach: Attach,
-    keepKeyboard: Boolean = false,
+    onClick: () -> Unit,
 ) {
     val tokens = LocalTokens.current
-    var choosing by remember { mutableStateOf(false) }
-    BackHandler(enabled = choosing) { choosing = false }
     Box(
         modifier
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(tokens.card)
-            .clickable(role = Role.Button) { choosing = !choosing }
-            .semantics { contentDescription = "Attach photos or files" },
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = "Attach files" },
         contentAlignment = Alignment.Center,
     ) {
         Icon(painterResource(R.drawable.ic_attach), null, tint = tokens.text, modifier = Modifier.size(20.dp))
-        DropdownMenu(
-            expanded = choosing,
-            onDismissRequest = { choosing = false },
-            properties = PopupProperties(focusable = !keepKeyboard),
-            shape = RoundedCornerShape(12.dp),
-            containerColor = tokens.card,
-        ) {
-            AttachChoice("Photos", R.drawable.ic_image) {
-                choosing = false
-                attach.photos()
-            }
-            AttachChoice("Files", R.drawable.ic_file) {
-                choosing = false
-                attach.files()
-            }
-        }
     }
-}
-
-@Composable
-private fun AttachChoice(
-    label: String,
-    @DrawableRes icon: Int,
-    onClick: () -> Unit,
-) {
-    val tokens = LocalTokens.current
-    DropdownMenuItem(
-        text = { Text(label, color = tokens.text, fontSize = 15.sp) },
-        leadingIcon = { Icon(painterResource(icon), null, tint = tokens.text, modifier = Modifier.size(20.dp)) },
-        onClick = onClick,
-    )
 }
 
 /** Opens a web link in the phone's browser (D4). */
