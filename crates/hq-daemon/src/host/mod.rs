@@ -7,12 +7,12 @@ mod close;
 mod details;
 mod folders;
 mod history;
-mod images;
 mod outside;
 mod remote;
 mod remove;
 mod resources;
 mod starting;
+mod uploads;
 mod usage;
 
 use std::collections::{HashMap, HashSet};
@@ -49,6 +49,7 @@ use crate::log::Log;
 use crate::paths::HostPaths;
 use crate::session::{Hosted, HostedParts, Outgoing, Report, Viewer};
 use crate::snapshot::{HISTORY, PHONE_HISTORY};
+use uploads::What;
 
 const TICK: Duration = Duration::from_millis(250);
 /// Output activity is fed to the status machine at most this often.
@@ -235,11 +236,11 @@ pub fn run(options: HostOptions) -> Result<(), HostError> {
         let host = Arc::clone(&host);
         thread::spawn(move || host.agent_check_loop());
     }
-    // Before any client: images past keeping never reach one (add-image-upload D4).
-    host.sweep_images();
+    // Before any client: uploads past keeping never reach one (add-image-upload D4).
+    host.sweep_uploads();
     {
         let host = Arc::clone(&host);
-        thread::spawn(move || host.images_loop());
+        thread::spawn(move || host.uploads_loop());
     }
     {
         let order = host.queue_starts();
@@ -586,7 +587,7 @@ impl Host {
         let mut attached: Option<(Arc<Hosted>, u64)> = None;
         // An image arriving on this connection, which then attaches to nothing
         // (add-image-upload D1). Dropped unfinished, its partial file goes.
-        let mut upload: Option<images::Upload> = None;
+        let mut upload: Option<uploads::Upload> = None;
         // The paired device behind this connection, when the remote gateway names one.
         let mut device: Option<String> = None;
         let mut subscribed_usage = false;
@@ -608,9 +609,9 @@ impl Host {
                 Frame::Input(bytes) => {
                     if let Some(mut current) = upload.take() {
                         match current.write(&bytes) {
-                            Ok(images::Progress::More) => upload = Some(current),
-                            Ok(images::Progress::Whole) => send(self.finish_upload(current)),
-                            Err(refusal) => send(*self.refused_upload(current.session(), &refusal)),
+                            Ok(uploads::Progress::More) => upload = Some(current),
+                            Ok(uploads::Progress::Whole) => send(self.finish_upload(current)),
+                            Err(refusal) => send(*self.refused_upload(&current, &refusal)),
                         }
                     } else if let Some((hosted, viewer)) = &attached {
                         if !is_terminal_report(&bytes) {
@@ -638,11 +639,7 @@ impl Host {
                         }
                     };
                     if let Some(current) = upload.take() {
-                        self.cut_short(current);
-                        send(Response::error(
-                            ErrorCode::BadRequest,
-                            "The image was cut short by another request",
-                        ));
+                        send(self.cut_short(current));
                     }
                     match request {
                         Request::Hello { .. } => {
@@ -679,10 +676,31 @@ impl Host {
                         }
                         Request::Upload { session, size } => {
                             self.mark_interacted(&identity);
-                            match self.start_upload(&session, size, attached.is_some()) {
+                            match self.start_upload(&session, What::Image, size, attached.is_some())
+                            {
                                 Ok(started) => {
                                     upload = Some(started);
                                     send(Response::UploadReady {});
+                                }
+                                Err(error) => send(*error),
+                            }
+                        }
+                        Request::UploadFile {
+                            session,
+                            name,
+                            size,
+                        } => {
+                            self.mark_interacted(&identity);
+                            let file = What::file(&name);
+                            match self.start_upload(&session, file, size, attached.is_some()) {
+                                Ok(started) => {
+                                    send(Response::UploadReady {});
+                                    // An empty file has no bytes to wait for.
+                                    if size == 0 {
+                                        send(self.finish_upload(started));
+                                    } else {
+                                        upload = Some(started);
+                                    }
                                 }
                                 Err(error) => send(*error),
                             }
@@ -1650,7 +1668,7 @@ impl Host {
             .line(&format!("sidebar removed ids={}", ids.join(",")));
         for id in &ids {
             self.end_shell(id);
-            self.delete_images(id);
+            self.delete_uploads(id);
             self.settle_start(id);
             self.clear_start_error(id);
             self.broadcast(id);

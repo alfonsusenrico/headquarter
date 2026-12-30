@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import com.alfonsusenrico.headquarter.ui.HeldPick
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +41,10 @@ class Core(
     private val context: Context,
 ) : DefaultLifecycleObserver {
     val settings = Settings(context)
+
+    /** What the owner picked just before the app locked, sent once its session is back. */
+    var heldPick: HeldPick? = null
+
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val handler = Handler(Looper.getMainLooper())
 

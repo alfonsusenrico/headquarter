@@ -154,6 +154,8 @@ fn allowed(kind: DeviceKind, request: &Request) -> bool {
         | Request::Visible { .. }
         // An image for a session, which any client may send (add-image-upload D1).
         | Request::Upload { .. } => true,
+        // Only the phone sends other files (send-files-from-phone D7).
+        Request::UploadFile { .. } => !desktop,
         // What the desktop app does on its own computer, a paired desktop may do too.
         Request::New { .. }
         | Request::Resume { cwd: Some(_), .. }
@@ -1108,6 +1110,13 @@ mod tests {
             assert!(allowed(DeviceKind::Phone, request), "{request:?}");
             assert!(allowed(DeviceKind::Desktop, request), "{request:?}");
         }
+        let file = Request::UploadFile {
+            session: "s".into(),
+            name: "a.pdf".into(),
+            size: 1,
+        };
+        assert!(allowed(DeviceKind::Phone, &file));
+        assert!(!allowed(DeviceKind::Desktop, &file));
         let desktop_only = [
             Request::Resume {
                 session: "s".into(),
