@@ -439,3 +439,14 @@ The host SHALL include in what it sends a client that attaches any output of a s
 #### Scenario: Opening during an unfinished update
 - **WHEN** an agent started a synchronized update a second ago, has not ended it, and the app attaches
 - **THEN** the app shows what the agent printed in it
+
+### Requirement: Agents read text as UTF-8
+On macOS, the system SHALL start agents, shell panels and agent updates with `LC_CTYPE` set to a UTF-8 locale when neither `LC_ALL`, `LC_CTYPE` nor `LANG` has a value, and SHALL otherwise leave these variables as they are.
+
+#### Scenario: Copy in Claude Code after opening the app from the Dock
+- **WHEN** no locale is set and the owner selects "View → Hidden sheets" with the mouse in Claude Code, which copies it with `pbcopy`
+- **THEN** the clipboard holds "View → Hidden sheets"
+
+#### Scenario: The owner chose a locale
+- **WHEN** the host runs with `LANG=id_ID.UTF-8`
+- **THEN** agents get `LANG=id_ID.UTF-8` and no `LC_CTYPE`
