@@ -98,6 +98,8 @@ struct Running {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
     shared: Arc<Shared>,
+    /// Off only under `HQ_REMOTE_RELAYS=none`, where no relay will ever answer.
+    has_relays: bool,
 }
 
 #[derive(Default)]
@@ -374,6 +376,7 @@ impl Host {
             stop: Some(stop),
             thread: Some(thread),
             shared,
+            has_relays: relays != Relays::Disabled,
         });
         Ok(())
     }
@@ -439,7 +442,7 @@ impl Host {
                 return Response::error(ErrorCode::RemoteOff, problem);
             }
         }
-        let (endpoint, runtime, shared) = {
+        let (endpoint, runtime, shared, has_relays) = {
             let state = lock(&self.remote.state);
             let Some(running) = state.running.as_ref() else {
                 return Response::error(ErrorCode::RemoteOff, "remote control stopped");
@@ -448,11 +451,14 @@ impl Host {
                 running.endpoint.clone(),
                 running.runtime.clone(),
                 Arc::clone(&running.shared),
+                running.has_relays,
             )
         };
         // Wait briefly for the relay, so the code works from other networks.
         let addr = runtime.block_on(async {
-            let _ = tokio::time::timeout(RELAY_WAIT, endpoint.online()).await;
+            if has_relays {
+                let _ = tokio::time::timeout(RELAY_WAIT, endpoint.online()).await;
+            }
             endpoint.addr()
         });
         let code = PairingCode::new(
