@@ -3996,6 +3996,21 @@ esac
     assert!(!plain_saw_usage, "usage goes only to those who asked");
 }
 
+/// The pairing code with the host's addresses replaced by loopback. When many test programs
+/// open ports at once, macOS's firewall holds connections over the network's address for
+/// seconds. It leaves loopback alone.
+fn on_loopback(code: &str) -> String {
+    let mut code = hq_remote::PairingCode::parse(code).unwrap();
+    let port = code
+        .addrs
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .expect("the host has an IPv4 address")
+        .port();
+    code.addrs = vec![(std::net::Ipv4Addr::LOCALHOST, port).into()];
+    code.format()
+}
+
 /// A phone for remote control tests: an iroh endpoint with its own key and no relays,
 /// speaking the host's frames over one stream (add-remote-gateway).
 struct Phone {
@@ -4108,7 +4123,7 @@ impl Phone {
     }
 
     fn connect(&mut self, code: &str) {
-        let code = hq_remote::PairingCode::parse(code).unwrap();
+        let code = hq_remote::PairingCode::parse(&on_loopback(code)).unwrap();
         let (connection, send, recv) = self.runtime.block_on(async {
             let connection =
                 tokio::time::timeout(WAIT, self.endpoint.connect(code.addr(), hq_remote::ALPN))
@@ -4244,7 +4259,7 @@ impl TestEnv {
             Response::RemotePairing { code, .. } => code,
             other => panic!("no code: {other:?}"),
         };
-        (shower, code)
+        (shower, on_loopback(&code))
     }
 }
 
@@ -5124,7 +5139,7 @@ fn a_known_phone_pairs_again_with_a_new_code() {
 
     // The computer still knows the phone: a new code pairs it again all the same.
     let again = match shower.request(&Request::RemotePair {}) {
-        Response::RemotePairing { code, .. } => code,
+        Response::RemotePairing { code, .. } => on_loopback(&code),
         other => panic!("no code: {other:?}"),
     };
     phone.pair(again, "Phone Again".into()).unwrap();
