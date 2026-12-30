@@ -2,6 +2,20 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.8.3 (2026-12-30)
+
+Protocol stays at 18 so `0.6.0` to `0.8.2` hosts, desktops, and phones remain compatible. The copy fix
+is for macOS, and the security update is for Linux. The Android app carries the new version number
+with no other changes.
+
+- **Clean copies from Claude Code on macOS**: text copied with the mouse could paste with symbols,
+  such as `‚Üí` in place of an arrow. Claude Code also copies with the Mac's `pbcopy`, which misread
+  the text because an app opened from the Dock has no language setting. Agents, shell panels and agent
+  updates now start with a UTF-8 one, unless you set your own. Restart sessions that are already open
+  to get it.
+- **Security**: updated `zbus` and `zvariant`, used on Linux, for RUSTSEC-2026-0740 and
+  RUSTSEC-2026-0741.
+
 ## 0.8.2 (2026-12-29)
 
 Protocol stays at 18 so `0.6.0` to `0.8.1` hosts, desktops, and phones remain compatible. Most of
