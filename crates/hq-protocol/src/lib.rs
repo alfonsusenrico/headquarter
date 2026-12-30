@@ -4,6 +4,7 @@
 //! and the payload (at most [`MAX_PAYLOAD`]). Control frames carry one JSON
 //! [`Request`] or [`Response`]; output and input frames carry raw terminal bytes.
 
+pub mod file;
 pub mod image;
 pub mod notifications;
 pub mod paste;
@@ -344,6 +345,13 @@ pub enum Request {
     /// `Uploaded` once the last byte is saved.
     Upload {
         session: String,
+        size: u64,
+    },
+    /// A file of any kind for a session, sent as `Upload` is and saved under `name`
+    /// (send-files-from-phone D2). An older host answers it with `BadRequest`.
+    UploadFile {
+        session: String,
+        name: String,
         size: u64,
     },
 }
@@ -1359,6 +1367,11 @@ mod tests {
             Request::FindFolders {},
             Request::Upload {
                 session: "c4f1".into(),
+                size: 2_000_000,
+            },
+            Request::UploadFile {
+                session: "c4f1".into(),
+                name: "Report Q4.pdf".into(),
                 size: 2_000_000,
             },
             Request::Device {

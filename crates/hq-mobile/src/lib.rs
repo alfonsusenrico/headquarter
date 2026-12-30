@@ -2,7 +2,7 @@
 //! to the computer on screen, home as the desktop arranges it, and open terminals. The
 //! Android app draws and handles the phone's lifecycle. Calls block, so the app makes
 //! them off its main thread. The app reads `version()` each frame and takes a new
-//! snapshot when it moves. Nothing calls back into Kotlin.
+//! snapshot when it moves. The core calls back into Kotlin only to read a picked file.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -21,11 +21,13 @@ use tokio::sync::oneshot;
 mod computers;
 mod link;
 mod mirror;
+mod sending;
 mod terminal;
 
 use computers::{Computer, Computers};
 use link::{Command, Link};
 pub use mirror::{GroupRows, Home, PastConversation, Row, RowStatus, UsageMeter};
+pub use sending::{FileError, PickedDetails, PickedFile, SendReport, Sending};
 use terminal::{Dragged, OutgoingBatch, Terminal};
 pub use terminal::{Key, Paint, Screen, Span};
 
@@ -203,6 +205,8 @@ struct State {
     /// terminal.
     open_gen: u64,
     terminal: Option<Terminal>,
+    /// The computer has sent `terminal` its screen, and with it the modes the agent set.
+    drawn: bool,
     /// The open session's agent exited.
     ended: bool,
     /// The client the open terminal is sized for, once the host says
@@ -210,8 +214,8 @@ struct State {
     holder: Option<Holder>,
     /// The owner looks at the open terminal: replies arriving there are read.
     watching: bool,
-    /// An image on its way to the computer (add-image-upload D6).
-    sending: Option<Sending>,
+    /// Files on their way to the computer (send-files-from-phone D5).
+    pick: Option<sending::Pick>,
     /// Connection events and link timings for the app's log, oldest first, until the app takes
     /// them (fix-phone-scroll-link D1, fix-phone-scroll-latency D4).
     link_log: VecDeque<String>,
@@ -242,13 +246,6 @@ struct State {
 const LINK_LOG_KEPT: usize = 32;
 /// Maximum queued alerts kept in memory if Android stops draining them.
 const ALERTS_KEPT: usize = 64;
-
-/// How far an image being sent has got, in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
-pub struct Sending {
-    pub sent: u64,
-    pub total: u64,
-}
 
 pub(crate) struct Shared {
     folder: PathBuf,
@@ -478,11 +475,6 @@ impl Shared {
         self.changed();
     }
 
-    fn set_sending(&self, sending: Option<Sending>) {
-        self.lock().sending = sending;
-        self.changed();
-    }
-
     pub(crate) fn connected(&self, link_id: u64, connection: Connection) {
         let mut state = self.lock();
         if state.link_id != link_id {
@@ -553,6 +545,7 @@ impl Shared {
         let open = state.open.clone()?;
         state.open_gen = state.open_gen.wrapping_add(1);
         state.terminal = Some(Terminal::new(open.cols, open.rows));
+        state.drawn = false;
         state.ended = false;
         state.holder = None;
         Some(open)
@@ -785,6 +778,7 @@ impl Shared {
         if state.link_id != link_id {
             return Vec::new();
         }
+        state.drawn = true;
         let replies = match state.terminal.as_mut() {
             Some(terminal) => terminal.feed(bytes),
             None => Vec::new(),
@@ -867,7 +861,9 @@ impl Phone {
         {
             let mut state = self.shared.lock();
             state.open_gen = state.open_gen.wrapping_add(1);
+            state.stop_sending();
             state.terminal = Some(Terminal::new(open.cols, open.rows));
+            state.drawn = false;
             state.open = Some(open.clone());
             state.ended = false;
             state.holder = None;
@@ -947,7 +943,8 @@ impl Phone {
                     ended: false,
                     holder: None,
                     watching: false,
-                    sending: None,
+                    pick: None,
+                    drawn: false,
                     link_log: VecDeque::new(),
                     drag_stats: DragStats::default(),
                     drag_timer_gen: 0,
@@ -1322,6 +1319,7 @@ impl Phone {
         let was_open = {
             let mut state = self.shared.lock();
             state.open_gen = state.open_gen.wrapping_add(1);
+            state.stop_sending();
             state.terminal = None;
             state.ended = false;
             state.holder = None;
@@ -1435,63 +1433,6 @@ impl Phone {
         self.send_input(bytes)
     }
 
-    /// Sends an image to the computer for the open session, on a stream of its own, then
-    /// pastes the path the computer answers into the open terminal, as a drop of a file
-    /// pastes it (add-image-upload D5, D6). Progress shows through `sending`. The image is
-    /// held only in memory.
-    pub fn send_image(&self, image: Vec<u8>) -> Result<(), MobileError> {
-        let total = image.len() as u64;
-        let (session, connection) = {
-            let mut state = self.shared.lock();
-            if state.sending.is_some() {
-                return Err(failed("another image is already being sent"));
-            }
-            let open = state
-                .open
-                .as_ref()
-                .filter(|open| !open.shell)
-                .ok_or_else(|| failed("no session is open"))?;
-            let session = open.session.clone();
-            let connection = state.connection.clone().ok_or(MobileError::NotConnected)?;
-            state.sending = Some(Sending { sent: 0, total });
-            (session, connection)
-        };
-        self.shared.changed();
-        struct SendingGuard(Arc<Shared>);
-        impl Drop for SendingGuard {
-            fn drop(&mut self) {
-                self.0.set_sending(None);
-            }
-        }
-        let _guard = SendingGuard(Arc::clone(&self.shared));
-        let shared = Arc::clone(&self.shared);
-        let saved = self
-            .runtime
-            .block_on(link::upload(&connection, &session, &image, |sent| {
-                shared.set_sending(Some(Sending { sent, total }));
-            }));
-        drop(_guard);
-        let path = saved?;
-        let bracketed = {
-            let state = self.shared.lock();
-            let same_session = state
-                .open
-                .as_ref()
-                .is_some_and(|open| open.session == session && !open.shell)
-                && !state.ended;
-            if !same_session {
-                return Ok(());
-            }
-            state
-                .terminal
-                .as_ref()
-                .is_some_and(Terminal::bracketed_paste)
-        };
-        let bytes = hq_protocol::paste::paste(&hq_protocol::paste::typed_paths(&[path]), bracketed);
-        self.follow_output();
-        self.send_input(bytes)
-    }
-
     /// Moves the agent's cursor to a tapped cell on its own row with arrow presses
     /// (add-phone-cursor-movement D2). Returns whether the tap was on the cursor's row.
     pub fn move_cursor_to(&self, row: u16, col: u16) -> Result<bool, MobileError> {
@@ -1514,11 +1455,6 @@ impl Phone {
             self.send_input(arrow.repeat(steps.unsigned_abs() as usize))?;
         }
         Ok(true)
-    }
-
-    /// How far the image being sent has got; none while nothing is sent.
-    pub fn sending(&self) -> Option<Sending> {
-        self.shared.lock().sending
     }
 
     /// The web address at a cell of the open terminal as drawn, if any (D4).

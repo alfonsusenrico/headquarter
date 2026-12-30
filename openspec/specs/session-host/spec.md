@@ -450,3 +450,41 @@ On macOS, the system SHALL start agents, shell panels and agent updates with `LC
 #### Scenario: The owner chose a locale
 - **WHEN** the host runs with `LANG=id_ID.UTF-8`
 - **THEN** agents get `LANG=id_ID.UTF-8` and no `LC_CTYPE`
+
+### Requirement: Files sent to a session
+The host SHALL accept a file of any kind, at most 100 MiB, from a paired phone for a session in its sidebar. It SHALL save it under its data folder in a folder for that session, readable by the owner only and never executable, and answer with its absolute path. It SHALL delete a session's files when the session leaves the sidebar, and every file 7 days after it arrived. It SHALL NOT log a file's content, name or path.
+
+#### Scenario: A PDF
+- **WHEN** a phone uploads `Report Q4.pdf` to a session
+- **THEN** the host saves it with mode 600 and answers with an absolute path ending in `/Report Q4.pdf`
+
+#### Scenario: Too large
+- **WHEN** a phone announces a file of 120 MiB
+- **THEN** the host refuses it with "The file is larger than 100 MB" before any byte is sent, and saves nothing
+
+#### Scenario: Cut short
+- **WHEN** the connection drops before a file's last byte
+- **THEN** the host removes the partial file
+
+#### Scenario: The session is closed
+- **WHEN** the owner closes a session that was sent two files
+- **THEN** both files and the session's file folder are deleted
+
+#### Scenario: Logs
+- **WHEN** a phone uploads a file
+- **THEN** the host log records the session and the size, and not the file's name, path or content
+
+### Requirement: Names of sent files
+The host SHALL keep a sent file's name but treat it as untrusted: it SHALL use only the last path part, without control characters or leading dots, at most 200 bytes with the extension kept, and `file` when nothing is left. Two files with the same name SHALL both be kept.
+
+#### Scenario: A name that points elsewhere
+- **WHEN** a phone uploads a file named `../../.zshrc`
+- **THEN** the host saves it as `zshrc` inside the session's folder and nothing outside it changes
+
+#### Scenario: A name with a line break
+- **WHEN** a phone uploads a file whose name holds a line break and an escape character
+- **THEN** the saved name holds neither
+
+#### Scenario: The same name twice
+- **WHEN** a phone uploads two different files named `notes.txt`
+- **THEN** both are kept, each at its own path ending in `/notes.txt`

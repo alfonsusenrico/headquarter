@@ -9,6 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hq_protocol::{
@@ -4949,6 +4950,295 @@ fn home_ids(home: &hq_mobile::Home) -> Vec<String> {
         .collect()
 }
 
+/// A file as the phone app gives it to the core. A held one stops before its last byte until
+/// it is let go.
+struct Picked {
+    name: Option<String>,
+    announced: u64,
+    bytes: Mutex<Vec<u8>>,
+    held: Option<Mutex<Receiver<()>>>,
+}
+
+impl Picked {
+    fn new(name: Option<&str>, bytes: Vec<u8>) -> Picked {
+        Picked {
+            name: name.map(str::to_owned),
+            announced: bytes.len() as u64,
+            bytes: Mutex::new(bytes),
+            held: None,
+        }
+    }
+
+    fn image(bytes: Vec<u8>) -> Arc<dyn hq_mobile::PickedFile> {
+        Arc::new(Picked::new(None, bytes))
+    }
+
+    fn file(name: &str, bytes: &[u8]) -> Arc<dyn hq_mobile::PickedFile> {
+        Arc::new(Picked::new(Some(name), bytes.to_vec()))
+    }
+
+    fn announcing(name: &str, bytes: &[u8], announced: u64) -> Arc<dyn hq_mobile::PickedFile> {
+        Arc::new(Picked {
+            announced,
+            ..Picked::new(Some(name), bytes.to_vec())
+        })
+    }
+
+    fn held(name: &str) -> (Arc<dyn hq_mobile::PickedFile>, mpsc::Sender<()>) {
+        let (let_go, held) = mpsc::channel();
+        let file = Picked {
+            held: Some(Mutex::new(held)),
+            ..Picked::new(Some(name), b"held".to_vec())
+        };
+        (Arc::new(file), let_go)
+    }
+}
+
+impl hq_mobile::PickedFile for Picked {
+    fn open(&self) -> Result<hq_mobile::PickedDetails, hq_mobile::FileError> {
+        Ok(hq_mobile::PickedDetails {
+            name: self.name.clone(),
+            size: self.announced,
+        })
+    }
+
+    fn read(&self, max: u32) -> Result<Vec<u8>, hq_mobile::FileError> {
+        if let Some(held) = &self.held {
+            let _ = held.lock().unwrap().recv();
+        }
+        let mut bytes = self.bytes.lock().unwrap();
+        let length = bytes.len().min(max as usize);
+        Ok(bytes.drain(..length).collect())
+    }
+
+    /// Waits for a read on its way, as the app's own does.
+    fn finished(&self) {
+        if let Some(held) = &self.held {
+            drop(held.lock());
+        }
+    }
+}
+
+/// A paired phone core with `session` open and drawn.
+fn phone_core_on(env: &TestEnv, session: &SessionInfo) -> Arc<hq_mobile::Phone> {
+    let (_shower, code) = env.remote_on_and_pair();
+    let folder = env.root.join("phone");
+    std::fs::create_dir_all(&folder).unwrap();
+    let phone = hq_mobile::Phone::new(
+        hq_mobile::new_phone_key(),
+        folder.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    phone.pair(code, "Core Phone".into()).unwrap();
+    wait_until("connected", || {
+        phone.status() == hq_mobile::LinkStatus::Connected
+    });
+    phone.open_session(session.id.clone(), 200, 40).unwrap();
+    wait_until("the agent's output", || shown(&phone, "stub-ready"));
+    phone
+}
+
+fn shown(phone: &hq_mobile::Phone, needle: &str) -> bool {
+    phone
+        .screen()
+        .is_some_and(|screen| screen_text(&screen).contains(needle))
+}
+
+/// What the stub's prompt received, once Enter ends the line.
+fn received(phone: &hq_mobile::Phone) -> String {
+    phone.send_key(hq_mobile::Key::Enter).unwrap();
+    wait_until("the line", || shown(phone, "got:"));
+    screen_text(&phone.screen().unwrap()).replace('\n', "")
+}
+
+/// Several files in one pick (send-files-from-phone D3, D5, D6): each under its own name, in
+/// order, and one that cannot go does not hold back the others.
+#[test]
+fn a_pick_of_files_arrives_in_order_and_skips_what_cannot_go() {
+    let mut env = TestEnv::new("pick");
+    env.stub("agy", INTERACTIVE_STUB);
+    env.start_daemon();
+    let session = env.create(Agent::Agy);
+    let phone = phone_core_on(&env, &session);
+
+    let large = vec![7; 700_000];
+    let report = phone
+        .send_files(
+            session.id.clone(),
+            vec![
+                Picked::file("Report Q4.pdf", &large),
+                Picked::announcing("film.mp4", b"x", 100 * 1024 * 1024 + 1),
+                Picked::announcing("grew.txt", b"longer than it said", 6),
+                Picked::announcing("shrank.txt", b"short", 600),
+                Picked::file("empty.txt", b""),
+                Picked::image(png(300)),
+            ],
+        )
+        .unwrap();
+    assert_eq!((report.count, report.arrived), (6, 3), "{report:?}");
+    assert_eq!(report.reason, None, "they failed for different reasons");
+    assert!(!report.cancelled);
+
+    let line = received(&phone);
+    let at = |needle: &str| {
+        line.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {line}"))
+    };
+    assert!(at("/Report\\ Q4.pdf") < at("/empty.txt") && at("/empty.txt") < at(".png"));
+    for missing in ["film", "grew", "shrank"] {
+        assert!(!line.contains(missing), "{line}");
+    }
+    let folder = env.host_dir().join("files").join(&session.id);
+    wait_until("no partial file left", || files_in(&folder).len() == 2);
+    let saved: Vec<PathBuf> = files_in(&folder)
+        .iter()
+        .flat_map(|one| files_in(one))
+        .collect();
+    let pdf = saved
+        .iter()
+        .find(|path| path.ends_with("Report Q4.pdf"))
+        .unwrap();
+    assert_eq!(std::fs::read(pdf).unwrap(), large);
+    assert_eq!(mode(pdf), 0o600);
+
+    // One reason for all of them is told.
+    let report = phone
+        .send_files(
+            session.id.clone(),
+            vec![Picked::announcing("film.mp4", b"x", u64::MAX)],
+        )
+        .unwrap();
+    assert_eq!(
+        report.reason.as_deref(),
+        Some("The file is larger than 100 MB")
+    );
+
+    // The log holds sizes and never a name; closing the session deletes its files.
+    let log = env.log();
+    let saved = format!("file saved session={} bytes=700000", session.id);
+    assert!(log.contains(&saved), "{log}");
+    assert!(
+        !log.contains("Report") && !log.contains("empty.txt"),
+        "{log}"
+    );
+    assert!(matches!(
+        env.connect().request(&Request::Close {
+            session: session.id.clone()
+        }),
+        Response::Done
+    ));
+    assert!(!folder.exists());
+}
+
+/// Leaving the session, or cancelling, drops the rest of a pick: nothing reaches the session
+/// opened next (send-files-from-phone D5).
+#[test]
+fn leaving_a_session_drops_the_rest_of_its_pick() {
+    let mut env = TestEnv::new("leave");
+    env.stub("agy", INTERACTIVE_STUB);
+    env.start_daemon();
+    let session = env.create(Agent::Agy);
+    let other = env.create(Agent::Agy);
+    let phone = phone_core_on(&env, &session);
+
+    let send = |files: Vec<Arc<dyn hq_mobile::PickedFile>>| {
+        let (phone, id) = (Arc::clone(&phone), session.id.clone());
+        std::thread::spawn(move || phone.send_files(id, files).unwrap())
+    };
+    let (held, let_go) = Picked::held("second.txt");
+    let sending = send(vec![
+        Picked::file("first.txt", b"1"),
+        held,
+        Picked::file("third.txt", b"3"),
+    ]);
+    wait_until("the second on its way", || {
+        phone
+            .sending()
+            .is_some_and(|sending| (sending.index, sending.arrived) == (2, 1))
+    });
+    let busy = phone.send_files(session.id.clone(), vec![Picked::file("x", b"x")]);
+    assert!(busy.is_err(), "one pick at a time");
+    phone.close_terminal();
+    phone.open_session(other.id.clone(), 200, 40).unwrap();
+    let report = sending.join().unwrap();
+    let _ = let_go.send(());
+    assert_eq!((report.arrived, report.cancelled), (1, true), "{report:?}");
+    assert!(phone.sending().is_none());
+    wait_until("the other session", || shown(&phone, "stub-ready"));
+    let line = received(&phone);
+    assert!(!line.contains(".txt"), "{line}");
+
+    // Cancelled while the session stays open: what arrived stays, the rest does not come.
+    phone.open_session(session.id.clone(), 200, 40).unwrap();
+    let (held, let_go) = Picked::held("fourth.txt");
+    let sending = send(vec![held, Picked::file("fifth.txt", b"5")]);
+    wait_until("the fourth on its way", || {
+        phone.sending().is_some_and(|sending| sending.total > 0)
+    });
+    phone.cancel_sending();
+    let report = sending.join().unwrap();
+    let _ = let_go.send(());
+    assert_eq!((report.arrived, report.cancelled), (0, true), "{report:?}");
+    let line = received(&phone);
+    assert!(line.contains("/first.txt"), "{line}");
+    assert!(
+        !line.contains("fourth") && !line.contains("fifth"),
+        "{line}"
+    );
+    let folder = env.host_dir().join("files").join(&session.id);
+    wait_until("no partial file left", || files_in(&folder).len() == 1);
+}
+
+/// A pick made while the phone was disconnected waits for the link, and one whose link is
+/// lost midway stops there (send-files-from-phone D5).
+#[test]
+fn a_pick_waits_for_the_link_and_stops_when_it_is_lost() {
+    let mut env = TestEnv::new("picklink");
+    env.stub("agy", INTERACTIVE_STUB);
+    env.start_daemon();
+    let session = env.create(Agent::Agy);
+    let phone = phone_core_on(&env, &session);
+    let send = |files: Vec<Arc<dyn hq_mobile::PickedFile>>| {
+        let (phone, id) = (Arc::clone(&phone), session.id.clone());
+        std::thread::spawn(move || phone.send_files(id, files).unwrap())
+    };
+
+    // The owner was long in the picker: the phone had left.
+    phone.disconnect();
+    let sending = send(vec![
+        Picked::file("late-1.txt", b"1"),
+        Picked::file("late-2.txt", b"2"),
+    ]);
+    wait_until("the pick started", || phone.sending().is_some());
+    phone.connect();
+    let report = sending.join().unwrap();
+    assert_eq!((report.count, report.arrived), (2, 2), "{report:?}");
+
+    let (held, let_go) = Picked::held("lost.txt");
+    let sending = send(vec![held, Picked::file("after.txt", b"5")]);
+    wait_until("on its way", || {
+        phone.sending().is_some_and(|sending| sending.total > 0)
+    });
+    phone.disconnect();
+    let_go.send(()).unwrap();
+    let _ = let_go.send(());
+    let report = sending.join().unwrap();
+    assert_eq!((report.arrived, report.cancelled), (0, false), "{report:?}");
+    assert_eq!(report.reason, None);
+
+    phone.connect();
+    wait_until("reconnected", || shown(&phone, "stub-ready"));
+    let line = received(&phone);
+    assert!(
+        line.contains("/late-1.txt") && line.contains("/late-2.txt"),
+        "{line}"
+    );
+    assert!(
+        !line.contains("lost.txt") && !line.contains("after.txt"),
+        "{line}"
+    );
+}
+
 #[test]
 fn the_phone_core_pairs_mirrors_types_reconnects_and_unpairs() {
     use hq_mobile::{LinkStatus, Phone, RowStatus, new_phone_key};
@@ -4999,7 +5289,10 @@ fn the_phone_core_pairs_mirrors_types_reconnects_and_unpairs() {
 
     // An image, on a second stream while the session stays open: saved on the computer and
     // its path pasted into the session (add-image-upload D5, D9).
-    phone.send_image(png(400_000)).unwrap();
+    let report = phone
+        .send_files(session.id.clone(), vec![Picked::image(png(400_000))])
+        .unwrap();
+    assert_eq!((report.count, report.arrived), (1, 1), "{report:?}");
     assert_eq!(phone.sending(), None, "done");
     let images = env.host_dir().join("images").join(&session.id);
     let saved = files_in(&images);
