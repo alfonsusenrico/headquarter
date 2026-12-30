@@ -149,7 +149,7 @@ The app SHALL say which side to update when the computer and the app speak diffe
 - **THEN** home shows that the new version is available, with Download opening the release page
 
 ### Requirement: The phone keeps no content
-The app SHALL store only the phone's key (encrypted by the Android Keystore and excluded from backups), the paired computers' names, keys and relays, and its settings. It SHALL NOT store or log prompts, terminal output, session titles, pairing codes, keys or images it sends.
+The app SHALL store only the phone's key (encrypted by the Android Keystore and excluded from backups), the paired computers' names, keys and relays, and its settings. It SHALL NOT store or log prompts, terminal output, session titles, pairing codes, keys, or images and files it sends, or their names.
 
 #### Scenario: After use
 - **WHEN** the owner has used sessions on the phone and closes the app
@@ -158,6 +158,10 @@ The app SHALL store only the phone's key (encrypted by the Android Keystore and 
 #### Scenario: After sending an image
 - **WHEN** the owner has sent a photo, converted to JPEG, to a session
 - **THEN** neither the photo nor the JPEG is in the app's storage or cache
+
+#### Scenario: After sending a file
+- **WHEN** the owner has sent a PDF to a session
+- **THEN** neither the PDF nor its name is in the app's storage, cache or log
 
 ### Requirement: Home layout
 Home SHALL show a large title that folds away while the list scrolls down and returns at the top, a full-width row for the computer with its connection state that opens the switcher and keeps Settings in reach, usage as one tile per agent, and a floating Add button that shrinks to an icon while the list scrolls down. What Home lists and how it behaves SHALL stay as before.
@@ -313,19 +317,23 @@ Tapping a web address (`http` or `https`) in the terminal SHALL open it in the p
 - **THEN** "No app can open this link" shows and nothing else happens
 
 ### Requirement: Sending an image
-A session's screen SHALL have an image key that opens the system's photo picker, shown while the keyboard is open too. The app SHALL send the chosen image to the computer for that session and paste the path the computer answers into the agent's box, followed by a space. It SHALL show the sending's progress and say why when it fails, pasting nothing. A shell's screen SHALL have no image key.
+A session's screen SHALL have an attach key, shown while the keyboard is open too, that opens the system's file picker for up to 10 files of any kind, images included. The app SHALL send each chosen image to the computer for that session, as one the agents read, and paste the path the computer answers into the agent's box, followed by a space. It SHALL say why when one fails, pasting nothing for it. A shell's screen SHALL have no attach key.
 
 #### Scenario: A screenshot to Claude Code
-- **WHEN** the owner taps the image key in a Claude Code session and picks a screenshot
-- **THEN** "Sending image…" shows with its progress, and then Claude Code's box shows `[Image #1]`
+- **WHEN** the owner taps the attach key in a Claude Code session and picks a screenshot
+- **THEN** "Sending…" shows with its progress, and then Claude Code's box shows `[Image #1]`
+
+#### Scenario: Several screenshots to Codex
+- **WHEN** the owner picks three screenshots at once in a Codex session
+- **THEN** they are sent one after another, and Codex's box shows `[Image #1] [Image #2] [Image #3]`
 
 #### Scenario: With the keyboard open
-- **WHEN** the owner is typing to Codex with the keyboard open and taps the image key beside ⏎
-- **THEN** the photo picker opens, and the chosen image's path follows the typed text in Codex's box
+- **WHEN** the owner is typing to Codex with the keyboard open, and taps the attach key beside ⏎
+- **THEN** the picker opens, and the chosen image follows the typed text in Codex's box
 
 #### Scenario: The connection drops
-- **WHEN** the link to the computer drops while an image is sending
-- **THEN** the banner says "The image didn't arrive" and nothing is pasted
+- **WHEN** the link to the computer drops while a single image is sending
+- **THEN** the banner says "The file didn't arrive" and nothing is pasted
 
 ### Requirement: Images the agents can read
 Before sending, the app SHALL convert an image that is not PNG, JPEG, GIF or WebP, or that is larger than 10 MiB, to JPEG, scaled down until it is at most 10 MiB.
@@ -450,3 +458,49 @@ The phone's terminal SHALL show a synchronized update that has not ended once no
 #### Scenario: The agent never ends its update
 - **WHEN** an agent starts a synchronized update, prints a line, and does not end it
 - **THEN** the phone shows the line within a second
+
+### Requirement: Sending other files
+The app SHALL send a chosen file that is not an image, or is one the phone cannot read, unchanged and at most 100 MiB, and paste the path the computer answers as it does for an image. When the computer's Headquarter does not take files yet, the app SHALL say to update it.
+
+#### Scenario: A PDF to Claude Code
+- **WHEN** the owner picks `Report Q4.pdf` in a Claude Code session
+- **THEN** its path on the computer, ending in the same name, lands in Claude Code's box
+
+#### Scenario: A screenshot and a PDF together
+- **WHEN** the owner picks a screenshot and `Report Q4.pdf` at once in a Claude Code session
+- **THEN** both arrive, the screenshot as `[Image #1]` and the PDF as its path
+
+#### Scenario: Too large
+- **WHEN** the owner picks a 300 MB video
+- **THEN** the banner says "The file is larger than 100 MB" and nothing is pasted
+
+#### Scenario: An older computer
+- **WHEN** the computer runs 0.8.3 and the owner picks a PDF
+- **THEN** the banner says "Update Headquarter on the computer to send this file", and an image still arrives
+
+### Requirement: Sending several at once
+The app SHALL send a pick one after another, show which one is going with its progress and a Cancel action, and paste each path as it arrives. It SHALL skip one that cannot be sent and go on, stop when the link is lost or the owner cancels, and then say how many did not arrive, unless the owner cancelled. When the owner leaves the session it SHALL drop the rest and never paste into another session. It SHALL send only the first 10 of a larger pick and say so.
+
+#### Scenario: Progress
+- **WHEN** the owner picks five files
+- **THEN** the banner says "Sending 2 of 5… 40%" while the second is on its way
+
+#### Scenario: One cannot be sent
+- **WHEN** the second of five files is too large
+- **THEN** the other four arrive and the banner says "1 of 5 files didn't arrive: The file is larger than 100 MB"
+
+#### Scenario: Cancelled
+- **WHEN** the owner taps Cancel while the first of two files is on its way
+- **THEN** nothing is pasted, and no banner says that files are missing
+
+#### Scenario: Leaving midway
+- **WHEN** the owner goes home after two of five files and opens another session
+- **THEN** the other three are not sent, and nothing is typed into the other session
+
+#### Scenario: A long pick
+- **WHEN** the owner spends a minute in the picker, so the phone has disconnected, and then chooses three files
+- **THEN** the app reconnects first, and all three arrive
+
+#### Scenario: Locked meanwhile
+- **WHEN** the app lock is on, the owner spends two minutes in the picker, chooses a file and unlocks the app
+- **THEN** the session comes back and the file is sent
