@@ -220,6 +220,9 @@ impl AgentUpdateModal {
         cmd.args(&args);
         cmd.env("TERM", "xterm-256color");
         cmd.env("PATH", &combined_path);
+        if let Some((name, value)) = hq_discovery::shell::missing_utf8_locale() {
+            cmd.env(name, value);
+        }
 
         let mut child = match pair.slave.spawn_command(cmd) {
             Ok(child) => child,

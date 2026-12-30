@@ -1952,6 +1952,9 @@ impl Host {
         command.env("COLORTERM", "truecolor");
         command.env(LINKS_ENV.0, LINKS_ENV.1);
         command.env("PATH", hq_discovery::shell::agent_path(&plan.program));
+        if let Some((name, value)) = hq_discovery::shell::missing_utf8_locale() {
+            command.env(name, value);
+        }
         let child = pair
             .slave
             .spawn_command(command)
@@ -2199,6 +2202,9 @@ impl Host {
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env(LINKS_ENV.0, LINKS_ENV.1);
+        if let Some((name, value)) = hq_discovery::shell::missing_utf8_locale() {
+            command.env(name, value);
+        }
         let child = pair
             .slave
             .spawn_command(command)
