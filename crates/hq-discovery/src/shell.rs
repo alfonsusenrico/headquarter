@@ -1,5 +1,5 @@
-//! The owner's login-shell `PATH`, which a process started from a desktop launcher
-//! does not inherit.
+//! The owner's login-shell `PATH` and a UTF-8 locale, which a process started from a
+//! desktop launcher does not inherit.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -43,6 +43,28 @@ fn path_for(executable: &Path, login: Option<OsString>, process: Option<OsString
         }
     }
     std::env::join_paths(folders).unwrap_or_default()
+}
+
+/// The locale variable to add for a program run in a terminal pane, or `None` where one is
+/// set already. macOS gives none to an app opened from the Dock or Finder, and `pbcopy`,
+/// which Claude Code runs on a mouse selection, then reads UTF-8 as Mac Roman. Only the
+/// character type, so dates, numbers and sorting stay as they are. The full name, unlike
+/// macOS's bare `UTF-8`, is one most Linux servers know too, since `ssh` may pass it on.
+pub fn missing_utf8_locale() -> Option<(&'static str, &'static str)> {
+    if cfg!(target_os = "macos") {
+        utf8_locale_for(|name| std::env::var_os(name))
+    } else {
+        None
+    }
+}
+
+fn utf8_locale_for(
+    variable: impl Fn(&str) -> Option<OsString>,
+) -> Option<(&'static str, &'static str)> {
+    let chosen = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .any(|name| variable(name).is_some_and(|value| !value.is_empty()));
+    (!chosen).then_some(("LC_CTYPE", "en_US.UTF-8"))
 }
 
 const START: &str = "__HQ_PATH__";
@@ -115,6 +137,19 @@ mod tests {
             before_login,
             std::ffi::OsString::from("/opt/homebrew/bin:/usr/bin:/bin")
         );
+    }
+
+    #[test]
+    fn a_utf8_locale_is_added_only_where_none_is_set() {
+        let with = |name: &'static str, value: &'static str| {
+            utf8_locale_for(|asked| (asked == name).then(|| value.into()))
+        };
+        let added = Some(("LC_CTYPE", "en_US.UTF-8"));
+        assert_eq!(utf8_locale_for(|_| None), added);
+        assert_eq!(with("LANG", ""), added, "empty counts as unset");
+        assert_eq!(with("LANG", "id_ID.UTF-8"), None);
+        assert_eq!(with("LC_CTYPE", "id_ID.UTF-8"), None);
+        assert_eq!(with("LC_ALL", "C"), None, "the owner's choice stands");
     }
 
     use super::*;

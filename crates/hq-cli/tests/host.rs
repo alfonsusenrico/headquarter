@@ -1362,6 +1362,46 @@ sleep 30
     });
 }
 
+/// The app opened from the Dock has no locale on macOS, and `pbcopy`, which Claude Code
+/// runs on a mouse selection, then garbles every character beyond ASCII.
+#[test]
+fn agents_read_text_as_utf8_unless_the_owner_chose_a_locale() {
+    let added = if cfg!(target_os = "macos") {
+        "ctype=en_US.UTF-8 lang=unset"
+    } else {
+        "ctype=unset lang=unset"
+    };
+    for (name, lang, expected) in [
+        ("locale-none", None, added),
+        (
+            "locale-own",
+            Some("id_ID.UTF-8"),
+            "ctype=unset lang=id_ID.UTF-8",
+        ),
+    ] {
+        let mut env = TestEnv::new(name);
+        env.stub(
+            "claude",
+            r#"if [ "$1" = "agents" ]; then echo '[]'; exit 0; fi
+printf 'ctype=%s lang=%s\n' "${LC_CTYPE-unset}" "${LANG-unset}" >> "$STUB_ARGS"
+sleep 30
+"#,
+        );
+        let mut host = env.command();
+        for variable in ["LANG", "LC_ALL", "LC_CTYPE"] {
+            host.env_remove(variable);
+        }
+        if let Some(lang) = lang {
+            host.env("LANG", lang);
+        }
+        env.spawn_daemon(&mut host);
+        env.create(Agent::Claude);
+        let seen = || std::fs::read_to_string(env.root.join("stub-args.txt")).unwrap_or_default();
+        wait_until("stub environment", || seen().ends_with('\n'));
+        assert_eq!(seen().trim_end(), expected);
+    }
+}
+
 #[test]
 fn launched_agents_do_not_inherit_a_parent_agent_session() {
     let mut env = TestEnv::new("markers");
@@ -2959,6 +2999,9 @@ fn a_sessions_shell_runs_beside_it_and_ends_with_it() {
     env.daemons.push(
         daemon
             .env("SHELL", "/bin/sh")
+            .env_remove("LANG")
+            .env_remove("LC_ALL")
+            .env_remove("LC_CTYPE")
             .arg("daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -3012,6 +3055,11 @@ fn a_sessions_shell_runs_beside_it_and_ends_with_it() {
     // Programs in the shell are told links they mark up open.
     shell.send_frame(&Frame::Input(b"echo links-$FORCE_HYPERLINK\n".to_vec()));
     shell.output_until("links-1");
+    // And read text as UTF-8, as agents do.
+    if cfg!(target_os = "macos") {
+        shell.send_frame(&Frame::Input(b"echo ctype-$LC_CTYPE\n".to_vec()));
+        shell.output_until("ctype-en_US.UTF-8");
+    }
 
     // Attaching again reaches the same shell.
     shell.send_frame(&Frame::Input(b"export MARK=kept\n".to_vec()));
