@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -3334,6 +3335,50 @@ fn agents_report_and_retired_window_setting() {
     let warning = String::from_utf8_lossy(&listed.stderr).into_owned();
     assert!(warning.contains("config.toml:2:"), "{warning}");
     assert!(warning.contains("no longer has an effect"), "{warning}");
+}
+
+/// A change made in the instant a client subscribes comes after the answer to `Subscribe`,
+/// never before it.
+#[test]
+fn a_change_never_overtakes_the_answer_to_subscribe() {
+    let mut env = TestEnv::new("suborder");
+    env.start_daemon();
+    let Response::GroupCreated { group } = env.connect().request(&Request::NewGroup {
+        name: Some("Busy".into()),
+        session: None,
+    }) else {
+        panic!("group not created");
+    };
+
+    // Other clients change the group without a pause while new ones subscribe.
+    let subscribed = AtomicBool::new(false);
+    let deadline = Instant::now() + WAIT;
+    let overtaken = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut client = env.connect();
+                let mut collapsed = false;
+                while !subscribed.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    collapsed = !collapsed;
+                    client.request(&Request::CollapseGroup {
+                        group: group.id,
+                        collapsed,
+                    });
+                }
+            });
+        }
+        let overtaken = (0..1000)
+            .filter(|_| {
+                let mut client = env.connect();
+                let first = client.request(&Request::Subscribe { usage: false });
+                client.close();
+                !matches!(first, Response::Done)
+            })
+            .count();
+        subscribed.store(true, Ordering::Relaxed);
+        overtaken
+    });
+    assert_eq!(overtaken, 0, "of 1000 answers");
 }
 
 /// Sidebar membership and the owner's groups: kept by the host across restarts,
