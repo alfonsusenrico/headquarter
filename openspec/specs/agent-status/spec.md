@@ -234,3 +234,72 @@ The system SHALL show a Codex session as needs you, with the reason Codex gives,
 #### Scenario: Background work asks
 - **WHEN** an agent reports `blocked` for a record that belongs to its background work
 - **THEN** that report alone does not change the session's status
+
+### Requirement: A Claude turn that ended stays ended
+The system SHALL keep a Claude Code session idle, unread until seen, from the hook that ends its turn until its next prompt or its own next tool call, while background work it started still runs, even when Claude Code reports working meanwhile. When no background work is left and Claude Code still reports working, the session SHALL be working. Without that hook the session SHALL follow Claude Code's reports.
+
+#### Scenario: A command left running
+- **WHEN** a Claude Code turn ends, one background shell command still runs, and Claude Code reports working again
+- **THEN** the session is idle, not read yet, and its row says "background"
+
+#### Scenario: The command ends
+- **WHEN** that command ends and Claude Code starts a turn about it
+- **THEN** the session is working, and idle, not read yet, when that turn ends
+
+#### Scenario: The owner types meanwhile
+- **WHEN** the owner sends a prompt while the command still runs
+- **THEN** the session is working
+
+#### Scenario: A background agent's own tool calls
+- **WHEN** a background agent runs tools after the main turn ended
+- **THEN** the row still says "background"
+
+#### Scenario: A background agent asks
+- **WHEN** a background agent needs a permission after the main turn ended, and the owner answers
+- **THEN** the session shows needs you, then "background" again
+
+### Requirement: Background work while working
+The system SHALL show a working session's running background work beside "working", as a mark in its sidebar row and as each kind's count in the session header. It SHALL NOT change the session's status, its order, its unread state or any notification because of it, and an unknown or unreadable signal SHALL add nothing.
+
+#### Scenario: Busy with a command left running
+- **WHEN** a session works on a new prompt while a background shell command it started earlier still runs
+- **THEN** its row shows the background mark beside "working", and its header shows "1 shell"
+
+#### Scenario: Narrow window
+- **WHEN** the window is too narrow for the whole session header
+- **THEN** the header's other details make room for the counts in their usual order, and words that still do not fit end in "…"
+
+#### Scenario: The command ends first
+- **WHEN** the last background command ends while the session is still working
+- **THEN** the mark goes and the row says "working" as before
+
+#### Scenario: Needs you
+- **WHEN** a session with background work asks for permission
+- **THEN** it shows needs you without the background mark
+
+#### Scenario: Nothing reported
+- **WHEN** a session works and its agent reports no background work
+- **THEN** its row says "working" without a mark
+
+### Requirement: Each background task counted once
+The system SHALL count a Claude Code background command as a shell and a monitor as a monitor, never also as an agent, by the id Claude Code gives the task in its hooks and its status reports, whichever arrives first. It SHALL follow a task reported without an id by its processes, and SHALL NOT store or log the id.
+
+#### Scenario: One background shell
+- **WHEN** Claude Code starts one background shell command and also reports it in a status record of its own
+- **THEN** the session's background work is one shell and no agent
+
+#### Scenario: An agent and a monitor
+- **WHEN** Claude Code runs one background agent and one monitor
+- **THEN** the session's background work is one agent and one monitor, with the agent's title
+
+#### Scenario: The report comes before the hook
+- **WHEN** a task's status record arrives before the hook that names it a shell
+- **THEN** once the hook arrives the task counts as one shell and no agent
+
+#### Scenario: Moved to the background
+- **WHEN** a command that started in the foreground is moved to the background and Claude Code gives it an id
+- **THEN** it counts as one shell and no agent
+
+#### Scenario: No id
+- **WHEN** the hook for a background command carries no task id
+- **THEN** the command counts as one shell until its processes have ended
