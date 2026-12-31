@@ -2,6 +2,25 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.8.5 (2026-12-31)
+
+Protocol stays at 18 so `0.6.0` to `0.8.4` hosts, desktops, and phones remain compatible. The host
+decides the status, so update your servers too. The Android app carries the new version number with no
+other changes, and shows the new status once the computer is updated.
+
+- **See when Claude Code is only waiting**: when Claude's turn has ended but something it started still
+  runs, such as a build or a background agent, the session now says "background" instead of "working".
+  Its reply stays marked unread until you look, and the session says "working" again when Claude
+  continues. You are still notified only once the background work has ended.
+- **Background work beside a busy session**: a small teal mark before "working" shows that something
+  else still runs. Hover over it to see what, such as "1 shell still running". The session header shows
+  it too.
+- **Correct counts**: one background command of Claude Code counts as one shell, no longer as one agent
+  and one shell.
+- **Narrow windows**: the session header keeps room for these counts instead of dropping them.
+- **Before you close or update**: closing a session that says "background" names the work it would
+  stop, and the agent update window counts such a session as working.
+
 ## 0.8.4 (2026-12-30)
 
 Protocol stays at 18 so `0.6.0` to `0.8.3` hosts, desktops, and phones remain compatible. Sending files
