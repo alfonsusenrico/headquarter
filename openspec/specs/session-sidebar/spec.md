@@ -104,7 +104,11 @@ The system SHALL mark needs you, idle not read yet, and idle with distinct shape
 
 #### Scenario: Working
 - **WHEN** a sidebar session is working
-- **THEN** its row shows "working" in the accent colour with three dots lighting one after another, right-aligned where the other rows' glyphs end, and no glyph
+- **THEN** its row shows "working" in the accent colour with three dots lighting one after another, right-aligned where the other rows' glyphs end, and no status glyph
+
+#### Scenario: Working with background work
+- **WHEN** a sidebar session is working while two background shells and an agent it started still run
+- **THEN** the teal stacked-layers mark stands still before "working", the word and its dots stay where they are in other working rows, and hovering the mark says "1 agent, 2 shells still running"
 
 #### Scenario: Inactive
 - **WHEN** a sidebar session's agent was quit

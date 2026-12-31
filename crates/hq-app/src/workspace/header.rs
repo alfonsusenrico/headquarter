@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, ClickEvent, ClipboardItem, Context, HighlightStyle, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled, StyledText,
+    Window, div, px,
 };
 use gpui_component::Sizable;
 use gpui_component::button::{Button, ButtonVariants};
@@ -93,7 +94,27 @@ impl Workspace {
         let title = hq_protocol::sidebar::display_title(session);
         let full_folder =
             hq_protocol::sidebar::home_path(&session.cwd, self.home_of(&self.host_of(&session.id)));
+        let beside = match hq_protocol::sidebar::beside(session) {
+            Some(hq_protocol::sidebar::Beside::Review) => Some(("review", chrome.violet)),
+            Some(hq_protocol::sidebar::Beside::Background) => Some(("background", chrome.teal)),
+            None => None,
+        }
+        .zip(hq_protocol::sidebar::beside_detail(session))
+        // Beside a turn still going (show-background-while-working D2).
+        .or_else(|| {
+            hq_protocol::sidebar::behind_working(session)
+                .map(|counts| (("background", chrome.teal), counts))
+        })
+        .map(|((word, color), detail)| (word, color, detail));
+        // The counts keep their room, a background agent's title takes what is left.
+        let reserved = beside.as_ref().map(|(word, ..)| {
+            match hq_protocol::sidebar::background_counts(&session.background) {
+                Some(counts) if *word == "background" => format!("{word} {counts}"),
+                _ => (*word).to_owned(),
+            }
+        });
         let line = HeaderLine::new(&title, &full_folder, &details)
+            .with_beside(reserved)
             .fitted((width - HEADER_ACTIONS_PX).max(0.0));
         let separator = || div().flex_none().text_color(hsla(chrome.track)).child("·");
         let muted = |text: String| div().flex_none().text_color(hsla(chrome.muted)).child(text);
@@ -149,34 +170,23 @@ impl Workspace {
             left = left.child(separator()).child(muted(format!("⎇ {branch}")));
         }
         // What runs in the background or waits for review (add-background-work-status D5).
-        if let (Some((word, color)), Some(detail)) = (
-            hq_protocol::sidebar::beside(session).map(|beside| match beside {
-                hq_protocol::sidebar::Beside::Background => ("background", chrome.teal),
-                hq_protocol::sidebar::Beside::Review => ("review", chrome.violet),
-            }),
-            hq_protocol::sidebar::beside_detail(session),
-        ) {
+        if let Some((word, color, detail)) = beside {
+            let words = StyledText::new(format!("{word} {detail}")).with_highlights([(
+                0..word.len(),
+                HighlightStyle {
+                    color: Some(hsla(color)),
+                    font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                    ..HighlightStyle::default()
+                },
+            )]);
             // Only the room left over, so the title keeps its width first.
             left = left.child(separator()).child(
-                div().flex_1().min_w_0().truncate().child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(hsla(color))
-                                .child(word),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(hsla(chrome.muted))
-                                .child(detail),
-                        ),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(hsla(chrome.muted))
+                    .child(words),
             );
         }
 

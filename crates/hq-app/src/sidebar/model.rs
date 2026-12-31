@@ -97,6 +97,9 @@ pub struct Row {
     pub phone: Option<String>,
     /// "background" or "review" beside an idle session (add-background-work-status D4).
     pub beside: Option<sidebar::Beside>,
+    /// What still runs behind a working session, marked before the word
+    /// (show-background-while-working D2).
+    pub behind: Option<String>,
     /// The computer the session runs on, when it is not this one (add-merged-host-list D7).
     pub host: Option<String>,
     /// Its host cannot be reached now: the row is greyed (add-merged-host-list D2).
@@ -256,6 +259,7 @@ pub fn items_on_hosts(
             glyph: Glyph::of(session),
             phone: session.phone.clone(),
             beside: sidebar::beside(session),
+            behind: sidebar::behind_working(session),
             host: host.label.clone(),
             away: host.away,
         })
@@ -901,6 +905,14 @@ mod tests {
             Some(None),
             "open groups show it on the rows"
         );
+        let mut busy = session("busy", "/u/a", Status::Working, 0);
+        busy.background.commands = 1;
+        let busy = items(&[busy], &[], None, NOW);
+        let busy = &rows(&busy, "busy")[0];
+        assert_eq!(busy.status_word(), Some("working"));
+        assert_eq!(busy.behind.as_deref(), Some("1 shell"));
+        assert_eq!(busy.beside_word(), None);
+        assert_eq!(rows(&open, "bg")[0].behind, None, "its word says it");
         let folded = items(&[background, review], &[group_info(1, true)], None, NOW);
         assert_eq!(
             header_note(&folded),

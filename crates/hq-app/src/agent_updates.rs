@@ -11,7 +11,7 @@ use hq_discovery::update::{UpdatePlan, plan_for_report, upstream_npm_package};
 use hq_discovery::{KNOWN_AGENTS, SearchContext, add_versions, search};
 #[cfg(unix)]
 use hq_protocol::AgentCheck;
-use hq_protocol::SessionInfo;
+use hq_protocol::{SessionInfo, sidebar};
 use hq_signals::event::Agent;
 use hq_signals::status::Status;
 use serde::{Deserialize, Serialize};
@@ -79,14 +79,16 @@ struct VersionCache {
 }
 
 /// Counts `(live_sessions, working_sessions)` currently running for `agent` on the local
-/// host so the updater modal can warn before proceeding (`D3.3`).
+/// host so the updater modal can warn before proceeding (`D3.3`). One whose turn has ended
+/// but whose background work still runs counts as working.
 pub fn active_session_counts(sessions: &[SessionInfo], agent: Agent) -> (usize, usize) {
     let mut live = 0usize;
     let mut working = 0usize;
     for session in sessions {
         if session.agent == agent && session.live {
             live += 1;
-            if session.status == Status::Working {
+            let in_background = sidebar::beside(session) == Some(sidebar::Beside::Background);
+            if session.status == Status::Working || in_background {
                 working += 1;
             }
         }
@@ -358,6 +360,10 @@ mod tests {
         assert_eq!(active_session_counts(&sessions, Agent::Codex), (2, 1));
         assert_eq!(active_session_counts(&sessions, Agent::Claude), (1, 1));
         assert_eq!(active_session_counts(&sessions, Agent::Agy), (0, 0));
+
+        let mut waiting = test_session(Agent::Agy, true, Status::DoneUnread);
+        waiting.background.commands = 1;
+        assert_eq!(active_session_counts(&[waiting], Agent::Agy), (1, 1));
     }
 
     #[test]

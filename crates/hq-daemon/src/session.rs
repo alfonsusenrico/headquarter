@@ -415,7 +415,14 @@ impl Hosted {
     pub fn apply_program_status(&self, event: EventKind, now_ms: u64) {
         self.program_status.store(true, Ordering::SeqCst);
         self.has_spoken.store(true, Ordering::SeqCst);
-        self.apply(event, now_ms, "osc");
+        if self.agent == Agent::Claude && event == EventKind::ToolActivity {
+            let background = !lock(&self.work).summary().is_empty();
+            self.update_tracker("osc", |tracker| {
+                tracker.reported_working(background, now_ms);
+            });
+        } else {
+            self.apply(event, now_ms, "osc");
+        }
     }
 
     /// Whether the agent has reported anything itself, through OSC 7501 or a hook: it
@@ -438,6 +445,20 @@ impl Hosted {
             return;
         }
         self.apply(event, now_ms, source);
+        if self.agent == Agent::Claude
+            && matches!(
+                event,
+                EventKind::TurnComplete | EventKind::TurnFailed | EventKind::Interrupted
+            )
+        {
+            self.update_tracker(source, SessionTracker::turn_ended);
+        }
+    }
+
+    /// The conversation's own tool call, not a sub-agent's: its turn is going on, also when
+    /// no prompt started it again (show-background-while-working D1).
+    pub fn own_tool_call(&self, now_ms: u64, source: &str) {
+        self.update_tracker(source, |tracker| tracker.turn_resumed(now_ms));
     }
 
     /// The owner looked at the session: what finished is read, nothing is asked.
@@ -459,19 +480,36 @@ impl Hosted {
     }
 
     /// A status report's part in background work. Returns whether what clients show changed.
-    pub fn work_report(&self, status: &ProgramStatus) -> bool {
-        lock(&self.work).program_status(self.agent, status)
+    pub fn work_report(&self, status: &ProgramStatus, now_ms: u64) -> bool {
+        self.change_work(now_ms, |work| work.program_status(self.agent, status))
+    }
+
+    /// Changes the background work, and tells the status when the last of it has ended.
+    /// Returns what `change` does.
+    fn change_work(&self, now_ms: u64, change: impl FnOnce(&mut WorkTracker) -> bool) -> bool {
+        let (changed, ended) = {
+            let mut work = lock(&self.work);
+            let some = !work.summary().is_empty();
+            let changed = change(&mut work);
+            (changed, some && work.summary().is_empty())
+        };
+        if ended {
+            self.update_tracker("background", |tracker| tracker.background_ended(now_ms));
+        }
+        changed
     }
 
     /// A Claude Code hook's part in background work: a background command's processes are
     /// the ones that appear under the agent during its call.
-    pub fn work_hook(&self, raw: &serde_json::Value) -> bool {
+    pub fn work_hook(&self, raw: &serde_json::Value, now_ms: u64) -> bool {
         let pid = self.pid;
-        lock(&self.work).hook(raw, || pid.map(resources::descendants).unwrap_or_default())
+        self.change_work(now_ms, |work| {
+            work.hook(raw, || pid.map(resources::descendants).unwrap_or_default())
+        })
     }
 
     /// Drops background commands whose processes have exited.
-    pub fn prune_work(&self) -> bool {
+    pub fn prune_work(&self, now_ms: u64) -> bool {
         let followed = {
             let work = lock(&self.work);
             if !work.follows_processes() {
@@ -480,7 +518,7 @@ impl Hosted {
             work.followed_processes()
         };
         let running = resources::running(&followed);
-        lock(&self.work).prune(|pid| running.contains(&pid))
+        self.change_work(now_ms, |work| work.prune(|pid| running.contains(&pid)))
     }
 
     pub fn set_subagents(&self, count: u16) -> bool {

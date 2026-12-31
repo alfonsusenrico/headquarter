@@ -53,6 +53,12 @@ pub fn normalize_value(
     Ok(Some(record))
 }
 
+/// Whether a Claude Code hook comes from a sub-agent rather than the conversation itself:
+/// it then names the sub-agent.
+pub fn from_subagent(value: &Value) -> bool {
+    string_field(value, "agent_id").is_some()
+}
+
 fn string_field(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)

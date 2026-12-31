@@ -67,6 +67,11 @@ pub struct SessionTracker {
     /// Whether the owner has prompted or typed since launch. Agents report their own
     /// startup as a turn; nothing is unread until the owner has asked for something.
     engaged: bool,
+    /// A hook ended the turn and none has started another. Claude Code goes on reporting
+    /// `working` while work it left in the background runs (show-background-while-working D1).
+    turn_over: bool,
+    /// The agent has reported `working` since its turn ended.
+    waits: bool,
     last_output_ms: u64,
     last_input_ms: Option<u64>,
 }
@@ -82,6 +87,8 @@ impl SessionTracker {
             startup_question: None,
             unread: false,
             engaged: false,
+            turn_over: false,
+            waits: false,
             last_output_ms: now_ms,
             last_input_ms: None,
         }
@@ -94,6 +101,43 @@ impl SessionTracker {
     /// Whether the owner has prompted or typed since the agent started.
     pub fn engaged(&self) -> bool {
         self.engaged
+    }
+
+    /// An agent's own report (OSC 7501) that it is working. After a hook has ended the turn
+    /// it is only waiting while `background` work is left, not working on a turn.
+    pub fn reported_working(&mut self, background: bool, now_ms: u64) {
+        self.waits = self.turn_over;
+        if self.turn_over && background {
+            self.structured = true;
+            self.working = false;
+            self.needs = None;
+        } else {
+            self.apply(EventKind::ToolActivity, now_ms);
+        }
+    }
+
+    /// A hook ended the turn: until the next one starts, the agent's `working` reports are
+    /// about the work it left in the background.
+    pub fn turn_ended(&mut self) {
+        self.turn_over = true;
+        self.waits = false;
+    }
+
+    /// The conversation goes on: a prompt, or a tool call of its own.
+    pub fn turn_resumed(&mut self, now_ms: u64) {
+        let waited = std::mem::take(&mut self.waits);
+        self.turn_over = false;
+        if waited {
+            self.apply(EventKind::ToolActivity, now_ms);
+        }
+    }
+
+    /// The last of the background work ended. An agent that still says it is working is
+    /// about to take the result up.
+    pub fn background_ended(&mut self, now_ms: u64) {
+        if self.waits && self.needs.is_none() {
+            self.apply(EventKind::ToolActivity, now_ms);
+        }
     }
 
     pub fn apply(&mut self, event: EventKind, now_ms: u64) {
@@ -110,6 +154,18 @@ impl SessionTracker {
                 | EventKind::Interrupted
         ) {
             self.structured = true;
+        }
+        match event {
+            EventKind::Started | EventKind::PromptSubmitted => {
+                self.turn_over = false;
+                self.waits = false;
+            }
+            EventKind::NeedsInput(_)
+            | EventKind::TurnComplete
+            | EventKind::TurnFailed
+            | EventKind::Interrupted
+            | EventKind::Ended => self.waits = false,
+            _ => {}
         }
         match event {
             EventKind::Started => {
@@ -224,6 +280,96 @@ mod tests {
     #[test]
     fn fresh_session_is_done() {
         assert_eq!(tracker(true).status(), Status::Done);
+    }
+
+    /// A Claude Code turn that ended with a hook while a command it started still runs, and
+    /// was reported working right after (timeline in evidence/working-hints).
+    fn waiting() -> SessionTracker {
+        let mut t = tracker(true);
+        t.apply(EventKind::PromptSubmitted, 10);
+        t.reported_working(true, 11);
+        assert_eq!(t.status(), Status::Working, "the turn itself");
+        t.apply(EventKind::TurnComplete, 20);
+        t.turn_ended();
+        t.reported_working(true, 21);
+        assert_eq!(t.status(), Status::DoneUnread);
+        t
+    }
+
+    #[test]
+    fn an_ended_turn_stays_ended_while_background_work_is_left() {
+        let mut t = waiting();
+        t.reported_working(true, 30);
+        assert_eq!(t.status(), Status::DoneUnread, "reported again");
+        t.viewed();
+        t.reported_working(true, 40);
+        assert_eq!(t.status(), Status::Done, "read, and still waiting");
+    }
+
+    #[test]
+    fn a_prompt_or_a_tool_call_starts_the_turn_again() {
+        let mut prompted = waiting();
+        prompted.apply(EventKind::PromptSubmitted, 30);
+        assert_eq!(prompted.status(), Status::Working);
+        prompted.reported_working(true, 31);
+        assert_eq!(prompted.status(), Status::Working, "a turn beside the work");
+
+        let mut called = waiting();
+        called.turn_resumed(30);
+        assert_eq!(called.status(), Status::Working);
+        called.reported_working(true, 31);
+        assert_eq!(called.status(), Status::Working);
+    }
+
+    #[test]
+    fn the_work_ending_wakes_an_agent_that_says_it_works() {
+        let mut t = waiting();
+        t.background_ended(30);
+        assert_eq!(t.status(), Status::Working);
+        t.apply(EventKind::TurnComplete, 40);
+        assert_eq!(t.status(), Status::DoneUnread, "the reply about it");
+
+        let mut done = waiting();
+        done.apply(EventKind::TurnComplete, 30); // OSC 7501 `done`
+        done.background_ended(40);
+        assert_eq!(done.status(), Status::DoneUnread, "it no longer says so");
+    }
+
+    #[test]
+    fn background_work_asking_needs_you_then_waits_again() {
+        let mut t = waiting();
+        t.apply(EventKind::NeedsInput(NeedsReason::Permission), 30);
+        assert_eq!(t.status(), Status::NeedsYou);
+        t.background_ended(31);
+        assert_eq!(t.status(), Status::NeedsYou, "the question stays");
+        t.reported_working(true, 40);
+        assert_eq!(t.status(), Status::DoneUnread, "answered");
+    }
+
+    #[test]
+    fn without_the_hook_or_background_work_reports_are_followed() {
+        let mut no_hook = tracker(true);
+        no_hook.apply(EventKind::PromptSubmitted, 10);
+        no_hook.apply(EventKind::TurnComplete, 20);
+        no_hook.reported_working(true, 21);
+        assert_eq!(no_hook.status(), Status::Working);
+
+        let mut nothing_left = tracker(true);
+        nothing_left.apply(EventKind::PromptSubmitted, 10);
+        nothing_left.apply(EventKind::TurnComplete, 20);
+        nothing_left.turn_ended();
+        nothing_left.reported_working(false, 21);
+        assert_eq!(nothing_left.status(), Status::Working);
+    }
+
+    #[test]
+    fn a_late_tool_call_does_not_restart_a_finished_turn() {
+        let mut t = tracker(true);
+        t.apply(EventKind::PromptSubmitted, 10);
+        t.apply(EventKind::TurnComplete, 20);
+        t.turn_ended();
+        t.turn_resumed(21);
+        assert_eq!(t.status(), Status::DoneUnread);
     }
 
     #[test]

@@ -31,6 +31,9 @@ pub struct HeaderLine {
     pub left: Option<String>,
     /// "$0.42".
     pub cost: Option<String>,
+    /// "background 1 agent, 2 shells": what runs beside the session, never dropped, so the
+    /// rest makes room for it (show-background-while-working D2).
+    pub beside: Option<String>,
 }
 
 impl HeaderLine {
@@ -45,7 +48,12 @@ impl HeaderLine {
                 .context_left_percent
                 .map(|left| format!("{} left", percent(left))),
             cost: details.cost_usd.map(dollars),
+            beside: None,
         }
+    }
+
+    pub fn with_beside(self, beside: Option<String>) -> HeaderLine {
+        HeaderLine { beside, ..self }
     }
 
     /// The line as it fits in `width` pixels: cost, then "left", the model and the
@@ -91,6 +99,7 @@ impl HeaderLine {
         });
         total += item(&self.left);
         total += item(&self.cost);
+        total += item(&self.beside);
         total
     }
 }
@@ -206,6 +215,27 @@ mod tests {
             tight.title, "Fix the flaky login test",
             "the title keeps its words"
         );
+    }
+
+    #[test]
+    fn what_runs_beside_the_session_gets_its_room() {
+        let full = HeaderLine::new("Fix the export", "~/work/projects/acme/api", &claude());
+        let beside = Some("background 1 agent, 2 shells".to_owned());
+        let width = full.width();
+        assert_eq!(full.clone().fitted(width), full, "all of it fits alone");
+        let line = full.clone().with_beside(beside.clone()).fitted(width);
+        assert_eq!(line.beside, beside);
+        assert_eq!((line.cost, line.left), (None, None), "these made room");
+        assert_eq!(line.folder, full.folder);
+
+        let half_a_screen = HeaderLine::new(
+            "Fix the export",
+            "~/work/projects/acme/api",
+            &SessionDetails::default(),
+        )
+        .with_beside(Some("background 1 shell".into()))
+        .fitted(490.0);
+        assert!(half_a_screen.width() <= 490.0);
     }
 
     #[test]
