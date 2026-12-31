@@ -2059,7 +2059,7 @@ impl Host {
             let mut work_changed = false;
             for signal in signals {
                 if let TerminalSignal::ProgramStatus(status) = &signal {
-                    work_changed |= hosted.work_report(status);
+                    work_changed |= hosted.work_report(status, now);
                 }
                 if signal == TerminalSignal::ProgramStatusQuery {
                     hosted.write_to_agent(PROGRAM_STATUS_SUPPORT_REPLY);
@@ -2611,11 +2611,14 @@ impl Host {
         };
         if let Some(record) = record {
             hosted.apply_hook(record.event, now, &format!("hook:{name}"));
-            if agent == Agent::Claude && hosted.work_hook(&raw) {
+            if agent == Agent::Claude && name == "PreToolUse" && !hook::from_subagent(&raw) {
+                hosted.own_tool_call(now, "hook:PreToolUse");
+            }
+            if agent == Agent::Claude && hosted.work_hook(&raw, now) {
                 self.broadcast(&hosted.id);
             }
             self.refresh(&hosted);
-        } else if agent == Agent::Claude && hosted.work_hook(&raw) {
+        } else if agent == Agent::Claude && hosted.work_hook(&raw, now) {
             self.broadcast(&hosted.id);
         }
     }
@@ -2674,9 +2677,10 @@ impl Host {
             let now = now_ms();
             for hosted in &sessions {
                 hosted.tick(now);
-                self.refresh(hosted);
                 // Background commands end when their processes do (add-background-work-status D6).
-                if hosted.prune_work() {
+                let work_changed = hosted.prune_work(now);
+                self.refresh(hosted);
+                if work_changed {
                     self.broadcast(&hosted.id);
                 }
             }

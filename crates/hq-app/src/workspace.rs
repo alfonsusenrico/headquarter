@@ -2783,6 +2783,15 @@ impl Workspace {
                         Tooltip::new(format!("Open on {phone}")).build(window, cx)
                     })
             }))
+            .children(row.behind.clone().map(|behind| {
+                div()
+                    .id(SharedString::from(format!("behind-{row_key}")))
+                    .flex_none()
+                    .child(glyph::background(chrome))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!("{behind} still running")).build(window, cx)
+                    })
+            }))
             .child(match row.status_word() {
                 Some(word) if row.breathing() => dotted_word(word, self.lit_dot(), chrome.accent),
                 None if let Some(word) = row.beside_word() => div()
@@ -3058,13 +3067,9 @@ impl Workspace {
         } else if session.external.is_some() || !session.live {
             "It leaves the sidebar. Its conversation stays in the agent's history.".to_owned()
         } else {
-            let now = match session.status {
-                Status::NeedsYou => "It needs you. ",
-                Status::Working => "It is still working. ",
-                _ => "",
-            };
             format!(
-                "{now}Closing stops the agent and takes the session out of the sidebar. Its conversation stays in the agent's history."
+                "{}Closing stops the agent and takes the session out of the sidebar. Its conversation stays in the agent's history.",
+                closing_interrupts(session)
             )
         };
         let title = hq_protocol::sidebar::display_title(session);
@@ -4445,6 +4450,18 @@ fn dotted_word(word: &'static str, lit: Option<Option<usize>>, color: Paint) -> 
         .into_any_element()
 }
 
+/// What closing a running session would cut short, as a sentence before the rest of the
+/// question; empty when nothing would be.
+fn closing_interrupts(session: &SessionInfo) -> String {
+    match session.status {
+        Status::NeedsYou => "It needs you. ".to_owned(),
+        Status::Working => "It is still working. ".to_owned(),
+        _ => hq_protocol::sidebar::background_counts(&session.background)
+            .map(|counts| format!("It still runs {counts} in the background. "))
+            .unwrap_or_default(),
+    }
+}
+
 /// A failed resume for the session pane: what the host said, and whether it was because the
 /// conversation runs in Claude Code's background.
 fn refusal(error: anyhow::Error) -> (String, bool) {
@@ -4507,6 +4524,19 @@ mod tests {
         assert_eq!(removed, Some(HostTrouble::pair_again()));
         let dropped = from_a_call(LinkError::Unreachable("timed out".into()));
         assert_eq!(link_failure(&dropped), None, "reconnects instead");
+    }
+
+    #[test]
+    fn closing_says_what_it_would_cut_short() {
+        let mut session = sidebar_session(0, true);
+        assert_eq!(closing_interrupts(&session), "");
+        session.background.commands = 2;
+        assert_eq!(
+            closing_interrupts(&session),
+            "It still runs 2 shells in the background. "
+        );
+        session.status = Status::Working;
+        assert_eq!(closing_interrupts(&session), "It is still working. ");
     }
 
     fn sidebar_session(last_activity_at: u64, in_sidebar: bool) -> SessionInfo {

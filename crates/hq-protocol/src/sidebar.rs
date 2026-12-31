@@ -154,6 +154,16 @@ pub fn background_counts(work: &hq_signals::work::BackgroundWork) -> Option<Stri
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
+/// What still runs behind a working session, as words: "1 agent, 2 shells"; `None` when it
+/// is not working or nothing does. Shown beside "working" and nowhere else: `beside` alone
+/// decides the order, the notifications and what a restart would interrupt
+/// (show-background-while-working D2).
+pub fn behind_working(session: &SessionInfo) -> Option<String> {
+    (session.status == Status::Working && session.external.is_none())
+        .then(|| background_counts(&session.background))
+        .flatten()
+}
+
 /// The detail after the word in a session's header (add-background-work-status D5):
 /// what runs and the newest agent's task, or what waits for review.
 pub fn beside_detail(session: &SessionInfo) -> Option<String> {
@@ -466,6 +476,25 @@ mod tests {
             beside_detail(&at_prompt).as_deref(),
             Some("plan to review (/artifact)")
         );
+    }
+
+    #[test]
+    fn only_a_working_session_shows_work_beside_the_word() {
+        let mut busy = session("s", "/u", Status::Working, 0);
+        assert_eq!(behind_working(&busy), None, "nothing runs");
+        busy.background.agents = 1;
+        busy.background.commands = 2;
+        assert_eq!(behind_working(&busy).as_deref(), Some("1 agent, 2 shells"));
+        assert_eq!(beside(&busy), None, "the word stays \"working\"");
+        for status in [
+            Status::NeedsYou,
+            Status::Done,
+            Status::DoneUnread,
+            Status::Inactive,
+        ] {
+            busy.status = status;
+            assert_eq!(behind_working(&busy), None, "{status:?}");
+        }
     }
 
     #[test]

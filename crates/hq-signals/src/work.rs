@@ -42,6 +42,16 @@ enum Kind {
     Monitor,
 }
 
+/// A background command or monitor that still runs.
+#[derive(Debug)]
+struct Task {
+    kind: Kind,
+    /// The id Claude Code gives it in the hook's response and in its status record.
+    id: Option<String>,
+    /// The processes it started; empty when it is followed by its record alone.
+    pids: Vec<u32>,
+}
+
 /// One session's background work and review flag.
 #[derive(Debug, Default)]
 pub struct WorkTracker {
@@ -49,8 +59,13 @@ pub struct WorkTracker {
     agents: Vec<(String, Option<String>)>,
     /// Background calls started but not answered yet: the processes that ran before.
     pending: HashMap<String, (Kind, HashSet<u32>)>,
-    /// Background commands and monitors with the processes they started.
-    running: Vec<(Kind, Vec<u32>)>,
+    running: Vec<Task>,
+    /// What each task id a hook named is, until its record is cleared: Claude Code reports
+    /// commands and monitors in the same records as agents (show-background-while-working
+    /// D3). In memory only.
+    named: HashMap<String, Kind>,
+    /// Named tasks whose processes have ended before their record was cleared.
+    ended: HashSet<String>,
     /// Sub-agents found outside the terminal (Codex rollouts, agy statusLine).
     subagents: u16,
     /// Display-only title of the newest running external/reported sub-agent (agy statusLine).
@@ -65,7 +80,17 @@ impl WorkTracker {
     pub fn program_status(&mut self, agent: Agent, status: &ProgramStatus) -> bool {
         let before = (self.summary(), self.review);
         match &status.id {
-            // Claude Code reports each background agent as a child record.
+            // Claude Code reports each background agent as a child record, and by 2.1.358 each
+            // background command and monitor too.
+            Some(id) if self.named.contains_key(id) => {
+                if status.state == ProgramState::Working {
+                    self.follow_record(id);
+                } else {
+                    self.named.remove(id);
+                    self.ended.remove(id);
+                    self.running.retain(|task| task.id.as_ref() != Some(id));
+                }
+            }
             Some(id) => match status.state {
                 ProgramState::Working => {
                     let title = status.title.as_ref().and_then(|title| decode(&title.0));
@@ -83,6 +108,9 @@ impl WorkTracker {
                 if status.state == ProgramState::Clear {
                     self.agents.clear();
                     self.pending.clear();
+                    self.named.clear();
+                    self.ended.clear();
+                    self.running.retain(|task| !task.pids.is_empty());
                 }
             }
         }
@@ -109,7 +137,10 @@ impl WorkTracker {
             }
             _ => {}
         }
-        let Some(kind) = background_kind(raw) else {
+        let named = (event == Some("PostToolUse"))
+            .then(|| named_task(raw))
+            .flatten();
+        let Some(kind) = background_kind(raw).or(named.map(|(kind, _)| kind)) else {
             return false;
         };
         let Some(call) = raw.get("tool_use_id").and_then(Value::as_str) else {
@@ -121,15 +152,13 @@ impl WorkTracker {
                 false
             }
             Some("PostToolUse") => {
-                let Some((kind, before)) = self.pending.remove(call) else {
-                    return false;
+                let before = self.summary();
+                let started: Vec<u32> = match self.pending.remove(call) {
+                    Some((_, before)) => children().difference(&before).copied().collect(),
+                    None => Vec::new(),
                 };
-                let started: Vec<u32> = children().difference(&before).copied().collect();
-                if started.is_empty() {
-                    return false;
-                }
-                self.running.push((kind, started));
-                true
+                self.start(kind, named.map(|(_, id)| id), started);
+                before != self.summary()
             }
             Some("PostToolUseFailure") => {
                 self.pending.remove(call);
@@ -139,11 +168,56 @@ impl WorkTracker {
         }
     }
 
+    /// A background call was answered. Its record may have come first, taken for an agent's.
+    fn start(&mut self, kind: Kind, id: Option<&str>, pids: Vec<u32>) {
+        let reported = id.is_some_and(|id| {
+            self.named.insert(id.to_owned(), kind);
+            let known = self.agents.len();
+            self.agents.retain(|(agent, _)| agent != id);
+            self.agents.len() != known
+        });
+        // Without processes or a record there is nothing that would end it.
+        if reported || !pids.is_empty() {
+            self.running.push(Task {
+                kind,
+                id: id.map(str::to_owned),
+                pids,
+            });
+        }
+    }
+
+    /// The record of a task a hook has named says it runs. One whose processes have ended
+    /// is over, whatever a late record says.
+    fn follow_record(&mut self, id: &str) {
+        let Some(&kind) = self.named.get(id) else {
+            return;
+        };
+        if self.ended.contains(id)
+            || self
+                .running
+                .iter()
+                .any(|task| task.id.as_deref() == Some(id))
+        {
+            return;
+        }
+        self.running.push(Task {
+            kind,
+            id: Some(id.to_owned()),
+            pids: Vec::new(),
+        });
+    }
+
     /// Drops commands whose processes have all exited. Returns whether anything changed.
     pub fn prune(&mut self, alive: impl Fn(u32) -> bool) -> bool {
         let before = self.running.len();
-        self.running
-            .retain(|(_, pids)| pids.iter().any(|pid| alive(*pid)));
+        let ended = &mut self.ended;
+        self.running.retain(|task| {
+            let runs = task.pids.is_empty() || task.pids.iter().any(|pid| alive(*pid));
+            if let (false, Some(id)) = (runs, &task.id) {
+                ended.insert(id.clone());
+            }
+            runs
+        });
         before != self.running.len()
     }
 
@@ -166,24 +240,20 @@ impl WorkTracker {
 
     /// Whether any command is still followed, so the host knows to keep checking.
     pub fn follows_processes(&self) -> bool {
-        !self.running.is_empty()
+        self.running.iter().any(|task| !task.pids.is_empty())
     }
 
     /// Every process followed for a background command.
     pub fn followed_processes(&self) -> Vec<u32> {
         self.running
             .iter()
-            .flat_map(|(_, pids)| pids.iter().copied())
+            .flat_map(|task| task.pids.iter().copied())
             .collect()
     }
 
     pub fn summary(&self) -> BackgroundWork {
         let count = |kind| {
-            let total = self
-                .running
-                .iter()
-                .filter(|(each, _)| *each == kind)
-                .count();
+            let total = self.running.iter().filter(|task| task.kind == kind).count();
             u16::try_from(total).unwrap_or(u16::MAX)
         };
         BackgroundWork {
@@ -204,6 +274,19 @@ impl WorkTracker {
     pub fn review(&self) -> bool {
         self.review
     }
+}
+
+/// The background command or monitor an answered call started, with the id Claude Code gave
+/// it. A command that began in the foreground and was moved to the background has one too.
+/// Only the id is read from the response.
+fn named_task(raw: &Value) -> Option<(Kind, &str)> {
+    let (kind, key) = match raw.get("tool_name").and_then(Value::as_str)? {
+        "Monitor" => (Kind::Monitor, "taskId"),
+        "Bash" => (Kind::Command, "backgroundTaskId"),
+        _ => return None,
+    };
+    let id = raw.get("tool_response")?.get(key)?.as_str()?;
+    (!id.is_empty()).then_some((kind, id))
 }
 
 /// Whether a hook payload announces a background call. The host lists the agent's processes
@@ -328,6 +411,123 @@ mod tests {
             "one of its processes still runs"
         );
         assert!(work.prune(|pid| pid == 10), "only the MCP server is left");
+        assert!(work.summary().is_empty());
+    }
+
+    fn call(event: &str, tool: &str, call: &str, background: bool, id: Option<&str>) -> Value {
+        let mut raw = json!({"hook_event_name": event, "tool_name": tool, "tool_use_id": call,
+            "tool_input": {"command": "x", "run_in_background": background}});
+        if let Some(id) = id {
+            let key = if tool == "Monitor" {
+                "taskId"
+            } else {
+                "backgroundTaskId"
+            };
+            raw["tool_response"] = json!({ key: id });
+        }
+        raw
+    }
+
+    const TITLE: &str = "QmFja2dyb3VuZCBzbGVlcCB0YXNr"; // "Background sleep task"
+
+    /// Claude Code 2.1.358 reports a background command in a record of its own too.
+    fn record(work: &mut WorkTracker, state: ProgramState, id: &str) -> bool {
+        work.program_status(Agent::Claude, &report(state, Some(id), Some(TITLE)))
+    }
+
+    #[test]
+    fn a_background_command_is_one_shell_in_either_order() {
+        let pre = call("PreToolUse", "Bash", "t1", true, None);
+        let post = call("PostToolUse", "Bash", "t1", true, Some("b1"));
+        let one_shell = BackgroundWork {
+            commands: 1,
+            ..BackgroundWork::default()
+        };
+
+        let mut hook_first = WorkTracker::default();
+        hook_first.hook(&pre, || HashSet::from([10]));
+        assert!(hook_first.hook(&post, || HashSet::from([10, 20])));
+        assert!(!record(&mut hook_first, ProgramState::Working, "b1"));
+        assert_eq!(hook_first.summary(), one_shell);
+
+        let mut record_first = WorkTracker::default();
+        record_first.hook(&pre, || HashSet::from([10]));
+        assert!(record(&mut record_first, ProgramState::Working, "b1"));
+        assert!(record_first.hook(&post, || HashSet::from([10, 20])));
+        assert_eq!(record_first.summary(), one_shell, "no agent and no title");
+
+        for mut work in [hook_first, record_first] {
+            assert!(record(&mut work, ProgramState::Clear, "b1"));
+            assert!(work.summary().is_empty(), "cleared before its processes go");
+            assert!(!work.follows_processes());
+        }
+    }
+
+    #[test]
+    fn an_agent_and_a_monitor_are_one_each() {
+        let mut work = WorkTracker::default();
+        record(&mut work, ProgramState::Working, "a1");
+        work.hook(
+            &call("PreToolUse", "Monitor", "t1", false, None),
+            HashSet::new,
+        );
+        record(&mut work, ProgramState::Working, "b2");
+        work.hook(
+            &call("PostToolUse", "Monitor", "t1", false, Some("b2")),
+            || HashSet::from([30]),
+        );
+        let summary = work.summary();
+        assert_eq!(
+            (summary.agents, summary.commands, summary.monitors),
+            (1, 0, 1)
+        );
+        assert_eq!(
+            summary.agent_title.as_deref(),
+            Some("Background sleep task")
+        );
+        record(&mut work, ProgramState::Clear, "a1");
+        assert_eq!(work.summary().agents, 0);
+        assert_eq!(work.summary().monitors, 1);
+    }
+
+    #[test]
+    fn a_command_whose_processes_ended_does_not_come_back() {
+        let mut work = WorkTracker::default();
+        work.hook(&call("PreToolUse", "Bash", "t1", true, None), HashSet::new);
+        work.hook(&call("PostToolUse", "Bash", "t1", true, Some("b1")), || {
+            HashSet::from([20])
+        });
+        assert!(work.prune(|_| false));
+        assert!(
+            !record(&mut work, ProgramState::Working, "b1"),
+            "a late report"
+        );
+        assert!(work.summary().is_empty());
+        assert!(!record(&mut work, ProgramState::Clear, "b1"));
+    }
+
+    #[test]
+    fn a_command_moved_to_the_background_is_a_shell() {
+        // It started in the foreground, so no processes were listed before it.
+        let mut work = WorkTracker::default();
+        let post = call("PostToolUse", "Bash", "t1", false, Some("b1"));
+        assert!(!work.hook(&post, || panic!("no processes to compare with")));
+        assert!(record(&mut work, ProgramState::Working, "b1"));
+        assert_eq!((work.summary().agents, work.summary().commands), (0, 1));
+        assert!(!work.prune(|_| false), "only its record ends it");
+        assert!(record(&mut work, ProgramState::Clear, "b1"));
+        assert!(work.summary().is_empty());
+    }
+
+    #[test]
+    fn a_cleared_root_clears_tasks_followed_by_their_record() {
+        let mut work = WorkTracker::default();
+        work.hook(
+            &call("PostToolUse", "Bash", "t1", false, Some("b1")),
+            HashSet::new,
+        );
+        record(&mut work, ProgramState::Working, "b1");
+        work.program_status(Agent::Claude, &report(ProgramState::Clear, None, None));
         assert!(work.summary().is_empty());
     }
 

@@ -744,6 +744,82 @@ fn a_background_agent_counts_with_its_title_until_cleared() {
     assert!(!env.log().contains("Background sleep task"));
 }
 
+/// A Claude Code stand-in for a turn that leaves a command running, with the hooks and
+/// reports Claude Code 2.1.358 sends, in their order: it says it works again right after the
+/// turn ended, and gives the command a record of its own. `$STUB_ARGS.end` ends the command
+/// and wakes it, `$STUB_ARGS.reply` ends that turn.
+const CLAUDE_COMMAND_LEFT_STUB: &str = r#"session=""
+while [ $# -gt 0 ]; do [ "$1" = "--session-id" ] && session="$2"; shift; done
+hook() {
+  "$STUB_HQ" hook-forward --socket "$XDG_DATA_HOME/headquarter/hooks.sock" --agent claude \
+    "{\"session_id\":\"$session\",\"hook_event_name\":$1}"
+  sleep 0.1
+}
+report() { printf '\033]7501;state=%s\007' "$1"; }
+call='"tool_name":"Bash","tool_use_id":"t1","tool_input":{"command":"sleep","run_in_background":true}'
+printf 'stub-ready\n'
+while [ ! -e "$STUB_ARGS.go" ]; do sleep 0.1; done
+report "working:app=claude-code"
+hook '"UserPromptSubmit"'
+hook "\"PreToolUse\",$call"
+sleep 60 &
+background=$!
+report "working:app=claude-code:id=bj5av5j4d:title=QmFja2dyb3VuZCBzbGVlcCB0YXNr"
+hook "\"PostToolUse\",$call,\"tool_response\":{\"backgroundTaskId\":\"bj5av5j4d\"}"
+hook '"Stop"'
+report "working:app=claude-code:msg=MSBzaGVsbCBzdGlsbCBydW5uaW5n"
+hook '"PreToolUse","agent_id":"a1","tool_name":"Read","tool_use_id":"t2"'
+printf 'stub-waits\n'
+while [ ! -e "$STUB_ARGS.end" ]; do sleep 0.1; done
+kill $background
+report "working:app=claude-code"
+report "clear:id=bj5av5j4d"
+hook '"UserPromptSubmit"'
+while [ ! -e "$STUB_ARGS.reply" ]; do sleep 0.1; done
+hook '"Stop"'
+report "done:app=claude-code"
+sleep 60
+"#;
+
+#[test]
+fn a_claude_turn_that_left_a_command_running_is_over() {
+    let mut env = TestEnv::new("bgturn");
+    env.stub("claude", CLAUDE_COMMAND_LEFT_STUB);
+    env.start_daemon();
+    let session = env.create(Agent::Claude);
+    let mut attached = env.connect();
+    attached.request(&Request::Attach {
+        session: session.id.clone(),
+        cols: 80,
+        rows: 24,
+    });
+    let signal = |name: &str| {
+        std::fs::write(env.root.join(format!("stub-args.txt.{name}")), "").unwrap();
+    };
+    signal("go");
+    attached.output_until("stub-waits");
+    // Every report is in by now; a few of the host's own checks must not change it.
+    std::thread::sleep(Duration::from_millis(1_200));
+    let waiting = env.session(&session.id);
+    assert_eq!(waiting.status, Status::DoneUnread, "{}", env.log());
+    assert_eq!(
+        (waiting.background.commands, waiting.background.agents),
+        (1, 0)
+    );
+    assert_eq!(waiting.background.agent_title, None);
+    signal("end");
+    wait_until("the turn about it", || {
+        let woken = env.session(&session.id);
+        woken.status == Status::Working && woken.background.is_empty()
+    });
+    signal("reply");
+    wait_until("the reply", || {
+        env.session(&session.id).status == Status::DoneUnread
+    });
+    let log = env.log();
+    assert!(!log.contains("bj5av5j4d") && !log.contains("Background sleep task"));
+}
+
 /// Keeps Claude Code's session record for itself, with the status in
 /// `$STUB_ARGS.state`, and counts how often `claude agents` is started.
 const CLAUDE_RECORD_STUB: &str = r#"if [ "$1" = "agents" ]; then

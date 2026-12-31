@@ -149,13 +149,18 @@ impl Workspace {
             left = left.child(separator()).child(muted(format!("⎇ {branch}")));
         }
         // What runs in the background or waits for review (add-background-work-status D5).
-        if let (Some((word, color)), Some(detail)) = (
-            hq_protocol::sidebar::beside(session).map(|beside| match beside {
-                hq_protocol::sidebar::Beside::Background => ("background", chrome.teal),
-                hq_protocol::sidebar::Beside::Review => ("review", chrome.violet),
-            }),
-            hq_protocol::sidebar::beside_detail(session),
-        ) {
+        let beside = match hq_protocol::sidebar::beside(session) {
+            Some(hq_protocol::sidebar::Beside::Review) => Some(("review", chrome.violet)),
+            Some(hq_protocol::sidebar::Beside::Background) => Some(("background", chrome.teal)),
+            None => None,
+        }
+        .zip(hq_protocol::sidebar::beside_detail(session))
+        // Beside a turn still going (show-background-while-working D2).
+        .or_else(|| {
+            hq_protocol::sidebar::behind_working(session)
+                .map(|counts| (("background", chrome.teal), counts))
+        });
+        if let Some(((word, color), detail)) = beside {
             // Only the room left over, so the title keeps its width first.
             left = left.child(separator()).child(
                 div().flex_1().min_w_0().truncate().child(
