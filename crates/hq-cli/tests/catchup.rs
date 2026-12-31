@@ -343,6 +343,17 @@ impl Watcher {
         }
         String::from_utf8_lossy(&seen).into_owned()
     }
+
+    /// Waits for the agent's own `text`, then until nothing has come for `quiet`. It answers
+    /// a resize only once it is up, however long its start takes.
+    fn wait_for_start(&mut self, text: &str, quiet: Duration) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = String::new();
+        while !seen.contains(text) {
+            assert!(Instant::now() < deadline, "no {text:?} in {seen:?}");
+            seen.push_str(&self.output(quiet));
+        }
+    }
 }
 
 fn start_agy(env: &mut MiniEnv, stub: &str) -> String {
@@ -386,8 +397,7 @@ fn sizes(env: &MiniEnv) -> Vec<String> {
 fn opening_a_chat_at_its_own_size_leaves_the_agent_alone() {
     let mut env = MiniEnv::new("samesize");
     let session = start_agy(&mut env, REPRINT_STUB);
-    let first = Watcher::attach(&env, &session, 100, 30).output(QUIET);
-    assert!(first.contains("ready>"));
+    Watcher::attach(&env, &session, 100, 30).wait_for_start("ready>", QUIET);
     let before = sizes(&env);
 
     let opened = Watcher::attach(&env, &session, 100, 30).output(QUIET);
@@ -403,7 +413,7 @@ fn a_reprint_reaches_viewers_finished() {
     let mut env = MiniEnv::new("reprint");
     let session = start_agy(&mut env, REPRINT_STUB);
     let mut desktop = Watcher::attach(&env, &session, 100, 30);
-    desktop.output(QUIET);
+    desktop.wait_for_start("ready>", QUIET);
 
     let mut phone = Watcher::attach(&env, &session, 54, 40);
     let opened = phone.output(QUIET);
@@ -448,7 +458,7 @@ printf 'stub-ready\r\n'
 while :; do sleep 0.1; done"#,
     );
     let mut viewer = Watcher::attach(&env, &session, 80, 24);
-    viewer.output(Duration::from_millis(400));
+    viewer.wait_for_start("stub-ready", Duration::from_millis(400));
     viewer.send(&Request::Resize { cols: 70, rows: 24 });
     let started = Instant::now();
     viewer
