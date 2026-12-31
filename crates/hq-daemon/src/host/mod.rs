@@ -929,7 +929,8 @@ impl Host {
                             {
                                 let last = lock(&self.last_device);
                                 let here = *last == identity;
-                                lock(&self.subscribers).push(Subscriber {
+                                let mut subscribers = lock(&self.subscribers);
+                                subscribers.push(Subscriber {
                                     connection,
                                     tx: tx.clone(),
                                     usage,
@@ -939,7 +940,8 @@ impl Host {
                                     identity: identity.clone(),
                                 });
                                 // Queue `Done` and initial `LastDevice` before releasing
-                                // `last_device` so later broadcasts stay ordered after it.
+                                // `last_device` and `subscribers`, so every broadcast comes
+                                // after the answer.
                                 send(Response::Done);
                                 send(Response::LastDevice { here });
                             }
