@@ -153,7 +153,6 @@ mod tests {
     }
 
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A fake shell: runs `body` and ignores the arguments a real shell would read.
     /// A path under the system's temporary folder, removed when the test ends.
@@ -182,8 +181,7 @@ mod tests {
 
     fn fake_shell(name: &str, body: &str) -> TempPath {
         let path = std::env::temp_dir().join(format!("hq-shell-{}-{name}", std::process::id()));
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        hq_test_support::write_program(&path, &format!("#!/bin/sh\n{body}\n"));
         TempPath(path)
     }
 

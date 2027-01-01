@@ -81,4 +81,5 @@ the behaviour.
   `shell.rs` the root view that shows it before the workspace; `app_state.rs` keeps
   the window, shown session, theme and sidebar in `app-state.json`.
 - `crates/hq-probe`: the Phase 0 evidence tool.
+- `crates/hq-test-support`: what the tests of several crates share, a dev-dependency only.
 - `openspec/`: proposals, designs, and specs; the source of truth for behaviour.

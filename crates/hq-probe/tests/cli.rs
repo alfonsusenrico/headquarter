@@ -53,7 +53,7 @@ fn run_passes_output_through_and_records_status() {
     let dir = scratch("run");
     let data_home = short_data_home("run");
     let stub = dir.join("stub-agent.sh");
-    std::fs::write(
+    hq_test_support::write_program(
         &stub,
         concat!(
             "#!/bin/sh\n",
@@ -67,10 +67,7 @@ fn run_passes_output_through_and_records_status() {
             "printf '\\007'\n",
             "sleep 0.5\n",
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let log = dir.join("events.jsonl");
 
     let mut child = Command::new(PROBE)

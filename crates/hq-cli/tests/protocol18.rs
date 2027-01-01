@@ -3,7 +3,6 @@
 //! - Host-reported `folder_exists` + moved-folder relocation for Codex/agy vs path-locked Claude
 //! - Configured `[agents.<id>] extra_args` persisted across initial start and resume.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -13,6 +12,7 @@ use hq_protocol::{ErrorCode, Request, Response};
 use hq_signals::event::Agent;
 use hq_signals::status::Status;
 use hq_store::{Origin, SessionRow, Store};
+use hq_test_support::write_program;
 
 const HQ: &str = env!("CARGO_BIN_EXE_hq");
 
@@ -51,8 +51,7 @@ impl ProtoEnv {
 
     fn write_stub(&self, name: &str, body: &str) -> PathBuf {
         let path = self.stubs.join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, body);
         path
     }
 

@@ -861,15 +861,12 @@ mod tests {
 
     #[test]
     fn claude_account_is_read_through_the_given_executable() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = scratch("claude-auth");
         let stub = dir.join("claude");
-        std::fs::write(
+        hq_test_support::write_program(
             &stub,
             "#!/bin/sh\n[ \"$1 $2 $3\" = 'auth status --json' ] || exit 3\necho '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"subscriptionType\":\"pro\"}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         assert_eq!(
             read_claude_account(&stub, Duration::from_secs(5)),
             Some(Account::Subscription {
@@ -1055,30 +1052,25 @@ mod tests {
 
     #[test]
     fn read_agy_prefers_usage_subcommand_and_falls_back_to_headless() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = scratch("agy-usage-fallback");
         let answer = agy_answer().to_string();
 
         // New agy: answers `usage --json` directly.
         let fast = dir.join("agy-fast");
-        std::fs::write(
+        hq_test_support::write_program(
             &fast,
-            format!("#!/bin/sh\n[ \"$1 $2\" = 'usage --json' ] || exit 2\necho '{answer}'\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fast, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\n[ \"$1 $2\" = 'usage --json' ] || exit 2\necho '{answer}'\n"),
+        );
         assert!(read_agy(&fast, &dir, Duration::from_secs(5), 100).is_ok());
 
         // Older agy: rejects `usage --json`, answers `-p /usage --output-format json`.
         let legacy = dir.join("agy-legacy");
-        std::fs::write(
+        hq_test_support::write_program(
             &legacy,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ \"$1 $2 $3 $4\" = '-p /usage --output-format json' ]; then\n  echo '{answer}'\nelse\n  exit 2\nfi\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         assert!(read_agy(&legacy, &dir, Duration::from_secs(5), 100).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1087,13 +1079,14 @@ mod tests {
     /// 2026-12-25 when Google wanted the account verified.
     #[test]
     fn an_agy_refusal_says_why_and_is_not_asked_twice() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = scratch("agy-refusal");
         let agy = dir.join("agy");
         let failure = |script: &str| {
             let _ = std::fs::remove_file(dir.join("runs"));
-            std::fs::write(&agy, format!("#!/bin/sh\necho run >> runs\n{script}\n")).unwrap();
-            std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+            hq_test_support::write_program(
+                &agy,
+                &format!("#!/bin/sh\necho run >> runs\n{script}\n"),
+            );
             let failure = read_agy(&agy, &dir, Duration::from_secs(5), 100).unwrap_err();
             let runs = std::fs::read_to_string(dir.join("runs")).unwrap();
             (failure.cause, failure.reason, runs.lines().count())
@@ -1128,15 +1121,12 @@ mod tests {
 
     #[test]
     fn codex_is_read_through_the_given_executable() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = scratch("stub");
         let stub = dir.join("my codex");
-        std::fs::write(
+        hq_test_support::write_program(
             &stub,
             "#!/bin/sh\n[ \"$1\" = app-server ] || exit 3\nwhile read line; do case \"$line\" in *rateLimits*) echo '{\"id\":2,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":42,\"windowDurationMins\":300,\"resetsAt\":2000}}}}';; *account/read*) echo '{\"id\":3,\"result\":{\"account\":{\"type\":\"chatgpt\",\"email\":\"someone@example.com\",\"planType\":\"plus\"}}}';; esac; done\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let (report, account) = read_codex(&stub, Duration::from_secs(5), 1_000);
         assert_eq!(
             account,
