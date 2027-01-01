@@ -303,3 +303,22 @@ The system SHALL count a Claude Code background command as a shell and a monitor
 #### Scenario: No id
 - **WHEN** the hook for a background command carries no task id
 - **THEN** the command counts as one shell until its processes have ended
+
+### Requirement: A compaction does not end the turn
+The system SHALL keep a Claude Code session's status when Claude Code compacts its conversation, whether Claude Code does it by itself or the owner runs `/compact`, and SHALL take the end of a turn or of a `/compact` only from Claude Code's own report of it. It SHALL still follow the session to the conversation the compaction continues in.
+
+#### Scenario: Claude compacts in the middle of a turn
+- **WHEN** Claude Code compacts its context by itself while it works on a prompt
+- **THEN** the session stays working until that turn ends
+
+#### Scenario: The turn ends right after a compaction
+- **WHEN** that turn ends without another tool call
+- **THEN** the session is idle, not read yet
+
+#### Scenario: The owner compacts
+- **WHEN** the owner runs `/compact` at the prompt and it finishes while they look at another session
+- **THEN** the session is working until Claude Code reports it done, then idle, not read yet
+
+#### Scenario: Background work is left
+- **WHEN** the owner runs `/compact` while a command an earlier turn left running still runs
+- **THEN** the session's row still says "background"
