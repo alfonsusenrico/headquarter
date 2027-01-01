@@ -221,6 +221,7 @@ impl SessionTracker {
                     self.last_output_ms = now_ms;
                 }
             }
+            EventKind::Compacted => {}
             EventKind::Seen => {
                 self.engaged = true;
                 self.last_input_ms = Some(now_ms);
@@ -294,6 +295,27 @@ mod tests {
         t.reported_working(true, 21);
         assert_eq!(t.status(), Status::DoneUnread);
         t
+    }
+
+    #[test]
+    fn a_compaction_changes_no_status() {
+        let mut t = tracker(true);
+        t.apply(EventKind::Compacted, 5);
+        assert_eq!(t.status(), Status::Done);
+
+        t.apply(EventKind::PromptSubmitted, 10);
+        t.apply(EventKind::Compacted, 20);
+        assert_eq!(t.status(), Status::Working);
+        t.apply(EventKind::TurnComplete, 30);
+        t.apply(EventKind::Compacted, 40);
+        assert_eq!(t.status(), Status::DoneUnread, "the reply is still unread");
+
+        // `/compact` while a command an earlier turn left still runs.
+        let mut t = waiting();
+        t.reported_working(true, 50);
+        t.apply(EventKind::Compacted, 60);
+        t.reported_working(true, 61);
+        assert_eq!(t.status(), Status::DoneUnread, "still only waiting");
     }
 
     #[test]

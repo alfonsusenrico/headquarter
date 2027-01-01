@@ -70,6 +70,9 @@ pub enum NeedsReason {
 #[serde(tag = "kind", content = "reason", rename_all = "kebab-case")]
 pub enum EventKind {
     Started,
+    /// The conversation goes on with a shortened context, perhaps under a new id. The turn
+    /// under way goes on too, so this changes no status (fix-idle-after-compaction).
+    Compacted,
     PromptSubmitted,
     ToolActivity,
     NeedsInput(NeedsReason),

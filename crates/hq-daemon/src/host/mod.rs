@@ -2602,7 +2602,9 @@ impl Host {
         if let Some(conversation) = session_id {
             let start = record
                 .as_ref()
-                .is_some_and(|record| record.event == EventKind::Started)
+                .is_some_and(|record| {
+                    matches!(record.event, EventKind::Started | EventKind::Compacted)
+                })
                 .then(|| raw["source"].as_str().unwrap_or_default());
             if !self.own_report(&hosted, conversation, start, now) {
                 return;

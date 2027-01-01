@@ -70,6 +70,10 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
 fn hook_event(value: &Value) -> Option<EventKind> {
     let name = value.get("hook_event_name").and_then(Value::as_str)?;
     match name {
+        // Claude Code sends this after a compaction too, also in the middle of a turn.
+        "SessionStart" if string_field(value, "source").as_deref() == Some("compact") => {
+            Some(EventKind::Compacted)
+        }
         "SessionStart" => Some(EventKind::Started),
         "UserPromptSubmit" => Some(EventKind::PromptSubmitted),
         "PreToolUse" | "PostToolUse" => Some(EventKind::ToolActivity),
@@ -171,6 +175,18 @@ mod tests {
             .map(|record| record.event)
         };
         assert_eq!(event("SessionStart"), Some(EventKind::Started));
+        for (source, expected) in [
+            ("startup", EventKind::Started),
+            ("resume", EventKind::Started),
+            ("clear", EventKind::Started),
+            ("compact", EventKind::Compacted),
+        ] {
+            let raw = format!(
+                r#"{{"session_id":"s","hook_event_name":"SessionStart","source":"{source}"}}"#
+            );
+            let record = claude(&raw).unwrap().unwrap();
+            assert_eq!(record.event, expected, "{source}");
+        }
         assert_eq!(event("PostToolUse"), Some(EventKind::ToolActivity));
         assert_eq!(event("StopFailure"), Some(EventKind::TurnFailed));
         assert_eq!(event("SessionEnd"), Some(EventKind::Ended));
