@@ -3367,7 +3367,7 @@ dependencies = [
 
 [[package]]
 name = "hq-app"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -3401,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "hq-cli"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -3428,7 +3428,7 @@ dependencies = [
 
 [[package]]
 name = "hq-client"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "anyhow",
  "hq-protocol",
@@ -3438,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "hq-config"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "serde",
  "toml 1.1.8+spec-1.1.0",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "hq-daemon"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "alacritty_terminal",
  "hq-config",
@@ -3470,7 +3470,7 @@ dependencies = [
 
 [[package]]
 name = "hq-discovery"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "hq-test-support",
  "rustix",
@@ -3479,14 +3479,14 @@ dependencies = [
 
 [[package]]
 name = "hq-links"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "alacritty_terminal",
 ]
 
 [[package]]
 name = "hq-mobile"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "alacritty_terminal",
  "hq-links",
@@ -3503,7 +3503,7 @@ dependencies = [
 
 [[package]]
 name = "hq-probe"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "anyhow",
  "clap",
@@ -3518,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "hq-protocol"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "hq-signals",
  "jiff",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "hq-remote"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "getrandom 0.4.3",
  "hq-protocol",
@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "hq-signals"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64 0.22.1",
  "hq-discovery",
@@ -3553,7 +3553,7 @@ dependencies = [
 
 [[package]]
 name = "hq-store"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "hq-signals",
  "rusqlite",
@@ -3563,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "hq-test-support"
-version = "0.8.5"
+version = "0.8.6"
 
 [[package]]
 name = "html5ever"
