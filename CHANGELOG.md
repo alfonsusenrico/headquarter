@@ -2,6 +2,19 @@
 
 All notable changes to Headquarter. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.8.6 (2027-01-01)
+
+Protocol stays at 18 so `0.6.0` to `0.8.5` hosts, desktops, and phones remain compatible. The host
+decides the status, so update your servers too. The Android app carries the new version number with no
+other changes.
+
+- **Claude Code stays "working" while it compacts**: when Claude compacted a long conversation in the
+  middle of a turn, its session turned idle until Claude used its next tool. If the turn ended before
+  that, the reply was not marked unread and you were not notified. Both are right now.
+- **`/compact` tells you when it is done**: if you look at another session meanwhile, the session is
+  marked unread and you are notified, as for any other turn.
+- **Security**: updated `zbus`, used on Linux, for RUSTSEC-2026-0752.
+
 ## 0.8.5 (2026-12-31)
 
 Protocol stays at 18 so `0.6.0` to `0.8.4` hosts, desktops, and phones remain compatible. The host
