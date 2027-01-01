@@ -1,7 +1,6 @@
 //! End-to-end tests for host-side terminal VT snapshot catch-up (`fix-inline-catchup-replay`).
 
 use std::io::BufReader;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -9,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use hq_protocol::{Frame, PROTOCOL_VERSION, Request, Response, read_frame, write_frame};
 use hq_signals::event::Agent;
+use hq_test_support::write_program;
 
 const HQ: &str = env!("CARGO_BIN_EXE_hq");
 
@@ -37,8 +37,7 @@ impl MiniEnv {
 
     fn stub(&self, name: &str, body: &str) {
         let path = self.root.join("stubs").join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     fn start_daemon(&mut self) {

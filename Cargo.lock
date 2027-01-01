@@ -3416,6 +3416,7 @@ dependencies = [
  "hq-remote",
  "hq-signals",
  "hq-store",
+ "hq-test-support",
  "iroh",
  "jiff",
  "qrcode",
@@ -3455,6 +3456,7 @@ dependencies = [
  "hq-remote",
  "hq-signals",
  "hq-store",
+ "hq-test-support",
  "iroh",
  "jiff",
  "portable-pty",
@@ -3470,6 +3472,7 @@ dependencies = [
 name = "hq-discovery"
 version = "0.8.5"
 dependencies = [
+ "hq-test-support",
  "rustix",
  "serde",
 ]
@@ -3506,6 +3509,7 @@ dependencies = [
  "clap",
  "crossterm",
  "hq-signals",
+ "hq-test-support",
  "portable-pty",
  "serde_json",
  "signal-hook 0.4.5",
@@ -3538,6 +3542,7 @@ version = "0.8.5"
 dependencies = [
  "base64 0.22.1",
  "hq-discovery",
+ "hq-test-support",
  "jiff",
  "rusqlite",
  "serde",
@@ -3555,6 +3560,10 @@ dependencies = [
  "serde",
  "sha2 0.11.1",
 ]
+
+[[package]]
+name = "hq-test-support"
+version = "0.8.5"
 
 [[package]]
 name = "html5ever"

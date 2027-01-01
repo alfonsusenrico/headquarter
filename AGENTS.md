@@ -52,8 +52,8 @@ cargo run -p hq-app --bin headquarter-app -- --quit-after 5   # open the app, qu
 
 Isolate runs with real agents through `HQ_DATA_DIR` and `HQ_CONFIG_DIR`, never
 `XDG_DATA_HOME`: agents inherit it, and Claude Code then reinstalls itself under it and repoints
-its launcher. Tests isolate the rest in `TestEnv` (`crates/hq-cli/tests/host.rs`) and never use
-what the machine has installed.
+its launcher. Tests isolate the rest in `TestEnv` (`crates/hq-cli/tests/host.rs`), never use
+what the machine has installed, and write a program they run with `hq_test_support::write_program`.
 
 ## Architecture map
 

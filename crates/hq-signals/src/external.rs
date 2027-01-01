@@ -902,10 +902,8 @@ mod tests {
 
     #[test]
     fn a_hung_claude_cli_times_out() {
-        use std::os::unix::fs::PermissionsExt;
         let stub = std::env::temp_dir().join(format!("hq-hung-claude-{}", std::process::id()));
-        std::fs::write(&stub, "#!/bin/sh\nsleep 10\n").unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        hq_test_support::write_program(&stub, "#!/bin/sh\nsleep 10\n");
         let started = std::time::Instant::now();
         let result = claude_sessions(&stub, Duration::from_millis(1_500));
         assert!(result.unwrap_err().contains("did not answer"));

@@ -302,7 +302,6 @@ mod tests {
     use super::*;
     use crate::agents::known;
     use crate::platform::Platform;
-    use std::os::unix::fs::PermissionsExt;
 
     struct Fixture {
         root: PathBuf,
@@ -320,8 +319,7 @@ mod tests {
         fn executable(&self, relative: &str, script: &str) -> PathBuf {
             let path = self.root.join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            hq_test_support::write_program(&path, &format!("#!/bin/sh\n{script}\n"));
             path
         }
 

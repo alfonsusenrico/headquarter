@@ -36,5 +36,6 @@ workspace = true
 alacritty_terminal = "=0.26.0"
 hq-mobile = { version = "0.8.5", path = "../hq-mobile" }
 hq-remote = { version = "0.8.5", path = "../hq-remote" }
+hq-test-support = { version = "0.8.5", path = "../hq-test-support" }
 iroh = "1.4.1"
 tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "time"] }

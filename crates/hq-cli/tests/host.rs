@@ -20,6 +20,7 @@ use hq_protocol::{
 use hq_signals::event::Agent;
 use hq_signals::forward::ForwardedPayload;
 use hq_signals::status::Status;
+use hq_test_support::write_program;
 
 const HQ: &str = env!("CARGO_BIN_EXE_hq");
 const WAIT: Duration = Duration::from_secs(10);
@@ -74,8 +75,7 @@ impl TestEnv {
 
     fn stub(&self, agent: &str, script: &str) {
         let path = self.root.join("stubs").join(agent);
-        std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, &format!("#!/bin/sh\n{script}"));
     }
 
     fn command(&self) -> Command {
@@ -3267,8 +3267,7 @@ impl TestEnv {
     fn home_executable(&self, relative: &str, script: &str) {
         let path = self.root.join("home").join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, &format!("#!/bin/sh\n{script}"));
     }
 }
 
@@ -3338,8 +3337,7 @@ fn agents_report_and_retired_window_setting() {
     let system = env.root.join("system");
     std::fs::create_dir_all(&system).unwrap();
     let gemini = system.join("gemini");
-    std::fs::write(&gemini, "#!/bin/sh\necho 0.60.0\n").unwrap();
-    std::fs::set_permissions(&gemini, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_program(&gemini, "#!/bin/sh\necho 0.60.0\n");
     let output = env
         .command()
         .env("PATH", "/usr/bin:/bin")
