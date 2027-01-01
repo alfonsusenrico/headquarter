@@ -821,6 +821,67 @@ fn a_claude_turn_that_left_a_command_running_is_over() {
     assert!(!log.contains("bj5av5j4d") && !log.contains("Background sleep task"));
 }
 
+/// Claude Code compacts its context in the middle of a turn, which then ends without another
+/// tool call; later the owner runs `/compact`. Reports as observed with Claude Code 2.1.358
+/// (`research/evidence/idle-after-compaction/`).
+const CLAUDE_COMPACTION_STUB: &str = r#"session=""
+while [ $# -gt 0 ]; do [ "$1" = "--session-id" ] && session="$2"; shift; done
+hook() {
+  "$STUB_HQ" hook-forward --socket "$XDG_DATA_HOME/headquarter/hooks.sock" --agent claude \
+    "{\"session_id\":\"$session\",\"hook_event_name\":$1}"
+  sleep 0.1
+}
+report() { printf '\033]7501;state=%s\007' "$1"; }
+step() { while [ ! -e "$STUB_ARGS.$1" ]; do sleep 0.1; done; }
+printf 'stub-ready\n'
+step go
+report "working:app=claude-code"
+hook '"UserPromptSubmit"'
+session="11111111-2222-4333-8444-555555555555"
+hook '"SessionStart","source":"compact"'
+printf 'stub-compacted\n'
+step reply
+hook '"Stop"'
+report "done:app=claude-code"
+step compact
+report "working:app=claude-code"
+hook '"SessionStart","source":"compact"'
+printf 'stub-compacted-again\n'
+step finish
+report "done:app=claude-code"
+sleep 60
+"#;
+
+#[test]
+fn a_compaction_does_not_end_a_claude_turn() {
+    let mut env = TestEnv::new("compact");
+    env.stub("claude", CLAUDE_COMPACTION_STUB);
+    env.start_daemon();
+    let session = env.create(Agent::Claude);
+    let mut attached = env.connect();
+    attached.request(&Request::Attach {
+        session: session.id.clone(),
+        cols: 80,
+        rows: 24,
+    });
+    let signal = |name: &str| {
+        std::fs::write(env.root.join(format!("stub-args.txt.{name}")), "").unwrap();
+    };
+    let status = || env.session(&session.id).status;
+    signal("go");
+    attached.output_until("stub-compacted");
+    assert_eq!(status(), Status::Working, "{}", env.log());
+    // The end comes from the conversation the compaction continued in.
+    signal("reply");
+    wait_until("the reply", || status() == Status::DoneUnread);
+
+    signal("compact");
+    attached.output_until("stub-compacted-again");
+    assert_eq!(status(), Status::Working, "{}", env.log());
+    signal("finish");
+    wait_until("the end of /compact", || status() == Status::DoneUnread);
+}
+
 /// Keeps Claude Code's session record for itself, with the status in
 /// `$STUB_ARGS.state`, and counts how often `claude agents` is started.
 const CLAUDE_RECORD_STUB: &str = r#"if [ "$1" = "agents" ]; then
